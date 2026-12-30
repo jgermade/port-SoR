@@ -17,15 +17,15 @@ use std::{
     io::{BufReader, Read},
 };
 
-const RAM: usize = 0x1_0000;
+pub const RAM: usize = 0x1_0000;
 /// Player 1.
-const PLAYER: usize = 0xB800;
+pub const PLAYER: usize = 0xB800;
 /// The list of sprites that the program prepares.
 const LIST: usize = 0xDA00;
 /// 1 when a step has ended.
-const DONE: usize = 0xFA00;
-const MODE: usize = 0xFF01;
-const PLAYING: u8 = 0x16;
+pub const DONE: usize = 0xFA00;
+pub const MODE: usize = 0xFF01;
+pub const PLAYING: u8 = 0x16;
 /// From this state on, an enemy has the player, or has hit them.
 const HELD: u8 = 0x50;
 /// The waves of the third round are drawn by another part of the program, from this row of cells of plane B on.
@@ -34,14 +34,14 @@ const WAVES: (u16, usize, i32) = (2, 1, 23 * 8);
 const GOAL: usize = 0xF480;
 /// No round changes more colors than these as time passes.
 const ANIMATED: usize = 9;
-const ROUND: usize = 0xFF02;
+pub const ROUND: usize = 0xFF02;
 const COUNT: usize = 0xFB08;
 /// The most that a player walks in a step, in pixels.
 const STEP: i16 = 4;
 const CAMERA_X: usize = 0xE002;
 const CAMERA_Y: usize = 0xE00E;
 
-fn word(data: &[u8], at: usize) -> u16 {
+pub fn word(data: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([data[at], data[at + 1]])
 }
 

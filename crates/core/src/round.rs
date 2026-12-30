@@ -103,6 +103,20 @@ impl Round {
     }
 }
 
+/// The map of the kinds of floor, and how many bytes it has for each 8 pixels across the street. Each byte has two
+/// places of 8 pixels along it.
+pub fn ground(rom: &Rom, number: u16) -> Result<(Vec<u8>, usize), DataError> {
+    let word = |address| rom.u16(address).ok_or(DataError { address });
+    let entry = TABLE + 2 * u32::from(number);
+    if number >= ROUNDS {
+        return Err(DataError { address: entry });
+    }
+    let at = TABLE + u32::from(word(entry)?);
+    let map = rom.u32(at + 24).ok_or(DataError { address: at + 24 })?;
+    // It is as wide as plane A, whose blocks have 16 pixels.
+    Ok((pack::bytes(rom, map)?, word(at + 32)?.into()))
+}
+
 fn map(
     rom: &Rom,
     address: u32,

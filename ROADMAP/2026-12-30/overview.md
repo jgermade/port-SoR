@@ -85,9 +85,10 @@ with time, waves and the speed of each strip go with the simulation.)*
 
 ### 2. Simulation
 
-- [ ] Axel: walking, jumping, combo, grabs, throws and the call for the police car.
+- [x] Axel: walking, jumping and hitting. (Adam and Blaze too, on the floors of the eight rounds.)
+- [ ] Axel: being hit, grabs, throws and the call for the police car.
 - [ ] The first enemy, with its AI.
-- [ ] Step-by-step comparator against the dumps.
+- [x] Step-by-step comparator against the original. (Of one player so far.)
 
 **Done when:** scripted play of Axel against the first enemies matches at every step.
 

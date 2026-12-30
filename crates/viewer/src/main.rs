@@ -2,6 +2,7 @@
 
 mod compare;
 mod html;
+mod simulate;
 
 use port_sor_core::rom::Rom;
 use std::{env, error::Error, fs, process::ExitCode};
@@ -12,7 +13,8 @@ const USAGE: &str = "usage: port-sor-viewer info ROM
        port-sor-viewer drawings ROM
        port-sor-viewer sprites ROM STEPS.wram
        port-sor-viewer pictures ROM SCENES
-       port-sor-viewer backgrounds ROM SCENES";
+       port-sor-viewer backgrounds ROM SCENES
+       port-sor-viewer play ROM STEPS.wram";
 
 fn load(path: &str) -> Result<Rom, Box<dyn Error>> {
     let file = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
@@ -28,6 +30,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["drawings", rom] => compare::drawings(&load(rom)?)?,
         ["sprites", rom, steps] => compare::sprites(&load(rom)?, steps)?,
         ["backgrounds", rom, scenes] => compare::backgrounds(&load(rom)?, scenes)?,
+        ["play", rom, steps] => simulate::player(&load(rom)?, steps)?,
         ["pictures", rom, scenes] => compare::pictures(&load(rom)?, scenes)?,
         _ => return Err(USAGE.into()),
     }
