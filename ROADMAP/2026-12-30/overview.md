@@ -19,7 +19,8 @@ all three share. The user has only said to do the same as in
 ## Principles
 
 1. **Deterministic core:** integers or fixed point, fixed step, no clock or I/O inside.
-2. **MAME as the oracle:** nothing counts as faithful until compared with it, step by step.
+2. **The original in MAME as the oracle:** nothing counts as faithful until compared with it, step
+   by step. Another emulator checks MAME, and the user's MiSTer settles doubts of timing and sound.
 3. **Mods can be disabled:** with all of them off, the game behaves like the original.
 4. **Zero assets in the repository.**
 
@@ -62,12 +63,15 @@ gantt
 
 ### 0. Research
 
-- [x] ROM loader and validation (still to be tried with the real ROMs).
+- [x] ROM loader and validation (tried with the three real ROMs).
 - [x] Review the documentation of Streets of Rage Collection Recomp.
-- [ ] MAME with scripts that replay inputs and dump objects, camera and random numbers.
+- [ ] MAME with scripts that replay inputs and dump objects, camera and random numbers. (Random
+      numbers are missing.)
+- [ ] Replay inputs by step of the game, and not by frame, so that two emulators play the same.
 - [ ] Verify the memory map claimed by that project.
 
-**Done when:** a scripted dump of the start of round 1 of the first game is reproducible.
+**Done when:** a scripted dump of the start of round 1 of the first game is reproducible. *(Met
+on 2026-12-30.)*
 
 ### 1. Graphics
 

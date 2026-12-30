@@ -1,0 +1,3 @@
+# Skips the text before the title, and leaves the demo playing. The game brings its own inputs.
+# Run 3000 frames.
+400 405 p1_start
