@@ -1,13 +1,16 @@
 //! What a player does in each step of the first game.
 //!
-//! The police, weapons and everything with a second player are not here yet. In the program the player is an object of
+//! Nothing with a second player is here yet. In the program the player is an object of
 //! 128 bytes, updated at `$001C44`.
 
 use crate::{
     DataError,
     boxes::{BoxNumber, Owner, Volume},
     cast,
-    enemy::{Enemy, struck},
+    enemy::{
+        Doing, Enemy, Who, struck,
+        thing::{self, kind, order},
+    },
     ground::{Floor, Ground},
     police::{self, Police},
     rom::Rom,
@@ -121,6 +124,40 @@ pub enum State {
     BackLeapStart = 0x22,
     /// The attack backwards of Adam, in the air.
     BackLeap = 0x24,
+    /// Taking something from the floor.
+    Take = 0x28,
+    /// As [`State::Stand`], with something in the hands. The others that follow are like that too.
+    ArmedStand = 0x30,
+    /// See [`State::ArmedStand`].
+    ArmedWalk = 0x32,
+    /// See [`State::ArmedStand`].
+    ArmedWalkUpAcross = 0x34,
+    /// See [`State::ArmedStand`].
+    ArmedWalkUp = 0x36,
+    /// See [`State::ArmedStand`].
+    ArmedWalkDownAcross = 0x38,
+    /// See [`State::ArmedStand`].
+    ArmedWalkDown = 0x3A,
+    /// See [`State::ArmedStand`].
+    ArmedJumpStart = 0x3C,
+    /// See [`State::ArmedStand`].
+    ArmedJump = 0x3E,
+    /// See [`State::ArmedStand`].
+    ArmedLand = 0x40,
+    /// See [`State::ArmedStand`].
+    ArmedJumpAttack = 0x42,
+    /// Hitting with a bottle, or throwing.
+    Swing = 0x44,
+    /// Hitting with something sharp.
+    Stab = 0x46,
+    /// Hitting with both hands.
+    Strike = 0x48,
+    /// See [`State::ArmedStand`].
+    ArmedBackAttack = 0x4A,
+    /// See [`State::ArmedStand`].
+    ArmedBackLeapStart = 0x4C,
+    /// See [`State::ArmedStand`].
+    ArmedBackLeap = 0x4E,
     /// Falling where there is no floor.
     Fall = 0x52,
     /// On the floor after being thrown to it.
@@ -172,7 +209,7 @@ pub enum State {
 }
 
 impl State {
-    const ALL: [Self; 42] = [
+    const ALL: [Self; 59] = [
         Self::Stand,
         Self::Idle,
         Self::Walk,
@@ -191,6 +228,23 @@ impl State {
         Self::BackAttack,
         Self::BackLeapStart,
         Self::BackLeap,
+        Self::Take,
+        Self::ArmedStand,
+        Self::ArmedWalk,
+        Self::ArmedWalkUpAcross,
+        Self::ArmedWalkUp,
+        Self::ArmedWalkDownAcross,
+        Self::ArmedWalkDown,
+        Self::ArmedJumpStart,
+        Self::ArmedJump,
+        Self::ArmedLand,
+        Self::ArmedJumpAttack,
+        Self::Swing,
+        Self::Stab,
+        Self::Strike,
+        Self::ArmedBackAttack,
+        Self::ArmedBackLeapStart,
+        Self::ArmedBackLeap,
         Self::Fall,
         Self::Lie,
         Self::Die,
@@ -222,6 +276,26 @@ impl State {
         let mut all = Self::ALL.into_iter();
         let state = all.find(|state| *state as u8 == code & !1)?;
         Some((state, code & 1 != 0))
+    }
+
+    /// The same one, with something in the hands.
+    fn armed(self) -> Self {
+        match self {
+            Self::Stand => Self::ArmedStand,
+            Self::Walk => Self::ArmedWalk,
+            Self::WalkUpAcross => Self::ArmedWalkUpAcross,
+            Self::WalkUp => Self::ArmedWalkUp,
+            Self::WalkDownAcross => Self::ArmedWalkDownAcross,
+            Self::WalkDown => Self::ArmedWalkDown,
+            Self::JumpStart => Self::ArmedJumpStart,
+            Self::Jump => Self::ArmedJump,
+            Self::Land => Self::ArmedLand,
+            Self::JumpAttack => Self::ArmedJumpAttack,
+            Self::BackAttack => Self::ArmedBackAttack,
+            Self::BackLeapStart => Self::ArmedBackLeapStart,
+            Self::BackLeap => Self::ArmedBackLeap,
+            other => other,
+        }
     }
 
     /// The one that follows in the series.
@@ -278,8 +352,11 @@ impl Obstacle {
     pub(crate) fn stops(&self, [here, there]: [i16; 2]) -> Option<[i16; 2]> {
         let [x, width, depth, length] = self.sides();
         let [start, front] = [self.x + x, self.depth + depth];
-        let inside =
-            start < here && here < start + width && front < there && there < front + length;
+        // The program compares without sign: nothing stops anybody if it begins above the street.
+        let between = |start: i16, here: i16, end: i16| {
+            (start as u16) < here as u16 && (here as u16) < end as u16
+        };
+        let inside = between(start, here, start + width) && between(front, there, front + length);
         inside.then_some([start, start + width])
     }
 }
@@ -506,6 +583,16 @@ pub struct Fighter {
     pub calls: u8,
     /// Coming down after losing a life. They cannot call until they touch the floor.
     pub returning: bool,
+    /// The kind of what they have in the hands, or 0.
+    pub armed: u8,
+    /// What they had in the hands the last time.
+    pub weapon: Option<Slot>,
+    /// They have a shadow, because they are in the air.
+    pub shadow: bool,
+    /// Lives.
+    pub lives: u8,
+    /// Points.
+    pub score: u32,
 }
 
 /// Number of an object that is not a player.
@@ -519,6 +606,8 @@ const DEPTH: usize = 1;
 const HEIGHT: usize = 2;
 /// Places of animations.
 const JUMP_ATTACK: u8 = 0x14;
+const STANDING_ARMED: u8 = 0x28;
+const WALKING_ARMED: u8 = 0x30;
 const OVER_ENEMY: u8 = 0x7C;
 /// The same, when an enemy throws the player.
 const THROWN: u8 = 0x8C;
@@ -626,7 +715,7 @@ impl Fighter {
         set_whole(&mut self.place[HEIGHT], ground.at(x, depth, height).1 as i16);
         self.speed = [0; 3];
         if self.state != State::Stand {
-            self.change(rules, State::Stand);
+            self.rest(rules, State::Stand);
             (self.damage, self.knocks, self.contact, self.message) = (0, false, Contact::None, 0);
             (self.attack, self.body, self.other, self.held, self.owed) =
                 (None, None, None, None, None);
@@ -668,8 +757,8 @@ impl Fighter {
         }
         match how {
             0 | 1 => {}
-            2 => return self.be_caught(rules, State::Caught),
-            3 => return self.be_caught(rules, State::CaughtBehind),
+            2 => return self.be_caught(rules, State::Caught, others),
+            3 => return self.be_caught(rules, State::CaughtBehind, others),
             _ => return,
         }
         let Some(enemy) = self.other.and_then(|other| others[usize::from(other)].as_ref()) else {
@@ -687,6 +776,7 @@ impl Fighter {
             return self.die(rules, others);
         }
         self.hurt = true;
+        self.drop(others);
         if falls {
             self.change(rules, State::Knocked);
             self.speed[HEIGHT] = -5 * ONE;
@@ -698,7 +788,8 @@ impl Fighter {
     }
 
     /// An enemy holds them.
-    fn be_caught(&mut self, rules: &Rules, state: State) {
+    fn be_caught(&mut self, rules: &Rules, state: State, others: &mut [Option<Enemy>]) {
+        self.drop(others);
         self.change(rules, state);
         (self.held, self.bounces) = (self.other, 0);
         self.speed[HEIGHT] = 0;
@@ -709,12 +800,27 @@ impl Fighter {
         self.change(rules, State::Stand);
     }
 
+    /// What they have in the hands falls.
+    fn drop(&mut self, others: &mut [Option<Enemy>]) {
+        if core::mem::take(&mut self.armed) != 0
+            && let Some(weapon) = self.weapon.take().and_then(|it| others[usize::from(it)].as_mut())
+        {
+            weapon.second_timer = order::DROPPED;
+        }
+    }
+
+    /// Standing, or landing, with what they have in the hands.
+    fn rest(&mut self, rules: &Rules, state: State) {
+        self.change(rules, if self.armed != 0 { state.armed() } else { state });
+    }
+
     fn lose(&mut self, damage: u8) {
         self.energy = (self.energy - i16::from(damage)).clamp(0, ENERGY);
     }
 
-    fn die(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+    fn die(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
         self.hurt = true;
+        self.drop(others);
         if self.held.take().is_some() {
             // The program marks the player, and not the enemy, which finds it by itself.
             self.struck |= struck::ALONE;
@@ -726,6 +832,7 @@ impl Fighter {
         self.bounces = 0;
         self.change(rules, State::Die);
         self.speed[HEIGHT] = -9 * ONE;
+        self.lives = self.lives.saturating_sub(1);
     }
 
     fn act(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
@@ -740,6 +847,17 @@ impl Fighter {
                     self.choose(rules, pad, others);
                 }
             }
+            State::ArmedStand => {
+                self.speed[HEIGHT] = 0;
+                self.choose(rules, pad, others);
+            }
+            State::Take => {
+                self.left_steps = self.left_steps.wrapping_sub(1);
+                if self.left_steps == 0 {
+                    self.choose(rules, pad, others);
+                }
+            }
+            State::Swing | State::Stab | State::Strike => self.strike(rules, pad, others),
             State::Idle => {
                 self.speed[HEIGHT] = 0;
                 self.advance(rules);
@@ -753,16 +871,21 @@ impl Fighter {
             | State::WalkUpAcross
             | State::WalkUp
             | State::WalkDownAcross
-            | State::WalkDown => {
+            | State::WalkDown
+            | State::ArmedWalk
+            | State::ArmedWalkUpAcross
+            | State::ArmedWalkUp
+            | State::ArmedWalkDownAcross
+            | State::ArmedWalkDown => {
                 self.speed[HEIGHT] = 0;
                 self.set_speed(rules);
                 self.advance(rules);
                 self.choose(rules, pad, others);
             }
-            State::JumpStart => {
+            State::JumpStart | State::ArmedJumpStart => {
                 self.left_steps = self.left_steps.wrapping_sub(1);
                 if self.left_steps == 0 {
-                    self.change(rules, State::Jump);
+                    self.follow(rules, State::Jump);
                     self.speed[HEIGHT] = rules.jump;
                     if pad.held & button::LEFT != 0 {
                         self.face(true);
@@ -773,21 +896,21 @@ impl Fighter {
                     }
                 }
             }
-            State::Jump => {
+            State::Jump | State::ArmedJump => {
                 self.speed[HEIGHT] += GRAVITY_UP;
                 self.steer(pad);
                 if pad.pressed & button::B != 0 {
                     self.keep_speed = true;
-                    self.change(rules, State::JumpAttack);
+                    self.follow(rules, State::JumpAttack);
                 }
             }
-            State::Land => {
+            State::Land | State::ArmedLand => {
                 self.left_steps = self.left_steps.wrapping_sub(1);
                 if self.left_steps == 0 {
-                    self.change(rules, State::Stand);
+                    self.follow(rules, State::Stand);
                 }
             }
-            State::JumpAttack => {
+            State::JumpAttack | State::ArmedJumpAttack => {
                 if let Some(steps) = self.stopped {
                     self.stopped = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
                 } else if contact == Contact::Landed {
@@ -808,20 +931,20 @@ impl Fighter {
                     self.choose(rules, pad, others);
                 }
             }
-            State::BackAttack => {
+            State::BackAttack | State::ArmedBackAttack => {
                 self.advance(rules);
                 if self.frame == 3 {
                     self.choose(rules, pad, others);
                 }
             }
-            State::BackLeapStart => {
+            State::BackLeapStart | State::ArmedBackLeapStart => {
                 self.left_steps = self.left_steps.wrapping_sub(1);
                 if self.left_steps == 0 {
-                    self.change(rules, State::BackLeap);
+                    self.follow(rules, State::BackLeap);
                     self.speed[HEIGHT] = -0x6_4000;
                 }
             }
-            State::BackLeap => {
+            State::BackLeap | State::ArmedBackLeap => {
                 if self.frame != 2 {
                     self.advance(rules);
                 }
@@ -843,7 +966,7 @@ impl Fighter {
                 self.advance(rules);
                 self.down_steps = self.down_steps.wrapping_sub(1);
                 if self.down_steps == 0 {
-                    self.hurt = false;
+                    (self.hurt, self.armed, self.weapon) = (false, 0, None);
                     self.change(rules, State::Stand);
                 }
             }
@@ -919,7 +1042,31 @@ impl Fighter {
         }
     }
 
-    fn hit(&mut self, rules: &Rules, pad: Pad, others: &[Option<Enemy>]) {
+    /// The state that follows one that may have something in the hands, whatever happened to it meanwhile.
+    fn follow(&mut self, rules: &Rules, next: State) {
+        let armed = State::ArmedStand as u8..=State::ArmedBackLeap as u8;
+        let next = if armed.contains(&(self.state as u8)) { next.armed() } else { next };
+        self.change(rules, next);
+    }
+
+    /// Using what they have in the hands.
+    fn strike(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+        self.advance(rules);
+        if self.state == State::Swing
+            && self.frame == 1
+            && let Some(weapon) = self.weapon.and_then(|it| others[usize::from(it)].as_mut())
+            && weapon.second_timer != order::NONE
+            && matches!(weapon.kind, kind::KNIFE | kind::PEPPER)
+        {
+            weapon.second_timer = order::THROWN;
+            self.armed = 0;
+        }
+        if self.frame == if self.state == State::Strike { 3 } else { 2 } {
+            self.choose(rules, pad, others);
+        }
+    }
+
+    fn hit(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
         self.advance(rules);
         if self.contact == Contact::Landed {
             (self.landed, self.series_steps) = (true, 10);
@@ -940,35 +1087,57 @@ impl Fighter {
     }
 
     /// What the buttons say, for one who is free to do anything.
-    fn choose(&mut self, rules: &Rules, pad: Pad, others: &[Option<Enemy>]) {
+    fn choose(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
         let has = |byte: u8, bit: u8| byte & bit != 0;
         if self.take_hold(rules, others) {
             return;
         }
+        let armed = self.armed != 0;
         if has(pad.held, button::B) && has(pad.pressed, button::C)
             || has(pad.held, button::B) && has(pad.held, button::C) && has(pad.pressed, button::B)
         {
             let state = if rules.number == ADAM { State::BackLeapStart } else { State::BackAttack };
-            return self.change(rules, state);
+            return self.rest(rules, state);
         }
         if has(pad.pressed, button::C) {
-            return self.change(rules, State::JumpStart);
+            return self.rest(rules, State::JumpStart);
         }
-        let again = core::mem::take(&mut self.again);
-        if again {
-            (self.keep, self.kept) = (true, (1, 2));
-        }
-        if again || has(pad.pressed, button::B) {
-            let mut next = State::Hit1;
-            if core::mem::take(&mut self.landed) {
-                self.keep = false;
-                next = self.series.next_hit();
+        if armed {
+            if has(pad.pressed, button::B) {
+                if !self.take(rules, others) {
+                    let state = self.choose_strike(others);
+                    self.change(rules, state);
+                }
+                return;
             }
-            if next == State::Hit1 {
-                self.series_steps = 16;
+            // It may not be there any more.
+            let weapon = self.weapon.and_then(|it| others[usize::from(it)]);
+            let has_it = |weapon: Enemy| {
+                weapon.doing == Doing::Carried && weapon.holder == Some(Who::Player)
+            };
+            if !weapon.is_some_and(has_it) {
+                (self.armed, self.weapon) = (0, None);
             }
-            self.series = next;
-            return self.change(rules, next);
+        } else {
+            let again = core::mem::take(&mut self.again);
+            if again {
+                (self.keep, self.kept) = (true, (1, 2));
+            }
+            if again || has(pad.pressed, button::B) {
+                if self.take(rules, others) {
+                    return;
+                }
+                let mut next = State::Hit1;
+                if core::mem::take(&mut self.landed) {
+                    self.keep = false;
+                    next = self.series.next_hit();
+                }
+                if next == State::Hit1 {
+                    self.series_steps = 16;
+                }
+                self.series = next;
+                return self.change(rules, next);
+            }
         }
         // With two opposite directions at once, up and right win.
         let across = has(pad.held, button::LEFT | button::RIGHT);
@@ -980,8 +1149,8 @@ impl Fighter {
             (_, true, false) => State::WalkDown,
             (_, _, true) => State::Walk,
             _ => {
-                if !matches!(self.state, State::Stand | State::Idle) {
-                    self.change(rules, State::Stand);
+                if self.armed != 0 || !matches!(self.state, State::Stand | State::Idle) {
+                    self.rest(rules, State::Stand);
                 }
                 return;
             }
@@ -990,7 +1159,67 @@ impl Fighter {
         if core::mem::replace(&mut self.walked, true) {
             (self.keep, self.kept) = (true, (self.frame, self.left_steps));
         }
-        self.begin(rules, next, left);
+        self.begin(rules, if self.armed != 0 { next.armed() } else { next }, left);
+    }
+
+    /// How they use what they have in the hands.
+    fn choose_strike(&self, others: &[Option<Enemy>]) -> State {
+        const ENEMIES: usize = 32;
+        /// This kind of object does not count.
+        const NOBODY: u8 = 0x16;
+        let weapon = self.weapon.and_then(|it| others[usize::from(it)]);
+        let [x, depth, _] = self.place.map(whole);
+        let near = |enemy: &Enemy| {
+            let [its, across] = [enemy.place[X], enemy.place[DEPTH]].map(whole);
+            let far = its.wrapping_sub(x);
+            let ahead = ((its as u16) < x as u16) == self.left;
+            enemy.kind != NOBODY
+                && ahead
+                && far.unsigned_abs() < 144
+                // Without sign: for the program nobody is near a player at the far edge of the street.
+                && ((depth - 12) as u16..(depth + 12) as u16).contains(&(across as u16))
+        };
+        match self.armed {
+            kind::BAT | kind::PIPE => State::Strike,
+            kind::BOTTLE if weapon.is_some_and(|weapon| weapon.broken) => State::Stab,
+            kind::KNIFE if others.iter().take(ENEMIES).flatten().any(near) => State::Stab,
+            _ => State::Swing,
+        }
+    }
+
+    /// Takes something from the floor. Says whether there was something.
+    fn take(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) -> bool {
+        if self.state == State::Take {
+            return false;
+        }
+        let place = self.place.map(whole);
+        let near = |thing: &Enemy| {
+            let [x, depth, height] =
+                core::array::from_fn(|i| whole(thing.place[i]).wrapping_sub(place[i]));
+            (-20..=20).contains(&x) && (-16..=16).contains(&depth) && (-8..=0).contains(&height)
+        };
+        let can = |thing: &Enemy| {
+            thing::is_prize(thing.kind)
+                || thing::is_weapon(thing.kind)
+                    && thing.second_timer == order::NONE
+                    && thing.timer < 3
+        };
+        let found = others.iter().position(|it| it.is_some_and(|it| near(&it) && can(&it)));
+        let Some(found) = found else { return false };
+        let weapon = others[found].map(|it| it.kind).filter(|kind| thing::is_weapon(*kind));
+        if let Some(kind) = weapon {
+            if self.armed != 0
+                && let Some(old) = self.weapon.and_then(|it| others[usize::from(it)].as_mut())
+            {
+                old.second_timer = order::NONE;
+            }
+            (self.armed, self.weapon) = (kind, Some(found as Slot));
+        }
+        if let Some(thing) = &mut others[found] {
+            (thing.holder, thing.second_timer) = (Some(Who::Player), order::TAKEN);
+        }
+        self.change(rules, State::Take);
+        true
     }
 
     /// Holds the enemy that is near enough, unless they are back to back. Says whether it does.
@@ -1027,7 +1256,7 @@ impl Fighter {
             lost
         }) {
             self.held = None;
-            return self.change(rules, State::Stand);
+            return self.rest(rules, State::Stand);
         }
         let behind = self.state == State::HoldBack;
         if pad.pressed & button::C != 0 {
@@ -1065,7 +1294,7 @@ impl Fighter {
             if self.hold_steps & 0x80 != 0 {
                 (self.message, self.held) = (0, None);
                 self.left = !self.left;
-                self.change(rules, State::Stand);
+                self.rest(rules, State::Stand);
             }
         }
     }
@@ -1074,7 +1303,7 @@ impl Fighter {
     fn caught(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
         self.speed[HEIGHT] = 0;
         match self.message {
-            3 => self.be_caught(rules, State::CaughtBehind),
+            3 => self.be_caught(rules, State::CaughtBehind, others),
             5 => self.be_free(rules),
             6 => {
                 self.thrown_steps = 5;
@@ -1100,7 +1329,7 @@ impl Fighter {
         const BLAZE_THROWS: (u8, u8) = (0x80, 0xF);
         self.speed[HEIGHT] = 0;
         match self.message {
-            2 => return self.be_caught(rules, State::Caught),
+            2 => return self.be_caught(rules, State::Caught, others),
             5 => return self.be_free(rules),
             _ => {}
         }
@@ -1176,7 +1405,7 @@ impl Fighter {
         if core::mem::replace(&mut self.passed, true) {
             // It is let go after passing twice.
             self.left = !self.left;
-            self.change(rules, State::Land);
+            self.rest(rules, State::Land);
             self.message = 0;
         } else {
             let state = if self.state == State::Vault { State::HoldBack } else { State::Hold };
@@ -1231,11 +1460,21 @@ impl Fighter {
     }
 
     /// Begins a state on the same side.
-    fn change(&mut self, rules: &Rules, state: State) {
+    pub(crate) fn change(&mut self, rules: &Rules, state: State) {
         self.begin(rules, state, self.left);
     }
 
     fn begin(&mut self, rules: &Rules, state: State, left: bool) {
+        self.begin_as_is(rules, state, left);
+        // What is used with both hands has other animations to stand and walk.
+        const TWO_HANDS: u8 = 4;
+        let changes = matches!(self.animation & !3, STANDING_ARMED | WALKING_ARMED);
+        if changes && matches!(self.armed, kind::BAT | kind::PIPE) {
+            self.animation += TWO_HANDS;
+        }
+    }
+
+    fn begin_as_is(&mut self, rules: &Rules, state: State, left: bool) {
         if (state, left) == (self.state, self.left) {
             return;
         }
@@ -1404,6 +1643,11 @@ impl Fighter {
                     self.speed[X] = 0;
                     self.speed[HEIGHT] = 0x1_8000;
                     self.change(rules, State::Fall);
+                    if core::mem::take(&mut self.armed) != 0
+                        && let Some(weapon) = self.weapon.take()
+                    {
+                        others[usize::from(weapon)] = None;
+                    }
                 }
                 return false;
             }
@@ -1426,7 +1670,7 @@ impl Fighter {
             self.hurt &= self.state != State::Knocked;
             if self.state != State::Knocked || core::mem::take(&mut self.on_feet) {
                 (self.owed, self.speed[HEIGHT]) = (None, 0);
-                self.change(rules, State::Land);
+                self.rest(rules, State::Land);
                 return false;
             }
         }
@@ -1522,6 +1766,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// With the animations of those who have weapons, and a first hit that reaches 40 pixels.
+    pub(crate) fn armed_rules() -> Rules {
+        const ARMED: u8 = 0x28;
+        const FIST: u8 = 0x10;
+        let mut rules = rules(0);
+        for state in State::ArmedStand as usize..=State::ArmedBackLeap as usize + 1 {
+            rules.places[state] = ARMED + state as u8 % 2 * 2;
+        }
+        rules.places[State::Hit1 as usize] = FIST;
+        let range = |start, length| Range { start, length };
+        let reach = Volume { x: range(0, 40), depth: range(-8, 16), height: range(-50, 50) };
+        let fist = rules.actions[usize::from(FIST) / 2].as_mut().unwrap();
+        fist.damage = [1; FRAMES];
+        for boxes in &mut fist.boxes {
+            boxes[0] = Some(reach);
+        }
+        rules
+    }
+
     pub(crate) fn fighter() -> Fighter {
         Fighter {
             state: State::Stand,
@@ -1567,6 +1830,11 @@ pub(crate) mod tests {
             struck: 0,
             calls: 1,
             returning: false,
+            armed: 0,
+            weapon: None,
+            shadow: false,
+            lives: 3,
+            score: 0,
         }
     }
 

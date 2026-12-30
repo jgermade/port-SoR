@@ -11,6 +11,9 @@ ROUND=NUMBER, from 0 on, changes the RAM so that the game starts in another roun
 ENEMY=KIND, a number, changes the RAM so that all the enemies are of that kind. BEHAVIOR=BITS sets
 those bits in what says how they behave, for what they seldom do.
 
+THINGS=STEPS changes the RAM so that something appears near the player every so many steps: weapons, what gives
+energy and the like, and barrels with one of them inside.
+
 ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
 what is heard.
 
@@ -33,11 +36,16 @@ PAD = {"start": 3, "up": 4, "down": 5, "left": 6, "right": 7}
 BUTTONS = {"Genesis Plus GX": {"a": 1, "b": 0, "c": 8}, "BlastEm": {"a": 0, "b": 8, "c": 11}}
 RAM = 0x10000
 # The enemies: where they are, how many, how long each is, and which kinds there are.
-ENEMIES, COUNT, SIZE, KINDS = 0xB900, 32, 0x80, range(0x21, 0x27)
+ENEMIES, COUNT, SIZE, KINDS = 0xB900, 32, 0x80, range(0x20, 0x27)
+PLAYER = 0xB800
+# Places for things that the program uses for nothing else when it is calm, and the things: their kinds.
+THING_PLACES = range(0xD080, 0xCC80, -SIZE)
+BARREL, THINGS = 0x11, (0x08, 0x09, 0x0A, 0x0C, 0x11, 0x0B, 0x47, 0x11, 0x08, 0x4B, 0x0C, 0x4C, 0x11, 0x4F, 0x09, 0x3F, 0x40)
 SOUND_ORDERS = 0xF00A  # Three bytes.
 ASK = 0x1069E  # The routine that puts something there.
 CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
+DONE = 0xFA00  # 1 when a step has ended.
 
 
 class SystemInfo(c.Structure):
@@ -122,13 +130,15 @@ def main():
         rom = archive.read(archive.namelist()[0])
     if orders is not None:
         rom = without_own_orders(rom)
-    section = reads = 0
+    section = reads = steps = 0
     memory = picture = None
     frame = 0
     scenes = set()
     start_round = int(os.environ["ROUND"]) if "ROUND" in os.environ else None
     enemy = int(os.environ.get("ENEMY") or "0", 0)
     behavior = int(os.environ.get("BEHAVIOR") or "0", 0)
+    things = int(os.environ.get("THINGS") or "0")
+    put = 0
     sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
@@ -146,11 +156,32 @@ def main():
             swapped[::2], swapped[1::2] = ram[1::2], ram[::2]
             return swapped
 
+        def put_thing(ram):
+            nonlocal put
+            place = next((at for at in THING_PLACES if not ram[at]), None)
+            if place is None or ram[MODE] != PLAYING or ram[PLAYER] != 1:
+                return
+            kind = THINGS[put % len(THINGS)]
+            put += 1
+            x, depth, height = (int.from_bytes(ram[PLAYER + at:PLAYER + at + 2]) for at in (0x10, 0x14, 0x18))
+            x += (-12, 12, 40, -40)[put % 4]
+            words = {0x10: x, 0x14: depth, 0x18: height}
+            new = {at + i: byte for at, word in words.items() for i, byte in enumerate((word & 0xFFFF).to_bytes(2))}
+            new |= {0x41: put // 3 % 12} if kind == BARREL else {}
+            for at, byte in new.items() | {(0, kind)}:
+                c.memset(memory + (place + at ^ 1), byte, 1)
+
         def look():
             """Writes the RAM. The cores ask for the inputs at the start of the vertical blank, before the
             game notices it: at that moment the step that ends there is complete, as in MAME."""
-            nonlocal section, reads
+            nonlocal section, reads, steps
             ram = work_ram()
+            count = int.from_bytes(ram[READS:READS + 2])
+            if things and ram[DONE] and count != steps and count % things == 0:
+                # In the first picture of the step, so that it is there when the step ends.
+                put_thing(ram)
+                ram = work_ram()
+            steps = count if ram[DONE] else steps
             out.write(ram)
             if start_round is not None and ram[MODE] != PLAYING:
                 # The low byte of the number, in the order of this computer.
@@ -159,7 +190,9 @@ def main():
                 # Only before they begin to do something.
                 if ram[at] in KINDS and ram[at + 0x30] == 0:
                     c.memset(memory + (at ^ 1), enemy, 1)
-                    c.memset(memory + (at + 0x40 ^ 1), ram[at + 0x40] | behavior, 1)
+                    # Those of kind $20 only know two ways of behaving.
+                    keep = 0xF1 if enemy == 0x20 else 0xFF
+                    c.memset(memory + (at + 0x40 ^ 1), ram[at + 0x40] & keep | behavior, 1)
             if orders is not None:
                 now = [order for at, order in orders if at == frame]
                 for i in range(3):

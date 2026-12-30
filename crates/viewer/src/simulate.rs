@@ -2,7 +2,7 @@
 
 use crate::compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, word};
 use port_sor_core::{
-    enemy::{self, Doing, Enemy, Who, kind},
+    enemy::{self, Doing, Enemy, Who, kind, thing},
     ground::Ground,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
     police::{self, Police},
@@ -41,6 +41,8 @@ const POLICE: [usize; 3] = [0xFA1A, 0xFB40, 0xFA41];
 const ALONE: [usize; 4] = [0xFA1F, 0xFA0D, 0xFA14, 0xFA15];
 /// Times that the first player can call them.
 const CALLS: usize = 0xFF21;
+const LIVES: usize = 0xFF20;
+const SCORE: usize = 0xFF09;
 
 fn long(data: &[u8], at: usize) -> i32 {
     i32::from(word(data, at)) << 16 | i32::from(word(data, at + 2))
@@ -62,12 +64,8 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
     let (state, left) = match (State::from_code(object[0x30]), object[0x30]) {
         (Some(state), _) => state,
         (None, 0..=1) => return Err("the start"),
-        (None, 0x28..=0x4F) => return Err("something in the hands"),
         _ => return Err("held by an enemy"),
     };
-    if object[0x60] != 0 {
-        return Err("something in the hands");
-    }
     let place = |at: usize| -> Option<Placed> {
         let place = std::array::from_fn(|i| word(object, at + 2 * i) as i16);
         (place != [0; 6]).then_some(place)
@@ -123,7 +121,19 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         knocks: has(0x42, 0),
         struck: object[0x37],
         calls: ram[CALLS],
+        armed: object[0x60],
+        weapon: slot(word(object, 0x5E)),
+        shadow: has(1, 5),
+        lives: ram[LIVES],
+        score: score(ram),
     })
+}
+
+/// Six digits.
+fn score(ram: &[u8]) -> u32 {
+    ram[SCORE..][..3]
+        .iter()
+        .fold(0, |sum, two| sum * 100 + u32::from(two >> 4) * 10 + u32::from(two & 15))
 }
 
 fn read_police(ram: &[u8]) -> Option<Police> {
@@ -139,6 +149,13 @@ fn read_police(ram: &[u8]) -> Option<Police> {
 fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let object = &ram[OTHERS + index * 0x80..][..0x80];
     let pair = |at: usize| [word(object, at), word(object, at + 2)];
+    let thing = thing::is_thing(object[0]);
+    let only = |has: bool, at: usize| if has { object[at] } else { 0 };
+    let who = |at: usize| match word(object, at) {
+        0 => None,
+        pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
+    };
+    let armed = matches!(object[0], kind::KNIFER | kind::BATTER);
     (object[0] != 0).then(|| Enemy {
         kind: object[0],
         doing: if object[0] == police::KIND {
@@ -160,15 +177,12 @@ fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         energy: word(object, 0x32) as i16,
         strength: object[0x34],
         struck: object[0x37],
-        toucher: match word(object, 0x3E) {
-            0 => None,
-            pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
-        },
+        toucher: who(0x3E),
         behavior: object[0x40],
         goal: pair(0x60).map(|word| word as i16),
         pace: word(object, 0x64),
         distance: pair(0x66).map(|word| word as i16),
-        part: object[0x4A],
+        part: object[if thing { 0x56 } else { 0x4A }],
         grip: object[0x4B],
         timer: object[0x50],
         second_timer: object[0x51],
@@ -181,6 +195,18 @@ fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         seen_speed: if object[0] == kind::LEAPER { word(object, 0x54) as i16 } else { 0 },
         blinks: (object[0x46], object[0x47]),
         wandered: (word(object, 0x6C), object[0x6E]),
+        stays: object[1] & 8 != 0,
+        shadow: object[1] & 0x20 != 0,
+        no_shadow: object[1] & 0x40 != 0,
+        armed: armed && object[0x48] & 8 != 0,
+        weapon: if armed { slot(word(object, 0x6A)) } else { None },
+        holder: if thing { who(0x52) } else { None },
+        contact: only(thing, 0x7C),
+        broken: object[0] == thing::kind::BOTTLE && object[0x54] != 0,
+        drop: only(thing, 0x41),
+        solid: object[0x3A] & 1 != 0,
+        puffs: only(object[0] == thing::kind::PEPPER, 0x59),
+        points: only(!thing, 0x39),
     })
 }
 
@@ -201,6 +227,16 @@ fn open(enemy: &mut Option<Enemy>, ram: &[u8], index: usize) {
         ours.visible = now.visible;
         ours.done |= now.done & 1 << 2;
     }
+}
+
+/// Whether an object that we do not have breaks in this step: it goes away, or begins to do something else.
+fn breaks(before: &[u8], ram: &[u8]) -> bool {
+    const ENEMIES: usize = 32;
+    (0..ENEMIES).any(|index| {
+        let [was, now] = [before, ram].map(|ram| read_other(ram, index));
+        let state = OTHERS + index * 0x80 + 0x30;
+        was.is_some() && !is_ours(&was) && (now.is_none() || before[state] != ram[state])
+    })
 }
 
 fn is_ours(other: &Option<Enemy>) -> bool {
@@ -389,6 +425,10 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             for (index, other) in ours.others.iter_mut().enumerate() {
                 let now = read_other(&before, index);
                 if !is_ours(&now) {
+                    if now.is_none() && is_ours(other) {
+                        println!("enemy {index}, step {count}: gone\n  ours   {other:x?}");
+                        enemies.wrong += 1;
+                    }
                     foreign |= now.is_some() && index < 32;
                     *other = now;
                 } else if !is_ours(other) {
@@ -419,21 +459,30 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             let obstacles = obstacles(&before);
             let around = around(ground, &obstacles, &before);
             let acting: Vec<bool> = ours.others.iter().map(is_ours).collect();
+            let foreigners: Vec<bool> =
+                ours.others.iter().map(|other| other.is_some() && !is_ours(other)).collect();
             // It goes away when it opens.
             let behind = |index| shutter(&before, index).or_else(|| shutter(&ram, index));
-            for (index, acts) in acting.iter().enumerate() {
-                if *acts {
+            for (index, foreigner) in foreigners.iter().enumerate() {
+                // Those that have just been made act in this same step.
+                if is_ours(&ours.others[index]) {
                     if behind(index).is_some_and(|shutter| shutter < index) {
                         open(&mut ours.others[index], &ram, index);
                     }
                     ours.act(index, players, rules, &around);
                 } else {
                     let boxes = ours.others[index].map(|other| other.boxes);
-                    ours.others[index] = read_other(&ram, index).map(|other| Enemy {
-                        boxes: boxes.unwrap_or(other.boxes),
-                        doing: Doing::Foreign,
-                        ..other
-                    });
+                    let now = read_other(&ram, index);
+                    if *foreigner && now.is_some() {
+                        ours.cast_shadow(index);
+                    }
+                    ours.others[index] = now
+                        .filter(|now| *foreigner || now.doing == Doing::Foreign)
+                        .map(|other| Enemy {
+                            boxes: boxes.unwrap_or(other.boxes),
+                            doing: Doing::Foreign,
+                            ..other
+                        });
                     // It may have touched the player.
                     if theirs.other == Some(index as Slot) {
                         let player = &mut ours.player;
@@ -444,7 +493,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            ours.draw(rules, &around);
+            // They are drawn after the police goes.
+            ours.draw(rules, &Around { police: read_police(&ram), ..around });
             for (index, other) in ours.others.iter_mut().enumerate() {
                 if behind(index).is_some_and(|shutter| shutter > index) {
                     open(other, &ram, index);
@@ -462,7 +512,14 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             if [&before, &ram].map(|ram| word(ram, SCRIPT)) == STOPS {
                 ours.come_back(&around);
             }
-            for index in (0..OBJECTS).filter(|index| acting[*index]) {
+            // Those of the original make others too.
+            let made = |index: &usize| {
+                let new = [ours.others[*index], read_other(&ram, *index)];
+                !foreigners.contains(&true) && new.iter().any(is_ours)
+            };
+            let compared: Vec<usize> =
+                (0..OBJECTS).filter(|index| acting[*index] || made(index)).collect();
+            for index in compared {
                 let now = read_other(&ram, index);
                 let was = read_other(&before, index).map_or(Doing::Foreign, |enemy| enemy.doing);
                 let what = format!("enemy {index}, step {count}: {was:?} foreign {foreign}");
@@ -471,6 +528,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     now.filter(|now| ours.others[index].is_some() || now.doing != Doing::Foreign);
                 if others_chose && ours.others[index] != now {
                     enemies.wait("another object chose first");
+                } else if ours.others[index] != now && was == Doing::Fly && breaks(&before, &ram) {
+                    enemies.wait("a weapon broke an object that is not ours");
                 } else {
                     enemies.compare(format!("{was:?}"), what, &ours.others[index], &now);
                 }

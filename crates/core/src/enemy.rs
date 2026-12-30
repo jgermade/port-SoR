@@ -1,10 +1,12 @@
 //! What an enemy does in each step of the first game.
 //!
-//! So far those of five kinds, without weapons. In the program an enemy is an object of 128 bytes, and the table at
+//! Those of the first seven kinds, and the things that they and the player use. In the program an enemy is an object of 128 bytes, and the table at
 //! `$00B236` says what each kind does. They choose with random numbers and with the count of steps.
 
+mod armed;
 mod holder;
 mod leaper;
+pub mod thing;
 mod thrower;
 mod whipper;
 
@@ -21,10 +23,14 @@ use alloc::vec::Vec;
 
 /// The kinds of enemies that are here.
 pub mod kind {
+    /// It has a knife.
+    pub const KNIFER: u8 = 0x20;
     /// It holds the player from behind, so that others hit them.
     pub const HOLDER: u8 = 0x21;
     /// The first one of the game.
     pub const COMMON: u8 = 0x22;
+    /// It has a bat, or a pipe.
+    pub const BATTER: u8 = 0x23;
     /// It slides along the floor, and throws the player.
     pub const THROWER: u8 = 0x24;
     /// It jumps, and kicks from far.
@@ -38,9 +44,13 @@ const FIRST_KIND: u8 = 0x20;
 const LAST_KIND: u8 = 0x26;
 /// How much each direction advances across and along, in 1/65536.
 const DIRECTIONS: u32 = 0x2_705E;
-/// The state that an enemy decides, by behavior. Three kinds have such a table.
-const DECISIONS: [(u8, u32); 3] =
-    [(kind::COMMON, 0xDDDA), (kind::LEAPER, 0xE94A), (kind::WHIPPER, 0xF0F6)];
+/// The state that an enemy decides, by behavior. Some kinds have such a table.
+const DECISIONS: [(u8, u32); 4] = [
+    (kind::KNIFER, 0xD6BC),
+    (kind::COMMON, 0xDDDA),
+    (kind::LEAPER, 0xE94A),
+    (kind::WHIPPER, 0xF0F6),
+];
 /// Steps that they walk along, and how: speed and steps of each frame.
 const WANDER_STEPS: u32 = 0x1_033A;
 const WANDER: u32 = 0xDD68;
@@ -165,6 +175,36 @@ pub enum Doing {
     Beg,
     /// Behind a shutter, until the player comes.
     BreakIn,
+    /// Going near the player with a weapon.
+    ComeArmed,
+    /// Running past the player with a knife ahead.
+    RunPast,
+    /// Throwing the knife.
+    ThrowWeapon,
+    /// A thing that has just been put there. See [`thing`].
+    Appear,
+    /// On the floor.
+    Lie,
+    /// Falling.
+    Drop,
+    /// Thrown.
+    Fly,
+    /// In the hands of somebody.
+    Carried,
+    /// About to vanish.
+    Blink,
+    /// Falling after hitting a wall.
+    Bounce,
+    /// Nothing is left of it.
+    Vanish,
+    /// Pepper that has reached the floor.
+    Burst,
+    /// The first puff of its cloud.
+    FirstPuff,
+    /// Another puff.
+    Puff,
+    /// Broken.
+    Break,
     /// Not an enemy: what waits for the fire. See [`crate::police`].
     Police,
     /// Something that is not here. Others touch it, but it does not act.
@@ -186,6 +226,21 @@ impl Doing {
     /// The values of each kind.
     fn own(kind: u8) -> &'static [(u8, Self)] {
         match kind {
+            kind::KNIFER => &[
+                (8, Self::Wait),
+                (9, Self::Approach),
+                (0xA, Self::ThrowWeapon),
+                (0xB, Self::Fall),
+                (0xC, Self::RunPast),
+                (0xD, Self::ComeArmed),
+            ],
+            kind::BATTER => &[
+                (8, Self::Wait),
+                (9, Self::Hit),
+                (0xA, Self::ComeArmed),
+                (0xB, Self::Fall),
+                (0xC, Self::Charge),
+            ],
             kind::HOLDER => &[
                 (8, Self::Sneak),
                 (9, Self::Grip),
@@ -234,14 +289,18 @@ impl Doing {
                 (0xB, Self::Reel),
                 (0xC, Self::Beg),
             ],
-            _ => &[],
+            kind => thing::own(kind),
         }
     }
 
     /// What a value of the program is for a kind of enemy. All is foreign for the kinds that are not here.
     pub fn from_code(kind: u8, code: u8) -> Self {
         let own = Self::own(kind);
-        let mut all = own.iter().chain(if own.is_empty() { &[][..] } else { &Self::SHARED });
+        let mut all = own.iter().chain(if own.is_empty() || thing::is_thing(kind) {
+            &[][..]
+        } else {
+            &Self::SHARED
+        });
         all.find(|(value, _)| *value == code).map_or(Self::Foreign, |(_, doing)| *doing)
     }
 }
@@ -254,10 +313,13 @@ type Action = (u8, Vec<Option<[u8; 2]>>);
 pub struct Rules {
     /// By kind, from [`FIRST_KIND`] on.
     actions: Vec<Vec<Option<Action>>>,
+    things: thing::Things,
+    /// By kind.
+    of_things: Vec<(u8, Vec<Option<Action>>)>,
     boxes: Vec<Option<Volume>>,
     directions: Vec<[u16; 2]>,
     /// The state, and what it has already done.
-    decisions: [(u8, [[u8; 2]; 6]); 3],
+    decisions: [(u8, [[u8; 2]; 6]); 4],
     wander_steps: [u8; 8],
     /// Speed in 1/256 of a pixel, and steps of each frame.
     wander: [(u16, [u8; 2]); 4],
@@ -285,11 +347,13 @@ impl Rules {
             let boxes = boxes.map(|f| (!f.pieces.is_empty()).then_some([f.attack.0, f.body.0]));
             Ok(Some((animation.duration, boxes.collect())))
         };
+        // The first animation goes after the table.
+        let all_actions = |table| {
+            (0..word(table)? / 2).map(|place| action(table, place)).collect::<Result<Vec<_>, _>>()
+        };
         let actions = |kind: u8| {
             let entry = ANIMATIONS + 4 * u32::from(kind - FIRST_KIND);
-            let table = rom.u32(entry).ok_or(DataError { address: entry })?;
-            // The first animation goes after the table.
-            (0..word(table)? / 2).map(|place| action(table, place)).collect()
+            all_actions(rom.u32(entry).ok_or(DataError { address: entry })?)
         };
         let paces = |address| {
             let mut all = [(0, [0; 2]); 4];
@@ -333,6 +397,10 @@ impl Rules {
             .ok_or(DataError { address: CIRCLE_NEXT })?;
         Ok(Self {
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
+            things: thing::Things::read(rom)?,
+            of_things: thing::tables()
+                .map(|(kind, table)| Ok((kind, all_actions(table)?)))
+                .collect::<Result<_, _>>()?,
             boxes,
             directions: (0..64)
                 .map(|i| Ok([word(DIRECTIONS + 4 * i)?, word(DIRECTIONS + 4 * i + 2)?]))
@@ -355,7 +423,10 @@ impl Rules {
     }
 
     fn action(&self, kind: u8, animation: u8) -> Option<&Action> {
-        let actions = self.actions.get(usize::from(kind.checked_sub(FIRST_KIND)?))?;
+        let actions = match kind.checked_sub(FIRST_KIND).filter(|_| kind <= LAST_KIND) {
+            Some(place) => self.actions.get(usize::from(place))?,
+            None => &self.of_things.iter().find(|(of, _)| *of == kind)?.1,
+        };
         actions.get(usize::from(animation / 2))?.as_ref()
     }
 
@@ -434,6 +505,30 @@ pub struct Enemy {
     pub blinks: (u8, u8),
     /// Step in which it began to wander, and how many times it did it one after the other.
     pub wandered: (u16, u8),
+    /// It stays when it is out of the picture.
+    pub stays: bool,
+    /// It has a shadow, because it is in the air.
+    pub shadow: bool,
+    /// It never has it.
+    pub no_shadow: bool,
+    /// It has a weapon ready.
+    pub armed: bool,
+    /// The weapon that it had the last time.
+    pub weapon: Option<Slot>,
+    /// Who has this weapon, or had it.
+    pub holder: Option<Who>,
+    /// What touched this thing since it acted, as the program has it. See [`thing`].
+    pub contact: u8,
+    /// A bottle that is broken.
+    pub broken: bool,
+    /// What is inside something that can be broken.
+    pub drop: u8,
+    /// It cannot be walked through.
+    pub solid: bool,
+    /// How many puffs a cloud has.
+    pub puffs: u8,
+    /// Which of the amounts of points it gives when it goes away.
+    pub points: u8,
 }
 
 /// What an enemy finds when it acts.
@@ -519,6 +614,18 @@ impl Enemy {
             seen_speed: 0,
             blinks: (0, 0),
             wandered: (0, 0),
+            stays: false,
+            shadow: false,
+            no_shadow: false,
+            armed: false,
+            weapon: None,
+            holder: None,
+            contact: 0,
+            broken: false,
+            drop: 0,
+            solid: false,
+            puffs: 0,
+            points: 0,
         }
     }
 
@@ -569,10 +676,15 @@ impl Enemy {
         self.animation & 2 != 0
     }
 
+    /// Whose animations it has.
+    fn look(&self) -> u8 {
+        if self.broken { thing::BROKEN } else { self.kind }
+    }
+
     fn begin(&mut self, rules: &Rules, animation: u8, left: bool) {
         self.animation = animation & !2 | u8::from(left) << 1;
         self.frame = 0;
-        if let Some((steps, boxes)) = rules.action(self.kind, self.animation) {
+        if let Some((steps, boxes)) = rules.action(self.look(), self.animation) {
             (self.steps, self.left_steps) = (*steps, *steps);
             if let Some(Some(boxes)) = boxes.first() {
                 self.boxes = *boxes;
@@ -596,6 +708,10 @@ impl Enemy {
         };
         let who = match self.toucher {
             Some(Who::Other(slot)) => match &scene.others[usize::from(slot)] {
+                // A weapon has a holder, unless it was there.
+                Some(other) if usize::from(slot) >= thing::HANDS.start => {
+                    other.holder.or(self.toucher)
+                }
                 Some(other) => other.toucher,
                 None => None,
             },
@@ -611,7 +727,24 @@ impl Enemy {
 
     /// What the enemy does in a step. Says whether it is still there.
     pub(crate) fn act(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        if thing::is_thing(self.kind) {
+            return self.act_as_thing(rules, scene);
+        }
+        let armed = matches!(self.kind, kind::KNIFER | kind::BATTER);
         match self.doing {
+            Doing::Decide if self.kind == kind::BATTER => self.come_armed(rules, scene),
+            Doing::Down if armed => {
+                self.be_disarmed(scene);
+                self.down(rules, scene);
+            }
+            Doing::Die if armed => return self.die_armed(rules, scene),
+            Doing::Wait if armed => self.wait_armed(rules, scene),
+            Doing::Approach if armed => self.stab(rules, scene),
+            Doing::Hit if armed => self.swing(rules, scene),
+            Doing::Charge if armed => self.rush(rules, scene),
+            Doing::ComeArmed => self.come_armed(rules, scene),
+            Doing::RunPast => self.run_past(rules, scene),
+            Doing::ThrowWeapon => self.throw_knife(rules, scene),
             Doing::Decide if self.kind == kind::HOLDER => self.go_behind(rules, scene),
             Doing::Decide if self.kind == kind::THROWER => self.go_around(rules, scene),
             Doing::Decide => (self.doing, self.done) = rules.decision(self),
@@ -622,7 +755,7 @@ impl Enemy {
             Doing::Down | Doing::Fall => self.down(rules, scene),
             Doing::Stop => self.stop(rules, scene),
             Doing::Held => self.held(rules, scene),
-            Doing::Die => return self.die(scene),
+            Doing::Die => return self.die(rules, scene),
             Doing::Wander => self.wander(rules, scene),
             Doing::Wait => self.wait(rules, scene),
             Doing::Approach => self.approach(rules, scene),
@@ -670,7 +803,7 @@ impl Enemy {
             Doing::Whip => self.whip(rules, scene),
             Doing::Beg => self.beg(rules, scene),
             Doing::BreakIn => self.break_in(rules, scene),
-            Doing::Foreign => {}
+            _ => {}
         }
         true
     }
@@ -964,7 +1097,10 @@ impl Enemy {
     fn wander(&mut self, rules: &Rules, scene: &mut Scene) {
         const FROM_RIGHT: u8 = 2;
         if self.first(0) {
-            self.begin_to_player(rules, STAND, scene.player);
+            // Those with a weapon go on as they were.
+            if !matches!(self.kind, kind::KNIFER | kind::BATTER) {
+                self.begin_to_player(rules, STAND, scene.player);
+            }
             self.set_steps(4, 1);
             self.animated = true;
             let [x, depth] = [X, DEPTH].map(|i| whole(scene.player.place[i]));
@@ -1064,7 +1200,10 @@ impl Enemy {
                     false
                 }
                 Touch::Near => return self.go(Doing::Held),
-                Touch::Thrown(true) => return self.go(Doing::Down),
+                Touch::Thrown(true) => {
+                    let pepper = self.toucher_kind(scene) == Some(thing::kind::PEPPER);
+                    return self.go(if pepper { Doing::Stop } else { Doing::Down });
+                }
                 _ => true,
             }
         };
@@ -1074,7 +1213,12 @@ impl Enemy {
         if again {
             match self.toucher {
                 Some(Who::Player) => scene.player.contact = Contact::None,
-                Some(Who::Other(_)) | None => {}
+                Some(Who::Other(slot)) => {
+                    if let Some(other) = &mut scene.others[usize::from(slot)] {
+                        other.contact = 0;
+                    }
+                }
+                None => {}
             }
         } else if struck {
             self.energy = self.energy.wrapping_sub(i16::from(self.toucher_damage(scene)));
@@ -1407,7 +1551,7 @@ impl Enemy {
         false
     }
 
-    fn die(&mut self, scene: &mut Scene) -> bool {
+    fn die(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
         if self.first(0) {
             self.animation = self.animation & 2 | FALLING;
             (self.frame, self.animated, self.blinks) = (2, false, (8, 16));
@@ -1417,6 +1561,7 @@ impl Enemy {
         if self.blinks.1 == 0 {
             self.blinks.0 = self.blinks.0.wrapping_sub(1);
             if self.blinks.0 == 0 {
+                rules.things.reward(self.points, scene.player);
                 return false;
             }
             self.visible = !self.visible;
@@ -1494,7 +1639,13 @@ impl Enemy {
             let Some(other) = scene.others[usize::from(*slot)].as_ref() else { continue };
             let hit = self.meets(rules, self.boxes[1], other, other.boxes[0]);
             if seen && (hit || self.meets(rules, self.boxes[0], other, other.boxes[1])) {
-                return Some((*slot, hit));
+                let slot = *slot;
+                if let Some(other) =
+                    scene.others[usize::from(slot)].as_mut().filter(|o| thing::is_thing(o.kind))
+                {
+                    other.contact = Touch::Thrown(hit).code();
+                }
+                return Some((slot, hit));
             }
         }
         None
@@ -1549,9 +1700,20 @@ impl Enemy {
             }
             Touch::Struck => self.go(Doing::Hurt),
             Touch::Near => self.go(Doing::Held),
-            Touch::Thrown(_) => {
+            Touch::Thrown(hit) => {
+                let weapon = match self.toucher {
+                    Some(Who::Other(slot)) if usize::from(slot) >= thing::HANDS.start => {
+                        scene.others[usize::from(slot)]
+                    }
+                    _ => None,
+                };
+                if hit && weapon.is_some_and(|weapon| weapon.kind == thing::kind::PEPPER) {
+                    self.go(Doing::Stop);
+                    return None;
+                }
                 self.go(Doing::Down);
-                self.energy = self.energy.wrapping_sub(2);
+                let damage = weapon.map_or(2, |weapon| weapon.strength);
+                self.energy = self.energy.wrapping_sub(damage.into());
             }
         }
         None
@@ -1564,6 +1726,13 @@ impl Enemy {
                 scene.others[usize::from(slot)].as_ref().map_or(0, |other| other.strength)
             }
             None => 0,
+        }
+    }
+
+    fn toucher_kind(&self, scene: &Scene) -> Option<u8> {
+        match self.toucher {
+            Some(Who::Other(slot)) => scene.others[usize::from(slot)].map(|other| other.kind),
+            _ => None,
         }
     }
 
@@ -1826,7 +1995,8 @@ impl Enemy {
     /// Draws it, which is when the frames advance. Says whether it is still there: the program removes what is far.
     pub(crate) fn draw(&mut self, rules: &Rules, around: &Around) -> bool {
         const ORIGIN: i16 = 128;
-        if !self.visible {
+        // What has just been made, by an object that comes after it, waits for the next step.
+        if !self.visible || self.doing == Doing::Appear {
             return true;
         }
         let [x, depth, height] = self.place.map(whole);
@@ -1835,11 +2005,11 @@ impl Enemy {
             (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(around.camera[1]);
         let near = (-0x380..0x500).contains(&x) && (16..512).contains(&y);
         // The picture moves on its own while the police come.
-        if !near && around.police.is_none() {
+        if !near && !self.stays && around.police.is_none() {
             return false;
         }
         self.screen = [x as u16, y as u16];
-        let Some((_, boxes)) = rules.action(self.kind, self.animation) else {
+        let Some((_, boxes)) = rules.action(self.look(), self.animation) else {
             return true;
         };
         if let Some(Some(boxes)) = boxes.get(usize::from(self.frame)) {
@@ -1873,6 +2043,20 @@ enum Touch {
     Thrown(bool),
 }
 
+impl Touch {
+    /// As the program has it.
+    fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Hits => 1,
+            Self::Struck => 2,
+            Self::Near => 3,
+            Self::Thrown(false) => 4,
+            Self::Thrown(true) => 5,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1897,7 +2081,11 @@ pub(crate) mod tests {
             boxes[usize::from(i)] = volume(range(-40, 80));
         }
         Rules {
-            actions: vec![(0..20).map(action).collect(); 7],
+            actions: vec![(0..32).map(action).collect(); 7],
+            things: thing::Things::default(),
+            of_things: thing::tables()
+                .map(|(kind, _)| (kind, (0..11).map(|place| action(2 * place)).collect()))
+                .collect(),
             boxes,
             directions: vec![[0x8000, 0x8000]; 64],
             decisions: DECISIONS.map(|(kind, _)| (kind, [[9, 0]; 6])),

@@ -3,7 +3,7 @@
 //! The program waits for the picture between both parts. Each object finds what the objects before it have just done.
 
 use crate::{
-    enemy::{self, Doing, Enemy, Scene},
+    enemy::{self, Doing, Enemy, Scene, Who, thing},
     player::{Around, Fighter, Pad, Rules, Slot},
 };
 
@@ -27,6 +27,7 @@ impl World {
     /// The first part.
     pub fn move_player(&mut self, rules: &Rules, pad: Pad, around: &Around) {
         self.player.step(rules, pad, around, &mut self.others);
+        thing::cast_shadow(&mut self.others, &mut self.player, Who::Player);
     }
 
     /// The second part: all the enemies.
@@ -52,6 +53,13 @@ impl World {
         if enemy.act(rules, &mut scene) {
             self.others[index] = Some(enemy);
         }
+        self.cast_shadow(index);
+    }
+
+    /// What the program does after each object acts, even if it is not one of ours.
+    pub fn cast_shadow(&mut self, index: usize) {
+        let whose = Who::Other(index as Slot);
+        thing::cast_shadow(&mut self.others, &mut self.player, whose);
     }
 
     /// After the second part, when the picture stops at the end of a street: nobody stays behind.
@@ -189,6 +197,10 @@ mod tests {
 
     #[test]
     fn the_police_stops_the_enemies_and_burns_them() {
+        let police = |world: &World| {
+            let all = world.others.iter().flatten();
+            all.filter(|other| other.doing == Doing::Police).count()
+        };
         let mut world = world(&[200, 201, 202]);
         // It does not touch this one, at the end of a round.
         world.others[2].as_mut().unwrap().kind = 0x2B;
@@ -197,9 +209,9 @@ mod tests {
         let call = Pad { held: button::A, pressed: button::A };
         let calm = around(&ground);
         world.move_player(&players, call, &Around { alone: true, ..calm });
-        assert_eq!((world.player.calls, doing(&world, 32)), (1, None));
+        assert_eq!((world.player.calls, police(&world)), (1, 0));
         world.move_player(&players, call, &calm);
-        assert_eq!((world.player.calls, doing(&world, 32)), (0, Some(Doing::Police)));
+        assert_eq!((world.player.calls, police(&world)), (0, 1));
         let [first, second, last] = [0, 1, 2].map(|i| world.others[i].unwrap());
         assert_eq!((first.doing, first.energy, second.part), (Doing::Stop, -1, 1));
         assert_eq!(last.doing, Doing::Decide);
@@ -207,10 +219,10 @@ mod tests {
         // Nobody moves meanwhile.
         world.others[2] = None;
         world.player.speed[1] = ONE;
-        let before = world.player;
-        let mut police = Police::default();
+        let before = Fighter { shadow: false, ..world.player };
+        let mut fire = Police::default();
         for _ in 0..50 {
-            let around = Around { police: Some(police), ..calm };
+            let around = Around { police: Some(fire), ..calm };
             world.move_player(&players, call, &around);
             world.move_enemies(&players, &rules, &around);
         }
@@ -219,12 +231,12 @@ mod tests {
 
         // The fire only reaches the first one, and then all.
         world.others[0].as_mut().unwrap().place[1] = 90 * ONE;
-        police.line = 60;
-        world.move_enemies(&players, &rules, &Around { police: Some(police), ..calm });
+        fire.line = 60;
+        world.move_enemies(&players, &rules, &Around { police: Some(fire), ..calm });
         assert_eq!([0, 1].map(|i| doing(&world, i)), [Some(Doing::Down), Some(Doing::Stop)]);
-        police.ends = true;
-        world.move_enemies(&players, &rules, &Around { police: Some(police), ..calm });
-        assert_eq!([1, 32].map(|i| doing(&world, i)), [Some(Doing::Down), None]);
+        fire.ends = true;
+        world.move_enemies(&players, &rules, &Around { police: Some(fire), ..calm });
+        assert_eq!((doing(&world, 1), police(&world)), (Some(Doing::Down), 0));
 
         // There are no more calls.
         world.move_player(&players, call, &calm);
@@ -237,15 +249,15 @@ mod tests {
         world.player.state = State::Walk;
         world.player.speed = [ONE, 0, 0];
         let ground = Ground::flat(Floor::Still, 160);
-        let mut police = Police::default();
-        let mut wait = |police| {
-            let around = Around { police: Some(police), ..around(&ground) };
+        let mut fire = Police::default();
+        let mut wait = |fire| {
+            let around = Around { police: Some(fire), ..around(&ground) };
             world.move_player(&rules(0), NOTHING, &around);
             world.player.state
         };
-        assert_eq!(wait(police), State::Walk);
-        police.view = -300;
-        assert_eq!(wait(police), State::Stand);
+        assert_eq!(wait(fire), State::Walk);
+        fire.view = -300;
+        assert_eq!(wait(fire), State::Stand);
     }
 
     #[test]

@@ -107,7 +107,8 @@ Sending it to a device goes with the playable round.)*
 
 - [x] Its other common enemy, kind `$24`; also `$21`, of round 2.
 - [x] Kinds `$25` and `$26`, of rounds 3, 4, 7 and 8.
-- [ ] Enemies with weapons, items, HUD and boss. Desktop and web versions.
+- [x] Weapons, what can be taken, barrels, and the enemies with weapons: kinds `$20` and `$23`.
+- [ ] The program of the round, HUD and boss. Desktop and web versions.
 
 **Done when:** round 1 can be played from start to end on both.
 

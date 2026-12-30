@@ -2,7 +2,8 @@
 # Compares, step by step, what a player and the enemies do in our engine and in BlastEm: random play with the three
 # players in the eight rounds of the first game. All the enemies of a game are of one of the kinds that we have; ENEMY=0x22
 # chooses that one, and ENEMY= leaves them alone. With ENEMY=0x25 or 0x26, BEHAVIOR=0x10 has them do what
-# they seldom do.
+# they seldom do, and with 0x20 or 0x23, BEHAVIOR=1. Weapons, barrels and the like appear near the player in some of the
+# games; THINGS=STEPS says how often in all of them.
 # Usage: tools/compare_play.sh [SEED [FRAMES]]
 #
 # It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about a minute with four processors.
@@ -18,13 +19,15 @@ one() { # PLAYER ROUND
     set -e
     name=$1-$2
     # Each game has its own script, and one of the kinds of enemies that we have.
-    kinds=(0x22 0x21 0x24 0x25 0x26)
-    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 5))]} || export ENEMY=$kind
+    kinds=(0x22 0x21 0x24 0x25 0x26 0x20 0x23)
+    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 7))]} || export ENEMY=$kind
     # In half of them the player goes nearer to the enemies, and in other half calls the police.
     close=$(((seed + $2) % 2)); close=${close#0}
     police=$(((seed + $2 / 2) % 2)); police=${police#0}
+    # In two of each three there are weapons and other things around.
+    things=$(((seed + $2 + ${#1}) % 3 * 25))
     tools/refemu/random_inputs.py "$((seed * 8 + $2))" "$((frames / 2))" "$1" ${close:+close} ${police:+police} > "$out/$name.txt"
-    ROUND=$2 python3 tools/refemu/play.py "$core" roms/sor1.zip "$out/$name.txt" "$frames" "$out/$name.wram"
+    ROUND=$2 THINGS=${THINGS-$things} python3 tools/refemu/play.py "$core" roms/sor1.zip "$out/$name.txt" "$frames" "$out/$name.wram"
     "$viewer" play roms/sor1.zip "$out/$name.wram"
 }
 run() {
