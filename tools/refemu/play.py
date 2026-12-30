@@ -10,6 +10,9 @@ ROUND=NUMBER, from 0 on, changes the RAM so that the game starts in another roun
 
 ENEMY=KIND, a number, changes the RAM so that all the enemies are of that kind.
 
+ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
+what is heard.
+
 It is the second opinion on what MAME says (see tools/crosscheck.sh). The cores are not part of the
 project: the license of Genesis Plus GX is not a free one, and that of BlastEm is the GPL.
 """
@@ -19,6 +22,7 @@ import os
 import struct
 import sys
 import tempfile
+import wave
 import zipfile
 
 # The number of the round, and the mode of the game with its value while playing.
@@ -29,6 +33,9 @@ BUTTONS = {"Genesis Plus GX": {"a": 1, "b": 0, "c": 8}, "BlastEm": {"a": 0, "b":
 RAM = 0x10000
 # The enemies: where they are, how many, how long each is, and which kinds there are.
 ENEMIES, COUNT, SIZE, KINDS = 0xB900, 32, 0x80, range(0x21, 0x27)
+SOUND_ORDERS = 0xF00A  # Three bytes.
+ASK = 0x1069E  # The routine that puts something there.
+CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
 
 
@@ -81,6 +88,21 @@ def write_scene(file, frame, ram, state, picture):
     file.write(struct.pack(">4sI", b"SCNE", frame) + ram + memory + registers + struct.pack(">HH", width, height) + pixels)
 
 
+def without_own_orders(rom):
+    """The ROM of the first game, but the game asks for no sound: neither with the routine for it, nor with `move.b`."""
+    rom = bytearray(rom)
+    rom[ASK:ASK + 2] = b"\x4e\x75"  # rts
+    at = -1
+    while (at := rom.find(SOUND_ORDERS.to_bytes(2), at + 1, CODE)) >= 0:
+        for size, order in (4, b"\x11\xfc"), (4, b"\x11\xfb"), (2, b"\x11\xc7"):
+            if rom[at - size:at - size + 2] == order:
+                rom[at - size:at + 2] = b"\x4e\x71" * (size // 2 + 1)  # nop
+    # The game stops if the sum of its words is not that of the header.
+    total = sum(rom[0x200::2]) * 256 + sum(rom[0x201::2])
+    rom[0x18E:0x190] = (total & 0xFFFF).to_bytes(2)
+    return bytes(rom)
+
+
 def main():
     if len(sys.argv) != 6:
         sys.exit(__doc__)
@@ -91,14 +113,21 @@ def main():
     if info.name.decode() not in BUTTONS:
         sys.exit(f"the buttons of {info.name.decode()} are not known")
     events = read_inputs(inputs, PAD | BUTTONS[info.name.decode()])
+    orders = None
+    if "ORDERS" in os.environ:
+        orders = [(int(at), int(order, 16)) for at, order in
+                  (word.split(":") for word in os.environ["ORDERS"].split(",") if word)]
     with zipfile.ZipFile(rom_path) as archive:
         rom = archive.read(archive.namelist()[0])
+    if orders is not None:
+        rom = without_own_orders(rom)
     section = reads = 0
     memory = picture = None
     frame = 0
     scenes = set()
     start_round = int(os.environ["ROUND"]) if "ROUND" in os.environ else None
     enemy = int(os.environ.get("ENEMY") or "0", 0)
+    sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
         scenes = {frame + i for frame in range(first, last + 1, every) for i in range(3)}
@@ -128,6 +157,10 @@ def main():
                 # Only before they begin to do something.
                 if ram[at] in KINDS and ram[at + 0x30] == 0:
                     c.memset(memory + (at ^ 1), enemy, 1)
+            if orders is not None:
+                now = [order for at, order in orders if at == frame]
+                for i in range(3):
+                    c.memset(memory + (SOUND_ORDERS + i ^ 1), now[i] if i < len(now) else 0, 1)
             count = int.from_bytes(ram[READS:READS + 2])
             section += count < reads
             reads = count
@@ -139,6 +172,11 @@ def main():
                 rgb = bytearray(3 * width * height)
                 rgb[::3], rgb[1::3], rgb[2::3] = rows[2::4], rows[1::4], rows[::4]
                 picture = width, height, bytes(rgb)
+
+        def heard(samples, count):
+            if sound is not None:
+                sound.append(c.string_at(samples, 4 * count))
+            return count
 
         def environment(command, data):
             if command in (9, 31):  # The folders of the system and of the saved games.
@@ -155,8 +193,9 @@ def main():
         callbacks = {
             "environment": c.CFUNCTYPE(c.c_bool, c.c_uint, c.c_void_p)(environment),
             "video_refresh": c.CFUNCTYPE(None, c.c_void_p, c.c_uint, c.c_uint, c.c_size_t)(video),
-            "audio_sample": c.CFUNCTYPE(None, c.c_int16, c.c_int16)(lambda *_: None),
-            "audio_sample_batch": c.CFUNCTYPE(c.c_size_t, c.c_void_p, c.c_size_t)(lambda _, count: count),
+            "audio_sample": c.CFUNCTYPE(None, c.c_int16, c.c_int16)(
+                lambda left, right: sound is not None and sound.append(struct.pack("<hh", left, right))),
+            "audio_sample_batch": c.CFUNCTYPE(c.c_size_t, c.c_void_p, c.c_size_t)(heard),
             "input_poll": c.CFUNCTYPE(None)(lambda: memory and look()),
             "input_state": c.CFUNCTYPE(c.c_int16, c.c_uint, c.c_uint, c.c_uint, c.c_uint)(pressed),
         }
@@ -178,6 +217,15 @@ def main():
                 state = c.create_string_buffer(core.retro_serialize_size())
                 core.retro_serialize(state, len(state))
                 write_scene(scene_file, frame, work_ram(), video_state(state.raw), picture)
+        if sound is not None:
+            # Five numbers of the picture, and then its frames and samples per second.
+            timing = (c.c_double * 5)()
+            core.retro_get_system_av_info(timing)
+            with wave.open(os.environ["SOUND"], "wb") as file:
+                file.setnchannels(2)
+                file.setsampwidth(2)
+                file.setframerate(round(timing[4]))
+                file.writeframes(b"".join(sound))
 
 
 main()

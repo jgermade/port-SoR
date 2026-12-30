@@ -11,16 +11,18 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players and three kinds of enemies act, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players and three kinds of enemies act, the sound, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
 | Core simulation | Rust, `no_std`, no platform dependencies |
 | Desktop (planned) | SDL3, with the crate `sdl3` |
 | Web (planned) | WebAssembly and browser APIs, without SDL3 or Emscripten |
-| Sound (planned) | The game's Z80 program emulated, with YM2612 and PSG |
+| Sound | The game's Z80 program emulated, with YM2612 and PSG; the program of the 68000, in Rust |
 
-`checksum.rs` (CRC-32), `inflate.rs` and `zip.rs` come from fightnow.
+`checksum.rs` (CRC-32), `inflate.rs`, `zip.rs` and `sound/z80.rs` come from fightnow. `sound/ym2612/` is a translation of
+the YM2612 of [ymfm](https://github.com/aaronsgiles/ymfm), by Aaron Giles, under the BSD 3-clause license
+(`LICENSE-ymfm.txt`).
 
 ## Verification commands
 
@@ -67,7 +69,18 @@ tools/compare_play.sh
 ENEMY= tools/compare_play.sh
 ```
 
-What the viewers write has graphics from the ROM: keep it in `dumps/`, and do not publish it.
+The sound has three comparisons. The first one is of our YM2612 with ymfm, and needs `g++`. The second one is of the
+sound driver with the original in MAME: all that it writes and remembers. The third one is of what is heard, with BlastEm:
+
+```bash
+tools/compare_chip.sh
+tools/compare_sound.sh
+tools/compare_audio.sh
+```
+
+They end with `All the same.`, `All the same.` and `They sound the same.`
+
+What the viewers write has graphics or sounds from the ROM: keep it in `dumps/`, and do not publish it.
 
 `tools/refemu/play.py` writes the RAM of a script in one emulator, and `tools/mame/dump.sh` does it in MAME, also
 with pictures. `tools/listing.py` lists the program, and needs `capstone`; keep what it writes in `dumps/`.

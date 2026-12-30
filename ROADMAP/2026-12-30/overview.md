@@ -95,7 +95,13 @@ with time, waves and the speed of each strip go with the simulation.)*
 
 ### 3. Audio
 
-- [ ] Emulate the Z80, YM2612 and PSG, and send the same commands as the 68000.
+- [x] The program of the 68000 (`$072914`): its writes to the chips and its memory, the same as the original's in each turn.
+- [x] The Z80 with the game's own program, the YM2612 and the PSG.
+- [x] Each hit, shout and piece of music sounds as in BlastEm.
+- [ ] Listen to the same on the user's MiSTer.
+
+**Done when:** the driver writes the same in each turn, and every order sounds the same as in BlastEm. *(Met on 2026-12-30.
+Sending it to a device goes with the playable round.)*
 
 ### 4. Playable round 1
 

@@ -3,6 +3,7 @@
 mod compare;
 mod html;
 mod simulate;
+mod sound;
 
 use port_sor_core::rom::Rom;
 use std::{env, error::Error, fs, process::ExitCode};
@@ -14,7 +15,10 @@ const USAGE: &str = "usage: port-sor-viewer info ROM
        port-sor-viewer sprites ROM STEPS.wram
        port-sor-viewer pictures ROM SCENES
        port-sor-viewer backgrounds ROM SCENES
-       port-sor-viewer play ROM STEPS.wram";
+       port-sor-viewer play ROM STEPS.wram
+       port-sor-viewer chip WRITES
+       port-sor-viewer driver ROM TURNS
+       port-sor-viewer record ROM OUT.wav [PICTURE:ORDER ...] PICTURES";
 
 fn load(path: &str) -> Result<Rom, Box<dyn Error>> {
     let file = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
@@ -32,6 +36,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["backgrounds", rom, scenes] => compare::backgrounds(&load(rom)?, scenes)?,
         ["play", rom, steps] => simulate::play(&load(rom)?, steps)?,
         ["pictures", rom, scenes] => compare::pictures(&load(rom)?, scenes)?,
+        ["chip", writes] => sound::chip(writes)?,
+        ["driver", rom, turns] => sound::driver(&load(rom)?, turns)?,
+        ["record", rom, out, ref orders @ ..] => sound::record(&load(rom)?, out, orders)?,
         _ => return Err(USAGE.into()),
     }
     Ok(())

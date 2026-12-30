@@ -18,6 +18,7 @@ pub mod player;
 pub mod police;
 pub mod rom;
 pub mod round;
+pub mod sound;
 pub mod sprite;
 pub mod video;
 pub mod world;
