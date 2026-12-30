@@ -943,16 +943,17 @@ impl Fighter {
             3 => return self.be_caught(rules, State::CaughtBehind, others),
             _ => return,
         }
-        let Some(enemy) = self.other.and_then(|other| others[usize::from(other)].as_ref()) else {
-            return;
-        };
-        let (from, damage) = (whole(enemy.place[X]), enemy.strength);
+        let Some(other) = self.other else { return };
+        // What is not there any more has only zeros.
+        let enemy = others[usize::from(other)];
+        let (from, damage, kind) =
+            enemy.map_or_else(Default::default, |it| (whole(it.place[X]), it.strength, it.kind));
         let owed = self.owed.take().unwrap_or(0);
         self.lose(if damage == 0 { owed } else { damage });
         let left = whole(self.place[X]) as u16 >= from as u16;
         let falls = how == 1 || self.speed[HEIGHT] != 0;
         if falls {
-            let whip = enemy.kind == crate::enemy::kind::WHIPPER;
+            let whip = kind == crate::enemy::kind::WHIPPER;
             self.orders.ask(if whip { noise::WHIPPED } else { noise::HURT });
             self.left = left;
         }

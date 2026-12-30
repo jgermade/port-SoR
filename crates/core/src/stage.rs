@@ -5,7 +5,7 @@
 
 use crate::{
     DataError,
-    enemy::{Doing, Enemy, kind},
+    enemy::{Doing, Enemy, kind, thing},
     ground::Ground,
     orders::{Orders, noise},
     pack,
@@ -328,6 +328,8 @@ pub struct Stage {
     pub beaten: bool,
     /// A player has come back, and the one of the end of the round falls when it finds it.
     pub knocked: bool,
+    /// The wind takes papers along the street.
+    pub wind: bool,
     /// The round has ended.
     pub ends: bool,
     /// A player has come back, and the program looks whether somebody is left.
@@ -747,6 +749,7 @@ fn put(entry: &Entry, x: i16, ground: &Ground) -> Enemy {
     object.behavior = entry.behavior;
     if is_thing {
         object.drop = entry.distances;
+        object.color = if entry.kind == thing::kind::LAMP { entry.color } else { 0 };
     } else {
         (object.distances, object.color) = (entry.distances, entry.color);
     }

@@ -6,6 +6,7 @@
 mod armed;
 pub mod boss;
 mod holder;
+mod juggler;
 mod leaper;
 pub mod shutter;
 pub mod thing;
@@ -41,11 +42,15 @@ pub mod kind {
     pub const LEAPER: u8 = 0x25;
     /// It has a whip.
     pub const WHIPPER: u8 = 0x26;
+    /// It juggles with axes, and throws them.
+    pub const JUGGLER: u8 = 0x27;
+    /// One of them.
+    pub const AXE: u8 = 0x28;
 }
 /// The tables with the animations of each kind, from the kind `$20` on.
 const ANIMATIONS: u32 = 0x2_7032;
 const FIRST_KIND: u8 = 0x20;
-const LAST_KIND: u8 = 0x26;
+const LAST_KIND: u8 = 0x28;
 /// By kind and color: the energy, and how much it hurts.
 const ENERGIES: u32 = 0x2_6FCE;
 /// By kind and color: the points that it gives.
@@ -57,11 +62,12 @@ const ALL_KINDS: usize = 11;
 /// How much each direction advances across and along, in 1/65536.
 const DIRECTIONS: u32 = 0x2_705E;
 /// The state that an enemy decides, by behavior. Some kinds have such a table.
-const DECISIONS: [(u8, u32); 4] = [
+const DECISIONS: [(u8, u32); 5] = [
     (kind::KNIFER, 0xD6BC),
     (kind::COMMON, 0xDDDA),
     (kind::LEAPER, 0xE94A),
     (kind::WHIPPER, 0xF0F6),
+    (kind::JUGGLER, 0xF2DE),
 ];
 /// Steps that they walk along, and how: speed and steps of each frame.
 const WANDER_STEPS: u32 = 0x1_033A;
@@ -337,6 +343,8 @@ impl Doing {
                 (0xB, Self::Reel),
                 (0xC, Self::Beg),
             ],
+            kind::JUGGLER => juggler::DOINGS,
+            kind::AXE => juggler::DOINGS_OF_AXES,
             shutter::KIND => shutter::DOINGS,
             kind if boss::is_here(kind) => boss::own(kind),
             kind => thing::own(kind),
@@ -347,7 +355,7 @@ impl Doing {
     pub fn from_code(kind: u8, code: u8) -> Self {
         let own = Self::own(kind);
         let mut all =
-            own.iter().chain(if own.is_empty() || !(FIRST_KIND..=LAST_KIND).contains(&kind) {
+            own.iter().chain(if own.is_empty() || !(FIRST_KIND..kind::AXE).contains(&kind) {
                 &[][..]
             } else {
                 &Self::SHARED
@@ -368,6 +376,7 @@ pub struct Rules {
     actions: Vec<Vec<Option<Action>>>,
     things: thing::Things,
     boss: boss::Tables,
+    juggler: juggler::Tables,
     pub(crate) police: police::Tables,
     pub(crate) looks: Looks,
     energies: [[[u8; 3]; 2]; ALL_KINDS],
@@ -378,7 +387,7 @@ pub struct Rules {
     boxes: Vec<Option<Volume>>,
     directions: Vec<[u16; 2]>,
     /// The state, and what it has already done.
-    decisions: [(u8, [[u8; 2]; 6]); 4],
+    decisions: [(u8, [[u8; 2]; 6]); 5],
     wander_steps: [u8; 8],
     /// Speed in 1/256 of a pixel, and steps of each frame.
     wander: [(u16, [u8; 2]); 4],
@@ -465,6 +474,7 @@ impl Rules {
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             things: thing::Things::read(rom)?,
             boss: boss::Tables::read(rom)?,
+            juggler: juggler::Tables::read(rom)?,
             police: police::Tables::read(rom)?,
             looks: Looks::read(rom)?,
             energies: {
@@ -893,6 +903,12 @@ impl Enemy {
             boss::BOOMERANG => return self.act_as_boomerang(rules, scene),
             _ => {}
         }
+        let kind = self.kind;
+        match kind {
+            kind::AXE => return self.act_as_axe(rules, scene),
+            kind::JUGGLER if self.juggle(rules, scene) => return true,
+            _ => {}
+        }
         let armed = matches!(self.kind, kind::KNIFER | kind::BATTER);
         match self.doing {
             Doing::Arrive => self.arrive(rules, scene),
@@ -977,7 +993,6 @@ impl Enemy {
     /// Waiting to be in the picture, or to be left behind by it.
     fn arrive(&mut self, rules: &Rules, scene: &mut Scene) {
         const BEHIND: u8 = 0x80;
-        const HARDEST: u8 = 3;
         self.visible = false;
         self.locate(scene.around);
         let camera = scene.around.camera[0];
@@ -992,6 +1007,17 @@ impl Enemy {
             return;
         }
         (self.visible, self.behavior) = (true, self.behavior & !BEHIND);
+        self.have_values_of_kind(rules, scene);
+        self.doing = Doing::Decide;
+        self.begin(rules, STAND, false);
+        // Some hide until the player is near.
+        let hides = [(kind::COMMON, 4), (kind::LEAPER, 3), (kind::WHIPPER, 1)];
+        self.visible = !hides.contains(&(self.kind, self.behavior & 15));
+    }
+
+    /// What the tables say about its kind and its color.
+    fn have_values_of_kind(&mut self, rules: &Rules, scene: &Scene) {
+        const HARDEST: u8 = 3;
         let place = usize::from(self.kind - FIRST_KIND);
         let color = usize::from(self.color % 3);
         let far = |place: u8| rules.distances[usize::from(place)];
@@ -1001,11 +1027,6 @@ impl Enemy {
         (self.energy, self.strength) = (energy.into(), strength);
         self.points = rules.given[place][color];
         self.attributes = scene.stage.attributes(&rules.looks, self.kind, self.color);
-        self.doing = Doing::Decide;
-        self.begin(rules, STAND, false);
-        // Some hide until the player is near.
-        let hides = [(kind::COMMON, 4), (kind::LEAPER, 3), (kind::WHIPPER, 1)];
-        self.visible = !hides.contains(&(self.kind, self.behavior & 15));
     }
 
     /// Where it is in the picture.

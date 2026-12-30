@@ -12,7 +12,7 @@ use crate::{
     DataError,
     ground::Floor,
     orders::noise,
-    player::{ENERGY, Fighter, Slot, one_more},
+    player::{Around, ENERGY, Fighter, Slot, one_more},
     police,
     rom::Rom,
 };
@@ -32,6 +32,16 @@ pub mod kind {
     pub const PEPPER: u8 = 0x0C;
     /// It can be broken, and its pieces are of the same kind.
     pub const BARREL: u8 = 0x11;
+    /// The wind takes it along the street.
+    pub const PAPER: u8 = 0x12;
+    /// It is lit all the time, or only while there is wind.
+    pub const LAMP: u8 = 0x13;
+    /// Water that falls again and again.
+    pub const DRIP: u8 = 0x14;
+    /// It flies away when it is hit.
+    pub const CONE: u8 = 0x19;
+    /// It brings papers when the picture gets to some places. It is not seen.
+    pub const WIND: u8 = 0x4D;
     /// A piece of a bottle.
     pub const SHARD: u8 = 0x1E;
     /// It gives points.
@@ -77,7 +87,7 @@ const ANY: Range<usize> = 0..48;
 /// A weapon that was dropped this number of times vanishes.
 const WORN: u8 = 3;
 /// The table of animations of each kind.
-pub(super) const ANIMATIONS: [(u8, u32); 16] = [
+pub(super) const ANIMATIONS: [(u8, u32); 21] = [
     (KNIFE, 0x6_FA06),
     (BOTTLE, 0x6_FC1A),
     (BROKEN, 0x6_FCAE),
@@ -85,6 +95,11 @@ pub(super) const ANIMATIONS: [(u8, u32); 16] = [
     (PIPE, 0x6_FB5A),
     (PEPPER, 0x6_FD42),
     (BARREL, 0x6_CCE8),
+    (PAPER, PAPERS),
+    (LAMP, 0x6_D2E6),
+    (DRIP, 0x6_D2A6),
+    (CONE, 0x6_D25E),
+    (WIND, PAPERS),
     (SHARD, 0x6_FD42),
     (GOLD, 0x7_222C),
     (MONEY, 0x7_223C),
@@ -95,6 +110,7 @@ pub(super) const ANIMATIONS: [(u8, u32); 16] = [
     (ARROW, 0x6_F06E),
     (SPARK, 0x6_F0A2),
 ];
+const PAPERS: u32 = 0x6_D32E;
 /// A bottle that is broken has other animations. No object is of this kind.
 pub(super) const BROKEN: u8 = 0xFF;
 const SHADOWS: u32 = 0x6_F0CC;
@@ -118,6 +134,12 @@ const PART: u32 = 10;
 const PART_PLACES: u32 = 0x6BD4;
 /// Where the puffs of a cloud are, from where the pepper fell.
 const PUFFS: u32 = 0x63C4;
+/// How high the lamps are, by their color.
+const LAMP_HEIGHTS: u32 = 0x6E06;
+/// Where the papers begin: from the picture, across the street, up, and which one.
+const GUST: u32 = 0x6F1E;
+/// The places of the right side of the picture where the wind begins. They end with one below 0.
+const WINDS: u32 = 0x6F3E;
 /// Points, which the program keeps in decimal digits.
 const POINTS: u32 = 0x1_0DDE;
 const POINTS_OF_GOLD: u8 = 0x0E;
@@ -134,6 +156,9 @@ pub(super) struct Things {
     /// Speed along and up, animation, and place along.
     parts: [([i32; 2], u8, i16); 10],
     puffs: [[i16; 2]; 8],
+    lamps: [i16; 4],
+    gust: [[i16; 4]; 4],
+    winds: [i16; 6],
     /// What each number in [`Enemy::points`] means.
     points: [u32; 24],
 }
@@ -167,6 +192,15 @@ impl Things {
         for (i, animation) in (0..).zip(&mut all.in_hands_of_enemies) {
             let list = u32::from(word(IN_HANDS_OF_ENEMIES + 2 * i)?);
             *animation = held(IN_HANDS_OF_ENEMIES + list)?;
+        }
+        for (i, height) in (0..).zip(&mut all.lamps) {
+            *height = word(LAMP_HEIGHTS + 2 * i)? as i16;
+        }
+        for (i, wind) in (0..).zip(&mut all.winds) {
+            *wind = word(WINDS + 2 * i)? as i16;
+        }
+        for (i, part) in (0..).zip(all.gust.as_flattened_mut()) {
+            *part = word(GUST + 2 * i)? as i16;
         }
         for (i, part) in (0..).zip(&mut all.parts) {
             let at = PARTS + PART * i;
@@ -250,6 +284,11 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
             (8, Puff),
         ],
         BARREL => &[(0, Appear), (1, Lie), (2, Drop), (3, Break), (4, Vanish)],
+        PAPER => &[(0, Appear), (1, Lie), (2, Fly), (3, Rest)],
+        LAMP => &[(0, Appear), (1, Lie)],
+        DRIP => &[(0, Appear), (1, Lie), (2, Show), (3, Shown), (4, Drop), (5, Burst), (6, Vanish)],
+        CONE => &[(0, Appear), (1, Lie), (2, Drop)],
+        WIND => &[(0, Appear), (1, Lie), (2, FirstPuff), (3, Puff), (4, Rest), (5, Hidden)],
         SHARD => &[(0, Appear), (1, Drop)],
         SHADOW | SPARK => &[(0, Appear), (1, Lie)],
         ARROW => &[(0, Appear), (1, Show), (2, Shown), (3, Hidden), (4, Rest)],
@@ -396,12 +435,24 @@ impl Enemy {
     pub(super) fn act_as_thing(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
         // In some rounds the street has things that would cover them.
         const COVERED: [bool; 8] = [false, true, false, true, true, true, false, false];
-        if self.doing == Doing::Appear && !has_common_cells(self.kind) && self.kind != BARREL {
+        let is_scenery = matches!(self.kind, BARREL | PAPER | LAMP | DRIP | CONE | WIND);
+        if self.doing == Doing::Appear && !has_common_cells(self.kind) && !is_scenery {
             self.in_front |= COVERED[usize::from(scene.around.ground.round)];
         }
         self.behind |= is_weapon(self.kind);
         let stays = match self.kind {
             BARREL => self.barrel(rules, scene),
+            CONE => self.cone(rules, scene),
+            PAPER => return self.paper(rules, scene),
+            LAMP => {
+                self.lamp(rules, scene.stage.wind);
+                return true;
+            }
+            DRIP => {
+                self.drip(rules, scene.around);
+                return true;
+            }
+            WIND => return self.wind(rules, scene),
             SHADOW => return self.be_a_shadow(rules, scene),
             SPARK => return self.shine(rules),
             ARROW => return self.point(rules, scene),
@@ -429,7 +480,7 @@ impl Enemy {
             }
             _ => self.weapon(rules, scene),
         };
-        if !matches!(self.kind, BOTTLE | BARREL) {
+        if !matches!(self.kind, BOTTLE | BARREL | CONE) {
             self.contact = 0;
         }
         let taken = self.second_timer == order::TAKEN && !is_prize(self.kind);
@@ -870,6 +921,186 @@ impl Enemy {
             (piece.speed, piece.done, piece.in_front) = ([along, 0, up], look, true);
             scene.others[free] = Some(piece);
         }
+    }
+
+    /// It stands in the street, until somebody hits it.
+    fn cone(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        const HEIGHT_OF_ALL: i16 = 160;
+        match self.doing {
+            Doing::Appear => {
+                self.appear(rules, Doing::Lie, 0);
+                self.solid = true;
+                set_whole(&mut self.place[HEIGHT], HEIGHT_OF_ALL);
+            }
+            Doing::Lie => match self.touch(rules, scene) {
+                Touch::Struck | Touch::Thrown(true) => {
+                    self.solid = false;
+                    self.leave(scene);
+                    let left = match self.toucher {
+                        Some(Who::Other(slot)) => {
+                            scene.others[usize::from(slot)].is_some_and(|by| by.animation & 2 != 0)
+                        }
+                        _ => scene.player.animation & 2 != 0,
+                    };
+                    let (speed, animation) = if left { (-4, 2) } else { (4, 4) };
+                    set_whole(&mut self.speed[X], speed);
+                    set_whole(&mut self.speed[HEIGHT], -9);
+                    self.show(rules, animation);
+                    (self.doing, self.blinks.1, self.animated) = (Doing::Drop, 24, true);
+                    scene.orders.ask(noise::CONE);
+                }
+                Touch::Near => self.forget_toucher(scene),
+                _ => {}
+            },
+            _ => {
+                self.blinks.1 = self.blinks.1.wrapping_sub(1);
+                if self.blinks.1 == 0 {
+                    return false;
+                }
+                let up = self.speed[HEIGHT] < 0;
+                let more = if up { 0xE800 } else { 0x1_8000 };
+                self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(more);
+                self.advance_all();
+                if self.floor(scene.around, [0; 3]).0 != Floor::Air {
+                    self.speed[HEIGHT] = -4 << 16;
+                }
+            }
+        }
+        true
+    }
+
+    fn lamp(&mut self, rules: &Rules, wind: bool) {
+        self.behind = true;
+        if self.doing == Doing::Appear {
+            self.appear(rules, Doing::Lie, 0);
+            let height = rules.things.lamps.get(usize::from(self.color)).copied();
+            set_whole(&mut self.place[HEIGHT], height.unwrap_or_default());
+        } else if self.behavior != 0 {
+            self.animated = wind;
+        }
+    }
+
+    fn drip(&mut self, rules: &Rules, around: &Around) {
+        const FROM: i16 = 80;
+        /// Where it touches the floor, from its place.
+        const FOOT: i16 = 0x18;
+        match self.doing {
+            Doing::Appear => {
+                set_whole(&mut self.place[HEIGHT], FROM);
+                (self.goal[0], self.blinks.1) = (FROM, 20);
+                self.appear(rules, Doing::Lie, 0);
+            }
+            Doing::Shown => {
+                set_whole(&mut self.speed[HEIGHT], 3);
+                self.doing = Doing::Drop;
+            }
+            Doing::Drop => {
+                self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0x5800);
+                self.advance_all();
+                if self.floor(around, [0, 0, FOOT]).0 != Floor::Air {
+                    (self.blinks.1, self.frame, self.doing) = (4, self.frame + 1, Doing::Burst);
+                }
+            }
+            Doing::Vanish => {
+                // The program clears all but this, so it forgets its depth too.
+                let mut again = Self::new(DRIP, Doing::Appear);
+                set_whole(&mut again.place[X], whole(self.place[X]));
+                set_whole(&mut again.place[HEIGHT], self.goal[0]);
+                again.no_shadow = true;
+                *self = again;
+            }
+            _ => {
+                self.blinks.1 = self.blinks.1.wrapping_sub(1);
+                if self.blinks.1 == 0 {
+                    (self.blinks.1, self.frame) = (4, self.frame + 1);
+                    self.doing = match self.doing {
+                        Doing::Lie => Doing::Show,
+                        Doing::Show => Doing::Shown,
+                        _ => Doing::Vanish,
+                    };
+                }
+            }
+        }
+    }
+
+    /// The wind brings some papers, one after the other.
+    fn wind(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        // The program looks at where the picture was in the step before.
+        let edge = (self.pace as i16).wrapping_add(320);
+        self.pace = scene.around.camera[0] as u16;
+        match self.doing {
+            Doing::Appear => {
+                (self.visible, self.on_screen, self.stays) = (false, true, true);
+                self.appear(rules, Doing::Lie, 0);
+            }
+            Doing::Lie => {
+                let next = rules.things.winds.get(self.goal[0] as usize).filter(|next| **next >= 0);
+                let Some(next) = next else { return false };
+                if edge >= *next {
+                    self.goal[0] += 1;
+                    scene.stage.wind = true;
+                    self.blow(rules, scene, edge);
+                }
+            }
+            _ => {
+                self.goal[1] -= i16::from(self.doing != Doing::Rest);
+                match self.doing {
+                    Doing::Rest => (self.goal[1], self.doing) = (64, Doing::Hidden),
+                    _ if self.goal[1] != 0 => {}
+                    Doing::Hidden => {
+                        self.doing = Doing::Lie;
+                        scene.stage.wind = false;
+                    }
+                    _ => self.blow(rules, scene, edge),
+                }
+            }
+        }
+        true
+    }
+
+    fn blow(&mut self, rules: &Rules, scene: &mut Scene, edge: i16) {
+        self.goal[1] = 8;
+        self.doing = match self.doing {
+            Doing::Lie => Doing::FirstPuff,
+            Doing::FirstPuff => Doing::Puff,
+            _ => Doing::Rest,
+        };
+        for [x, depth, height, look] in rules.things.gust {
+            let Some(place) = free(scene.others, Some(scene.index), PIECES) else { break };
+            let mut paper = Self::new(PAPER, Doing::Appear);
+            for (at, pixels) in paper.place.iter_mut().zip([edge + x, depth, height]) {
+                set_whole(at, pixels);
+            }
+            // In the ROM it is a byte.
+            paper.goal[0] = look << 8;
+            scene.others[place] = Some(paper);
+        }
+    }
+
+    fn paper(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        if scene.police.is_some() {
+            self.doing = Doing::Rest;
+        }
+        match self.doing {
+            Doing::Appear => {
+                self.appear(rules, Doing::Lie, if self.goal[0] == 0 { 0 } else { 2 });
+            }
+            Doing::Lie => {
+                for (speed, pixels) in self.speed.iter_mut().zip([-10, 2, 4]) {
+                    set_whole(speed, pixels);
+                }
+                (self.animated, self.doing) = (true, Doing::Fly);
+            }
+            Doing::Fly => {
+                if self.screen[0] < 96 {
+                    return false;
+                }
+                self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_sub(0x1800);
+                self.advance_all();
+            }
+            _ => return (112..464).contains(&self.screen[0]),
+        }
+        true
     }
 
     /// As if whatever touched it had not done it. The bottle breaks.

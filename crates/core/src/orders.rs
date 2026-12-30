@@ -37,6 +37,8 @@ pub mod noise {
     pub const TIME_OVER: u8 = 0xBF;
     /// A barrel breaks.
     pub const BREAK: u8 = 0xC0;
+    /// A cone flies away.
+    pub const CONE: u8 = 0xC1;
     /// Points, or another call to the police.
     pub const PRIZE: u8 = 0xC7;
     /// A shutter goes up.

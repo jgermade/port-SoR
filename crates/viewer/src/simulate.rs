@@ -54,6 +54,10 @@ const CAMERA_STATE: usize = 0xE000;
 const CAMERA_BEFORE: usize = 0xE08C;
 const CAR_MADE: usize = 0xFA1D;
 const HEARD: usize = 0xFA51;
+/// Where the picture is.
+const SEEN: usize = 0xE002;
+/// There is wind.
+const WIND: usize = 0xFA54;
 /// They do not come if one of these is not 0. The last ones are only for the lift.
 const ALONE: [usize; 4] = [0xFA1F, 0xFA0D, 0xFA14, 0xFA15];
 /// Times that the first player can call them.
@@ -131,7 +135,7 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         passing_back: object[0x4A] != 0,
         hurt: has(0x59, 1),
         bounces: object[0x40],
-        owed: has(0x4B, 2).then_some(object[0x56]),
+        owed: (has(0x4B, 2) || object[0x56] != 0).then_some(object[0x56]),
         can_land: object[0x45] != 0,
         returning: has(0x4B, 0),
         on_feet: has(0x46, 0),
@@ -217,20 +221,27 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         toucher: who(0x3E),
         behavior: object[0x40],
         goal: pair(0x60).map(|word| word as i16),
-        // The arrow has where the picture was.
-        pace: word(object, if arrow { 0x52 } else { 0x64 }),
+        // The arrow and the wind have where the picture was.
+        pace: match object[0] {
+            thing::kind::WIND if object[0x30] != 0 => word(ram, SEEN),
+            _ => word(object, if arrow { 0x52 } else { 0x64 }),
+        },
         distance: pair(0x66).map(|word| word as i16),
         part: object[if thing { 0x56 } else { 0x4A }],
         grip: object[0x4B],
         timer: object[0x50],
         second_timer: object[0x51],
         // The others have something else there.
-        third_timer: if matches!(object[0], kind::LEAPER | kind::WHIPPER) {
+        third_timer: if matches!(object[0], kind::LEAPER | kind::WHIPPER | kind::JUGGLER) {
             object[0x52]
         } else {
             0
         },
-        seen_speed: if object[0] == kind::LEAPER { word(object, 0x54) as i16 } else { 0 },
+        seen_speed: if matches!(object[0], kind::LEAPER | kind::JUGGLER | kind::AXE) {
+            word(object, 0x54) as i16
+        } else {
+            0
+        },
         blinks: (object[0x46], object[0x47]),
         wandered: (word(object, 0x6C), object[0x6E]),
         stays: object[1] & 8 != 0,
@@ -239,14 +250,18 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         armed: armed && object[0x48] & 8 != 0,
         weapon: if armed { slot(word(object, 0x6A)) } else { None },
         cried: enemy && object[0x48] & 16 != 0,
-        holder: if thing && !arrow { who(0x52) } else { None },
+        holder: match object[0] {
+            kind::AXE => who(0x42),
+            _ if thing && !arrow => who(0x52),
+            _ => None,
+        },
         contact: only(thing, 0x7C),
         broken: object[0] == thing::kind::BOTTLE && object[0x54] != 0,
         drop: only(thing, 0x41),
         solid: object[0x3A] & 1 != 0,
         puffs: only(object[0] == thing::kind::PEPPER, 0x59),
         points: only(!thing, 0x39),
-        color: only(enemy, 0x49),
+        color: only(enemy || object[0] == thing::kind::LAMP, 0x49),
         distances: only(enemy, 0x41),
         behind: object[1] & 0x80 != 0,
         in_front: object[1] & 0x10 != 0,
@@ -621,6 +636,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 None => Progress::stage_of(&before),
             };
             ours.stage.knocked = before[KNOCKED] != 0;
+            ours.stage.wind = before[WIND] != 0;
             if ours.police.is_some() {
                 // The car waits for its cells, whichever they are.
                 let waits = long(&before, PIECES) != 0;
