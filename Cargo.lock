@@ -12,3 +12,10 @@ version = "0.0.0"
 dependencies = [
  "port-sor-core",
 ]
+
+[[package]]
+name = "port-sor-web"
+version = "0.0.0"
+dependencies = [
+ "port-sor-core",
+]

@@ -1,0 +1,21 @@
+[package]
+name = "port-sor-web"
+description = "The game in a web page"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+port-sor-core = { path = "../core" }
+
+# As in the workspace, but functions have to keep their names for the page, and that is `unsafe` for the compiler.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

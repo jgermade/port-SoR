@@ -109,7 +109,10 @@ Sending it to a device goes with the playable round.)*
 - [x] Kinds `$25` and `$26`, of rounds 3, 4, 7 and 8.
 - [x] Weapons, what can be taken, barrels, and the enemies with weapons: kinds `$20` and `$23`.
 - [x] The camera and the program of the round. (Of rounds 1 to 6.)
-- [ ] Time, HUD, boss and the end of the round. Desktop and web versions.
+- [x] Time and HUD, and the picture of a round played with the buttons alone.
+- [x] Web version.
+- [ ] Boss, the end of the round, the scene of the police, and the sounds that the actions ask for.
+- [ ] Desktop version.
 
 **Done when:** round 1 can be played from start to end on both.
 

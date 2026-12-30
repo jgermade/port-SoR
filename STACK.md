@@ -11,13 +11,13 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, seven kinds of enemies and the weapons act, the program of rounds 1 to 6, the sound, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, seven kinds of enemies and the weapons act, the program of rounds 1 to 6, the sound, round 1 without its boss in a web page, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
 | Core simulation | Rust, `no_std`, no platform dependencies |
 | Desktop (planned) | SDL3, with the crate `sdl3` |
-| Web (planned) | WebAssembly and browser APIs, without SDL3 or Emscripten |
+| Web | WebAssembly and browser APIs, without SDL3 or Emscripten: `crates/web`, one HTML file |
 | Sound | The game's Z80 program emulated, with YM2612 and PSG; the program of the 68000, in Rust |
 
 `checksum.rs` (CRC-32), `inflate.rs`, `zip.rs` and `sound/z80.rs` come from fightnow. `sound/ym2612/` is a translation of
@@ -76,6 +76,19 @@ The enemies `$25` and `$26` seldom do some things. `BEHAVIOR=0x10` with `ENEMY=0
 In six of the games a player goes alone against the enemies of the round, and there the camera and the program of the round are compared too.
 `BOT=SEED tools/refemu/play.py` records one of these games.
 
+A recording can be followed with nothing but its buttons, from the start of its round, and with its pictures. It has to
+end without an error:
+
+```bash
+target/release/port-sor-viewer game roms/sor1.zip STEPS.wram STEPS.wram.scenes
+```
+
+The web page is tried in Chromium, and needs Playwright:
+
+```bash
+tools/build_web.sh && node tools/check_web.js
+```
+
 The sound has three comparisons. The first one is of our YM2612 with ymfm, and needs `g++`. The second one is of the
 sound driver with the original in MAME: all that it writes and remembers. The third one is of what is heard, with BlastEm:
 
@@ -102,6 +115,8 @@ with pictures. `tools/listing.py` lists the program, and needs `capstone`; keep 
 - **Facts from other projects are cited, and checked** against the ROM or the oracle before the
   code relies on them.
 - **The core has no platform dependencies**: `crates/core` is `no_std` and does no I/O.
+- **`unsafe` is forbidden**, but for the names of the functions that the web page calls, in `crates/web/src/exports.rs`.
+- **The web page has nothing from a ROM**: whoever plays chooses theirs, and it does not leave their device.
 - **The core is deterministic**: integer or fixed-point arithmetic, fixed time step, no
   clock and no I/O inside the simulation.
 - **The original program is the oracle**, running in BlastEm. Behavior is not called faithful until compared
