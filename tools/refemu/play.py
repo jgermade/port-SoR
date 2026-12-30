@@ -16,8 +16,10 @@ energy and the like, and barrels with one of them inside.
 
 LOG_ORDERS=1 changes the ROM so that the sounds that the game asks for are in the RAM as well (see `with_order_log`).
 
-BOT=SEED has the first player go to the enemies and hit them, so that rounds end; the buttons of the script count until
-the game begins. They have nine lives. CALLS=NUMBER gives them calls to the police, and they use them.
+BOT=SEED has the players go to the enemies and hit them, so that rounds end; the buttons of the script count until the
+game begins. If there are two, they go to each other too now and then. They have nine lives, or LIVES=NUMBER, or
+LIVES=NUMBER,NUMBER if they do not have the same.
+CALLS=NUMBER gives them calls to the police, and they use them. CONTINUES=NUMBER, that they may continue so many times.
 
 ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
 what is heard.
@@ -43,7 +45,8 @@ BUTTONS = {"Genesis Plus GX": {"a": 1, "b": 0, "c": 8}, "BlastEm": {"a": 0, "b":
 RAM = 0x10000
 # The enemies: where they are, how many, how long each is, and which kinds there are.
 ENEMIES, COUNT, SIZE, KINDS = 0xB900, 32, 0x80, range(0x20, 0x27)
-PLAYER = 0xB800
+PLAYERS = 0xB800, 0xB880
+PLAYER = PLAYERS[0]
 # Places for things that the program uses for nothing else when it is calm, and the things: their kinds.
 THING_PLACES = range(0xD080, 0xCC80, -SIZE)
 BARREL, THINGS = 0x11, (0x08, 0x09, 0x0A, 0x0C, 0x11, 0x0B, 0x47, 0x11, 0x08, 0x4B, 0x0C, 0x4C, 0x11, 0x4F, 0x09, 0x3F, 0x40)
@@ -52,7 +55,10 @@ LOG_CODE = 0x7FF10  # Free in the ROM.
 ASK = 0x1069E  # The routine that puts something there.
 CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
+# Those of the first player. The ones of the second player are three bytes after them.
 LIVES, CALLS = 0xFF20, 0xFF21
+# Two words, one for each player.
+CONTINUES = 0xFF1A
 # The enemies, and those of the end of a round.
 FIGHTERS = {*range(0x20, 0x2B), 0x30, *range(0x55, 0x5D)}
 # The scene that counts the points of a round, and what comes before it.
@@ -173,9 +179,13 @@ def main():
     things = int(os.environ.get("THINGS") or "0")
     put = 0
     calls = int(os.environ.get("CALLS") or "0")
+    continues = os.environ.get("CONTINUES")
     # Whether the first round has begun. After it the others follow.
     begun = False
-    dice, alone = random.Random(int(os.environ["BOT"])) if "BOT" in os.environ else None, set()
+    lives = [int(number) for number in (os.environ.get("LIVES") or "9").split(",")]
+    # Each player has other dice, and the buttons that they have down.
+    dice = [random.Random(int(os.environ["BOT"]) + seat * 1000) for seat in (0, 1)] if "BOT" in os.environ else None
+    alone = [set(), set()]
     sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
@@ -211,18 +221,21 @@ def main():
             for at, byte in new.items() | {(0, kind)}:
                 c.memset(memory + (place + at ^ 1), byte, 1)
 
-        def play_alone(ram):
-            """Chooses the buttons that go down for the next step."""
+        def play_alone(ram, seat, dice):
+            """Chooses the buttons of a player that go down for the next step."""
             word = lambda at: int.from_bytes(ram[at:at + 2])
-            x, depth = word(PLAYER + 0x10), word(PLAYER + 0x14)
+            here = PLAYERS[seat]
+            x, depth = word(here + 0x10), word(here + 0x14)
             enemies = [(abs(word(at + 0x10) - x) + 2 * abs(word(at + 0x14) - depth), at)
                        for at in range(ENEMIES, ENEMIES + COUNT * SIZE, SIZE)
                        if ram[at + 1] & 1 == 0 and ram[at] in FIGHTERS]
+            if ram[PLAYERS[1 - seat]] == 1 and steps // 256 % 4 == 3:
+                enemies = [(0, PLAYERS[1 - seat])]
             if not enemies or dice.random() < 0.1:
                 return dice.choice([{"right"}, {"right"}, {"right", "up"}, {"right", "down"}, {"c", "right"}])
             _, at = min(enemies)
             far, across = word(at + 0x10) - x, word(at + 0x14) - depth
-            if calls and ram[CALLS] and dice.random() < 0.004:
+            if calls and ram[CALLS + 3 * seat] and dice.random() < 0.004:
                 return {"a"}
             keys = {"right" if far > 0 else "left"} if abs(far) > 40 or dice.random() < 0.2 else set()
             if abs(across) > 6:
@@ -243,14 +256,20 @@ def main():
                 ram = work_ram()
             steps = count if ram[DONE] else steps
             if dice and ram[MODE] == PLAYING and ram[DONE] == 1:
-                alone = {buttons[key] for key in play_alone(ram)}
+                alone = [{buttons[key] for key in play_alone(ram, seat, dice[seat])} if ram[PLAYERS[seat]] else set()
+                         for seat in (0, 1)]
             elif dice and ram[MODE] != PLAYING:
-                alone = set()
+                alone = [set(), set()]
                 # What the scene after a round counts is left alone.
                 if ram[MODE] not in COUNTING:
-                    c.memset(memory + (LIVES ^ 1), 9, 1)
+                    for seat in (0, 1):
+                        c.memset(memory + (LIVES + 3 * seat ^ 1), lives[seat % len(lives)], 1)
+                if continues is not None:
+                    for seat in (0, 1):
+                        c.memset(memory + (CONTINUES + 2 * seat + 1 ^ 1), int(continues), 1)
                 if calls and not begun:
-                    c.memset(memory + (CALLS ^ 1), calls, 1)
+                    for seat in (0, 1):
+                        c.memset(memory + (CALLS + 3 * seat ^ 1), calls, 1)
             begun |= ram[MODE] == PLAYING
             out.write(ram)
             if start_round is not None and not begun:
@@ -292,7 +311,7 @@ def main():
 
         def pressed(port, device, _index, button):
             if dice and memory and work_byte(MODE) == PLAYING:
-                return int(device & 0xFF == 1 and port == 0 and button in alone)
+                return int(device & 0xFF == 1 and port < 2 and button in alone[port])
             return int(device & 0xFF == 1 and any(
                 first <= reads + 1 <= last and (section, port, button) == (part, who, what)
                 for part, first, last, who, what in events))

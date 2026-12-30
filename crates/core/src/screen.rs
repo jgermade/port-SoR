@@ -52,12 +52,16 @@ const DIGITS: u16 = 0x7DB;
 const TALL_DIGITS: u16 = 0x6C0;
 /// The cell of the energy that is neither full nor empty, and its lines.
 const PART: u16 = 0x6DA;
+/// Where the bar has the calls of each player, in bytes from its first cell.
+const CALLS_AT: [usize; 2] = [0x22, 0x32];
 const PARTS: u32 = 0x4F2C;
 /// The bar of the one of the end of a round: its name; the cells of a full piece, of the one that is neither full nor
 /// empty and of an empty one; those of all the pieces when it has more than that; the lines of the second one; and
 /// the frame. The energy fits in it four times.
 const BOSS_NAME: u32 = 0x1_197E;
-const BOSS_CELLS: [u16; 3] = [0x86BE, 0x86FC, 0x87F2];
+const BOSS_CELLS: [u16; 2] = [0x86BE, 0x87F2];
+/// The cell that is partly full of each one, and where they are in their line.
+const BOSS_BARS: [(u16, usize); 2] = [(0x86FC, 1), (0x86FD, 27)];
 const BOSS_FULL: [(u16, u16); 2] = [(0x61, 0x86FB), (0x51, 0x86FA)];
 const BOSS_PARTS: u32 = 0x1_1930;
 const BOSS_FRAME: [u16; 3] = [0x86D6, 0x86D7, 0x8ED6];
@@ -71,7 +75,7 @@ const CYCLES: u32 = 0x1_C400;
 const COVER: u32 = 0xAF36;
 /// How the chip is set.
 const REGISTERS: [u8; 24] = [
-    0x04, 0x74, 0x30, 0x34, 0x07, 0x5C, 0, 0, 0, 0, 0, 0x03, 0x81, 0x2F, 0, 0x02, 0x11, 0, 0x04, 0,
+    0x04, 0x74, 0x30, 0x34, 0x07, 0x78, 0, 0, 0, 0, 0, 0x03, 0x81, 0x3D, 0, 0x02, 0x11, 0, 0x04, 0,
     0, 0, 0, 0,
 ];
 /// The colors of the bar and the players are there from before.
@@ -89,8 +93,8 @@ const ROUND_LETTERS: (u32, usize) = (0x1_079A, 11);
 const TIME_LETTERS: (u32, usize) = (0x1_0A6E, 8);
 const PLANES: [usize; 2] = [0xC000, 0xE000];
 const WINDOW: usize = 0xD000;
-const SPRITES: usize = 0xB800;
-const SCROLL: usize = 0xBC00;
+const SPRITES: usize = 0xF000;
+const SCROLL: usize = 0xF400;
 /// Sprites that the program puts at most, without the two that hide.
 const MOST: usize = 0x4F - 2;
 
@@ -146,6 +150,10 @@ pub struct Screen {
     unpacking: Option<((u8, u8), Vec<u8>)>,
     /// Steps until the call to the second player changes, and whether it is seen.
     calling: (u8, bool),
+    /// Whether each player has their name in the bar.
+    named: [bool; 2],
+    /// Steps until the words for a player who has no lives left come or go, and whether they are seen.
+    over: [(u8, bool); 2],
     /// Animations by table and place, as they are needed.
     animations: BTreeMap<(u32, u8), Option<Animation>>,
     covers: [[u16; 4]; 2],
@@ -216,6 +224,8 @@ impl Screen {
             waves: (Vec::new(), None),
             unpacking: None,
             calling: (CALL_STEPS, false),
+            named: [false; 2],
+            over: [(CALL_STEPS, false); 2],
             animations: BTreeMap::new(),
             covers: [cover(COVER)?, cover(COVER + 8)?],
             letters: [round_letters, letters(TIME_LETTERS)?],
@@ -267,6 +277,8 @@ impl Screen {
             waves: (Vec::new(), None),
             unpacking: None,
             calling: (0, false),
+            named: [false; 2],
+            over: [(CALL_STEPS, false); 2],
             animations: BTreeMap::new(),
             covers: [[0; 4]; 2],
             letters: [Vec::new(), Vec::new()],
@@ -397,22 +409,42 @@ impl Screen {
         for (i, cell) in pack::cells(rom, BAR + BAR_HEAD)?.into_iter().enumerate() {
             self.put_word(WINDOW + 128 * (i / 40) + 2 * (i % 40), cell.wrapping_add(BAR_CELL));
         }
-        // The name of the player, what goes before the lives and the calls, and the drawing of the calls.
-        for (at, cell) in [
-            (0x02, 0x7DC),
-            (0x04, 0x7D5),
-            (0x06, 0x7D0),
-            (0x08, 0x7E6),
-            (0x66, 0x7E5),
-            (0x70, 0x7E5),
-            (0x1C, 0x6DC),
-            (0x1E, 0x6DD),
-            (0x6C, 0x6DE),
-            (0x6E, 0x6DF),
-        ] {
+        self.named = [false; 2];
+        Ok(())
+    }
+
+    fn write_name(&mut self, seat: usize) {
+        const FIRST: [usize; 2] = [0x02, 0x36];
+        const CELLS: [[u16; 4]; 2] = [[0x7DC, 0x7D5, 0x7D0, 0x7E6], [0x7DD, 0x7D5, 0x7D0, 0x7E6]];
+        for (i, cell) in CELLS[seat].into_iter().enumerate() {
+            self.put_word(WINDOW + 128 + FIRST[seat] + 2 * i, cell);
+        }
+    }
+
+    /// The name of a player, what goes before the lives and the calls, and the drawing of the calls.
+    fn put_name(&mut self, seat: usize) {
+        const LIVES: [usize; 2] = [0x66, 0x9A];
+        self.write_name(seat);
+        let calls = CALLS_AT[seat];
+        let calls =
+            [(calls - 6, 0x6DC), (calls - 4, 0x6DD), (calls + 74, 0x6DE), (calls + 76, 0x6DF)]
+                .into_iter()
+                .chain([(calls + 78, 0x7E5)]);
+        for (at, cell) in [(LIVES[seat], 0x7E5)].into_iter().chain(calls) {
             self.put_word(WINDOW + 128 * (1 + at / 80) + at % 80, cell);
         }
-        Ok(())
+    }
+
+    /// Clears what the bar has of a player.
+    fn clear_name(&mut self, seat: usize) {
+        const FIRST: [usize; 2] = [0x02, 0x2A];
+        const LENGTH: usize = 18;
+        for row in [0, 80] {
+            for i in 0..LENGTH {
+                let at = FIRST[seat] + row + 2 * i;
+                self.put_word(WINDOW + 128 * (1 + at / 80) + at % 80, NOTHING);
+            }
+        }
     }
 
     /// Puts some cells that are ready.
@@ -592,34 +624,103 @@ impl Screen {
     }
 
     /// Writes the points, the energy, the lives, the calls and the time.
-    pub fn write_bar(&mut self, rom: &Rom, player: &Fighter, mut score: u32, time: u8) {
+    pub fn write_bar(&mut self, rom: &Rom, players: [&Fighter; 2], scores: [u32; 2], time: u8) {
         // The original counts bytes from the first cell of the second row.
         let place = |at: usize| WINDOW + 128 * (1 + at / 80) + at % 80;
-        for i in (0..6).rev() {
-            self.put_word(place(0xA + 2 * i), DIGITS + (score % 10) as u16);
-            score /= 10;
+        // The bar does not know yet that a player has gone in this step.
+        let players_seen = players.into_iter().enumerate();
+        for (seat, player) in players_seen.filter(|(_, player)| player.here || !player.counted) {
+            if player.here != self.named[seat] {
+                self.named[seat] = player.here;
+                if player.here {
+                    self.put_name(seat);
+                } else {
+                    self.clear_name(seat);
+                }
+            }
+        }
+        // From the things of one player to those of the other one.
+        const OTHER: usize = 0x34;
+        let here = |seat: usize| players[seat].here;
+        for (seat, score) in scores.into_iter().enumerate().filter(|(seat, _)| here(*seat)) {
+            self.write_score(seat, score);
         }
         let mut tall = |at: usize, digit: u8| {
             let cell = TALL_DIGITS + 2 * u16::from(digit);
             self.put_word(place(at), cell);
             self.put_word(place(at + 80), cell + 1);
         };
-        tall(0x18, if player.lives < 0x10 { player.lives } else { 9 });
-        tall(0x22, if player.calls < 0x10 { player.calls } else { 9 });
+        let digit = |count: u8| if count < 0x10 { count } else { 9 };
+        // They are not the same way round.
+        const LIVES_AT: [usize; 2] = [0x18, 0x4C];
+        for (seat, player) in players.into_iter().enumerate().filter(|(_, player)| player.here) {
+            tall(LIVES_AT[seat], digit(player.lives));
+            tall(CALLS_AT[seat], digit(player.calls));
+        }
         tall(0x26, time >> 4);
         tall(0x28, time & 0xF);
-        let energy = player.energy.clamp(0, 80) as u16;
+        for (seat, player) in players.into_iter().enumerate().filter(|(_, player)| player.here) {
+            self.write_energy(rom, seat, player.energy, 0x52 + OTHER * seat);
+        }
+    }
+
+    fn write_score(&mut self, seat: usize, mut score: u32) {
+        const FIRST: [usize; 2] = [0x0A, 0x3E];
+        for i in (0..6).rev() {
+            self.put_word(WINDOW + 128 + FIRST[seat] + 2 * i, DIGITS + (score % 10) as u16);
+            score /= 10;
+        }
+    }
+
+    /// The name and the points of those who have no lives left, and some words that come and go under them.
+    pub fn call_gone(
+        &mut self,
+        rom: &Rom,
+        players: [&Fighter; 2],
+        scores: [u32; 2],
+    ) -> Result<(), DataError> {
+        /// Two words of four letters, and between them a cell with nothing.
+        const WORDS: [(u32, usize); 2] = [(0x1_1758, 0), (0x1_1760, 5)];
+        const WORDS_AT: [usize; 2] = [0x02, 0x36];
+        for (seat, _) in
+            players.into_iter().enumerate().filter(|(_, player)| player.gone && !player.counted)
+        {
+            self.write_name(seat);
+            self.write_score(seat, scores[seat]);
+            let (left, seen) = &mut self.over[seat];
+            *left -= 1;
+            if *left != 0 {
+                continue;
+            }
+            (*left, *seen) = (CALL_STEPS, !*seen);
+            let seen = *seen;
+            for (address, first) in WORDS {
+                let letters = rom.array::<4>(address).ok_or(DataError { address })?;
+                for (i, letter) in (first..).zip(letters) {
+                    let cell = if seen { LETTERS + u16::from(letter) } else { NOTHING };
+                    self.put_word(WINDOW + 128 * 2 + WORDS_AT[seat] + 2 * i, cell);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The energy of a player. The cell that is partly full is another one for each of them.
+    fn write_energy(&mut self, rom: &Rom, seat: usize, energy: i16, first: usize) {
+        let place = |at: usize| WINDOW + 128 * (1 + at / 80) + at % 80;
+        let energy = energy.clamp(0, 80) as u16;
+        let some = PART + seat as u16;
         let (full, part) = (usize::from(energy / 8), u32::from(energy % 8));
         for i in 0..10 {
             let cell = match i {
                 _ if i < full => PART - 2,
-                _ if i == full => PART,
+                _ if i == full => some,
                 _ => PART - 1,
             };
-            self.put_word(place(0x52 + 2 * i), cell);
+            self.put_word(place(first + 2 * i), cell);
         }
         let line = rom.array::<4>(PARTS + 4 * part).unwrap_or(EMPTY);
-        for (cell, line) in [(PART, line), (PART - 1, EMPTY)] {
+        for (cell, line) in [(some, line), (PART - 1, EMPTY)] {
             let at = usize::from(cell) * 32;
             for i in 0..8 {
                 let line = if (1..6).contains(&i) { line } else { [0x22; 4] };
@@ -628,8 +729,11 @@ impl Screen {
         }
     }
 
-    /// Puts the energy of the one of the end of the round under that of the player, in a line that is not there before.
-    pub fn write_boss(&mut self, rom: &Rom, energy: i16) -> Result<(), DataError> {
+    /// Puts the energy of those of the end of the round under that of the players, in a line that is not there before.
+    pub fn write_bosses(&mut self, rom: &Rom, energies: [Option<i16>; 2]) -> Result<(), DataError> {
+        if energies == [None; 2] {
+            return Ok(());
+        }
         const ROW: usize = WINDOW + 128 * 3;
         const NEXT: usize = ROW + 128;
         const NAME_AT: usize = 17;
@@ -647,25 +751,28 @@ impl Screen {
                 self.put_word(ROW + 2 * (NAME_AT + i), word_at(rom, address)?);
             }
         }
-        let energy = 4 * energy.max(0) as u16;
-        let (full, part) = (usize::from(energy / 8), u32::from(energy % 8));
-        let more = BOSS_FULL.iter().find(|(least, _)| energy >= *least);
-        for i in 0..10 {
-            let [whole, some, empty] = BOSS_CELLS;
-            let cell = match more {
-                Some((_, cell)) => *cell,
-                None if i < full => whole,
-                None if i == full => some,
-                None => empty,
-            };
-            self.put_word(ROW + 2 * (1 + i), cell);
-        }
-        if more.is_none() {
-            let address = BOSS_PARTS + 4 * part;
-            let line = rom.array::<4>(address).ok_or(DataError { address })?;
-            let at = usize::from(BOSS_CELLS[1] & 0x7FF) * 32;
-            for i in 0..8 {
-                self.put(at + 4 * i, &if i < 3 { [0x22; 4] } else { line });
+        for (energy, (some, first)) in energies.into_iter().zip(BOSS_BARS) {
+            let Some(energy) = energy else { continue };
+            let energy = 4 * energy.max(0) as u16;
+            let (full, part) = (usize::from(energy / 8), u32::from(energy % 8));
+            let more = BOSS_FULL.iter().find(|(least, _)| energy >= *least);
+            for i in 0..10 {
+                let [whole, empty] = BOSS_CELLS;
+                let cell = match more {
+                    Some((_, cell)) => *cell,
+                    None if i < full => whole,
+                    None if i == full => some,
+                    None => empty,
+                };
+                self.put_word(ROW + 2 * (first + i), cell);
+            }
+            if more.is_none() {
+                let address = BOSS_PARTS + 4 * part;
+                let line = rom.array::<4>(address).ok_or(DataError { address })?;
+                let at = usize::from(some & 0x7FF) * 32;
+                for i in 0..8 {
+                    self.put(at + 4 * i, &if i < 3 { [0x22; 4] } else { line });
+                }
             }
         }
         Ok(())
@@ -678,14 +785,16 @@ impl Screen {
         rules: &enemy::Rules,
         letters: &[[u16; 4]],
         world: &World,
-        number: u8,
         camera: &Camera,
     ) -> Result<(), DataError> {
-        let World { player, others, frames, player_behind, player_row, .. } = world;
+        let World { others, frames, players_behind, player_rows, .. } = world;
+        let players = [&world.player, &world.mate];
         let mut rows = vec![Vec::new(); ROWS];
-        let depth = whole(player.place[1]).clamp(0, 0xF0);
-        rows[*player_row].push(Drawn { depth, behind: *player_behind, index: 0 });
-        for (i, (other, frame)) in (1..).zip(others.iter().zip(frames)) {
+        for (index, player) in players.iter().enumerate().filter(|(_, player)| player.here) {
+            let depth = whole(player.place[1]).clamp(0, 0xF0);
+            rows[player_rows[index]].push(Drawn { depth, behind: players_behind[index], index });
+        }
+        for (i, (other, frame)) in (players.len()..).zip(others.iter().zip(frames)) {
             let (Some(other), Some(Shown { behind, row, .. })) = (other, *frame) else { continue };
             let depth = whole(other.place[1]).clamp(0, 0xF0);
             let row = &mut rows[row];
@@ -698,10 +807,10 @@ impl Screen {
         for mut row in rows.into_iter().rev() {
             sort(&mut row);
             for drawn in row {
-                let new = if drawn.index == 0 {
-                    self.player(rom, player, number, camera)?
+                let new = if let Some(player) = players.get(drawn.index) {
+                    self.player(rom, player, drawn.index, camera)?
                 } else {
-                    let index = drawn.index - 1;
+                    let index = drawn.index - players.len();
                     let (Some(other), Some(Shown { frame, .. })) = (&others[index], frames[index])
                     else {
                         continue;
@@ -726,11 +835,13 @@ impl Screen {
         &mut self,
         rom: &Rom,
         player: &Fighter,
-        number: u8,
+        seat: usize,
         camera: &Camera,
     ) -> Result<Vec<[u16; 4]>, DataError> {
+        const EACH: u16 = 0x40;
         const SPECIAL: u16 = 0x580;
-        let table = PLAYERS[usize::from(number) % PLAYERS.len()].animations;
+        let first = EACH * seat as u16;
+        let table = PLAYERS[usize::from(player.number) % PLAYERS.len()].animations;
         let place = player.animation;
         let frames = animation(&mut self.animations, rom, table, place, true)?;
         let Some(frame) = frames.and_then(|all| all.frames.get(usize::from(player.frame))) else {
@@ -739,10 +850,10 @@ impl Screen {
         let [x, depth, height] = player.place.map(whole);
         let [left, up] = camera.pixels();
         let sprites =
-            frame.sprites(x - left + 128, (depth >> 1) + height - up + 128, 0, player.in_front);
-        for number in SPECIAL..SPECIAL + 0x40 {
+            frame.sprites(x - left + 128, (depth >> 1) + height - up + 128, first, player.in_front);
+        for number in SPECIAL..SPECIAL + EACH {
             if let Some(cell) = cast::cell(rom, frame, number)? {
-                let at = usize::from(number) * 32;
+                let at = usize::from(first + number) * 32;
                 self.video.memory[at..at + 32].copy_from_slice(&cell.0);
             }
         }

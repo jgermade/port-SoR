@@ -316,15 +316,18 @@ pub(crate) fn free(
 
 /// Puts a shadow below somebody. The program does this after each one acts, and the shadow goes away if they are on the
 /// floor.
-pub(crate) fn cast_shadow(others: &mut [Option<Enemy>], player: &mut Fighter, whose: Who) {
+pub(crate) fn cast_shadow(others: &mut [Option<Enemy>], players: [&mut Fighter; 2], whose: Who) {
     const LAST: Slot = 48;
+    let [first, second] = players;
     let place = free(others, None, HANDS);
     let in_front = match whose {
-        Who::Player => player.in_front,
+        Who::Player(0) => first.in_front,
+        Who::Player(_) => second.in_front,
         Who::Other(slot) => others[usize::from(slot)].is_some_and(|other| other.in_front),
     };
     let has_it = match whose {
-        Who::Player => &mut player.shadow,
+        Who::Player(0) => &mut first.shadow,
+        Who::Player(_) => &mut second.shadow,
         Who::Other(slot) => match &mut others[usize::from(slot)] {
             Some(object) if slot < LAST && !object.no_shadow => &mut object.shadow,
             _ => return,
@@ -477,7 +480,7 @@ impl Enemy {
             kind if is_prize(kind) => {
                 let stays = self.prize(rules, scene);
                 if self.second_timer != 0 {
-                    self.give(rules, scene.player);
+                    self.give(rules, scene.fighter(self.holder));
                     scene.orders.ask(match self.kind {
                         BEEF | APPLE => noise::FOOD,
                         LIFE => noise::LIFE,
@@ -641,8 +644,8 @@ impl Enemy {
             return self.vanish(scene);
         }
         let touched = self.touch(rules, scene) != Touch::None;
-        if touched && self.toucher == Some(Who::Player) && end == Doing::Vanish {
-            scene.player.message = 1;
+        if touched && matches!(self.toucher, Some(Who::Player(_))) && end == Doing::Vanish {
+            scene.fighter(self.toucher).message = 1;
         }
         let in_air = self.floor(scene.around, [0; 3]).0 == Floor::Air;
         if !touched && self.contact == 0 && in_air {
@@ -698,7 +701,7 @@ impl Enemy {
         let right = self.animation & 2 == 0;
         match self.kind {
             KNIFE if thrown => {
-                let by_player = self.holder == Some(Who::Player);
+                let by_player = matches!(self.holder, Some(Who::Player(_)));
                 // The two sides of the knife are not the same for all.
                 let right = right != by_player;
                 let [x, speed] = if right { [48, 16] } else { [-48, -16] };
@@ -744,6 +747,7 @@ impl Enemy {
 
     /// Goes with the hands of its holder. Says whether it is still there.
     fn be_in_hands(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        scene.turn_to_who(self.holder);
         let holder = match self.holder {
             Some(Who::Other(slot)) => scene.others[usize::from(slot)],
             _ => None,
@@ -752,7 +756,7 @@ impl Enemy {
             order::NONE => {
                 self.doing = Doing::Lie;
                 let height = match self.holder {
-                    Some(Who::Player) => whole(scene.player.place[HEIGHT]),
+                    Some(Who::Player(_)) => whole(scene.player.place[HEIGHT]),
                     _ => holder.map_or(0, |holder| whole(holder.place[HEIGHT])),
                 };
                 set_whole(&mut self.place[HEIGHT], height);
@@ -768,7 +772,7 @@ impl Enemy {
             }
             _ => {}
         }
-        if self.holder != Some(Who::Player) {
+        if !matches!(self.holder, Some(Who::Player(_))) {
             self.go_with(rules, holder.as_ref());
             return true;
         }
@@ -777,7 +781,7 @@ impl Enemy {
         }
         let player = &scene.player;
         let animation = player.animation.checked_sub(FIRST);
-        let lists = &rules.things.in_hands[usize::from(scene.number)];
+        let lists = &rules.things.in_hands[usize::from(scene.player.number)];
         let list = animation.and_then(|animation| lists.get(usize::from(animation / 4)));
         self.visible = list.is_some();
         let held = list.and_then(|list| list.get(usize::from(player.frame)));
@@ -801,8 +805,8 @@ impl Enemy {
         let touch = self.touch(rules, scene);
         if touch != Touch::None {
             self.contact = touch.code();
-            if self.toucher == Some(Who::Player) {
-                scene.player.message = 1;
+            if matches!(self.toucher, Some(Who::Player(_))) {
+                scene.fighter(self.toucher).message = 1;
             }
         }
         self.be_thrown(scene);
@@ -950,7 +954,7 @@ impl Enemy {
                         Some(Who::Other(slot)) => {
                             scene.others[usize::from(slot)].is_some_and(|by| by.animation & 2 != 0)
                         }
-                        _ => scene.player.animation & 2 != 0,
+                        who => scene.fighter(who).animation & 2 != 0,
                     };
                     let (speed, animation) = if left { (-4, 2) } else { (4, 4) };
                     set_whole(&mut self.speed[X], speed);
@@ -1116,8 +1120,9 @@ impl Enemy {
     /// As if whatever touched it had not done it. The bottle breaks.
     pub(super) fn forget_toucher(&self, scene: &mut Scene) {
         match self.toucher {
-            Some(Who::Player) => {
-                (scene.player.contact, scene.player.other) = (crate::player::Contact::None, None);
+            Some(Who::Player(_)) => {
+                let player = scene.fighter(self.toucher);
+                (player.contact, player.other) = (crate::player::Contact::None, None);
             }
             Some(Who::Other(slot)) => {
                 if let Some(other) = &mut scene.others[usize::from(slot)]
@@ -1153,7 +1158,9 @@ impl Enemy {
         };
         let (place, stays) = match &owner {
             Some(owner) => (owner.place, !owner.no_shadow),
-            None if self.toucher == Some(Who::Player) => (scene.player.place, true),
+            None if matches!(self.toucher, Some(Who::Player(_))) => {
+                (scene.fighter(self.toucher).place, true)
+            }
             None => ([0; 3], true),
         };
         if stays {
@@ -1172,7 +1179,7 @@ impl Enemy {
                     owner.shadow = false;
                 }
             }
-            _ => scene.player.shadow = false,
+            who => scene.fighter(who).shadow = false,
         }
         false
     }
@@ -1276,7 +1283,7 @@ pub(super) mod tests {
             let around = Around { camera: [128, 0], police, ..around(&self.ground) };
             let players = &self.players;
             self.world.move_player(players, pad, &around);
-            self.world.move_enemies(players, &self.rules, &around);
+            self.world.move_enemies(&self.rules, &around);
         }
 
         pub fn until(&mut self, happens: impl Fn(&World) -> bool) -> bool {

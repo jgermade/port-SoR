@@ -65,12 +65,14 @@ const NAMED: usize = 0xF50E;
 const WIND: usize = 0xFA54;
 /// They do not come if one of these is not 0. The last ones are only for the lift.
 const ALONE: [usize; 4] = [0xFA1F, 0xFA0D, 0xFA14, 0xFA15];
-/// Times that the first player can call them.
-const CALLS: usize = 0xFF21;
+/// Lives of the first player, and then the times that they can call them. Those of the other one are after [`NEXT`].
 const LIVES: usize = 0xFF20;
+const NEXT: usize = 3;
+/// Who counts for the enemies, a bit for each player.
+pub const HERE: usize = 0xFF18;
 /// A player has come back, and the one of the end of the round falls.
 const KNOCKED: usize = 0xFA53;
-const SCORE: usize = 0xFF09;
+const SCORES: [usize; 2] = [0xFF09, 0xFF11];
 
 fn long(data: &[u8], at: usize) -> i32 {
     i32::from(word(data, at)) << 16 | i32::from(word(data, at + 2))
@@ -82,9 +84,18 @@ fn slot(pointer: u16) -> Option<Slot> {
     (index < OBJECTS).then_some(index as Slot)
 }
 
-/// The player in a step of the original, or why it is not something that we do.
-pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
-    let object = &ram[PLAYER..PLAYER + 0x80];
+/// Whoever a pointer means.
+fn who(pointer: u16) -> Option<Who> {
+    const SECOND: u16 = 0xB880;
+    match pointer {
+        0 => None,
+        pointer => Some(slot(pointer).map_or(Who::Player(u8::from(pointer == SECOND)), Who::Other)),
+    }
+}
+
+/// A player in a step of the original, or why it is not something that we do.
+pub fn read(ram: &[u8], seat: usize) -> Result<Fighter, &'static str> {
+    let object = &ram[PLAYER + 0x80 * seat..][..0x80];
     let has = |at: usize, bit: u8| object[at] >> bit & 1 != 0;
     if object[0] != 1 || has(0x59, 4) || SCENES.iter().any(|at| ram[*at] != 0) {
         return Err("a scene");
@@ -96,11 +107,19 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
     };
     let place = |at: usize| -> Option<Placed> {
         let place = std::array::from_fn(|i| word(object, at + 2 * i) as i16);
-        (place != [0; 6]).then_some(place)
+        // Without one, there is this in the second player.
+        const NONE: Placed = [0x10; 6];
+        (place != [0; 6] && place != NONE).then_some(place)
     };
     let state_or =
         |at: usize, other| State::from_code(object[at]).map_or(other, |(state, _)| state);
     Ok(Fighter {
+        here: true,
+        counted: ram[HERE] >> seat & 1 != 0,
+        gone: false,
+        number: object[0x50],
+        climbs: has(0x59, 6),
+        shakes: false,
         state,
         left,
         place: [0x10, 0x14, 0x18].map(|at| long(object, at)),
@@ -128,11 +147,11 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
             2 => Contact::Landed,
             _ => Contact::Touching,
         },
-        other: slot(word(object, 0x7E)),
+        other: who(word(object, 0x7E)),
         message: object[0x7D],
         behind: has(1, 7),
         in_front: has(1, 4),
-        held: slot(word(object, 0x4C)),
+        held: who(word(object, 0x4C)),
         hold_steps: object[0x63],
         knee: state_or(0x61, State::Knee3),
         knees: has(0x58, 6),
@@ -151,19 +170,19 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         damage: object[0x34],
         knocks: has(0x42, 0),
         struck: object[0x37],
-        calls: ram[CALLS],
+        calls: ram[LIVES + NEXT * seat + 1],
         armed: object[0x60],
         weapon: slot(word(object, 0x5E)),
         shadow: has(1, 5),
-        lives: ram[LIVES],
-        score: score(ram),
+        lives: ram[LIVES + NEXT * seat],
+        score: score(ram, seat),
         orders: Orders::default(),
     })
 }
 
 /// Six digits.
-pub fn score(ram: &[u8]) -> u32 {
-    decimal(&ram[SCORE..][..3])
+pub fn score(ram: &[u8], seat: usize) -> u32 {
+    decimal(&ram[SCORES[seat]..][..3])
 }
 
 /// A number with two digits in each byte.
@@ -186,7 +205,13 @@ fn read_police(ram: &[u8]) -> Option<Police> {
         car: ram[CAR_MADE] != 0,
         heard: ram[HEARD] & 2 != 0,
         colors: None,
+        ..Police::default()
     })
+}
+
+/// The number of the player that an enemy looks at.
+fn target(who: Option<Who>) -> u8 {
+    if let Some(Who::Player(seat)) = who { seat } else { 0 }
 }
 
 /// An object that is not a player. The ones that we do not play are foreign.
@@ -197,10 +222,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let enemy = (0x20..0x2B).contains(&object[0]) && object[0] != police::KIND;
     let is_boss = boss::is_here(object[0]) || strongman::is_here(object[0]);
     let only = |has: bool, at: usize| if has { object[at] } else { 0 };
-    let who = |at: usize| match word(object, at) {
-        0 => None,
-        pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
-    };
+    let who = |at: usize| who(word(object, at));
     let arrow = object[0] == thing::kind::ARROW;
     let armed = matches!(object[0], kind::KNIFER | kind::BATTER);
     let all = (object[0] != 0).then(|| Enemy {
@@ -225,6 +247,14 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         strength: object[0x34],
         struck: object[0x37],
         toucher: who(0x3E),
+        target: match object[0] {
+            kind::AXE => 0,
+            _ if enemy => target(who(0x42)),
+            strongman::KIND => target(who(0x5C)),
+            enemy::shutter::KIND => target(who(0x42)),
+            kind if boss::is_boss(kind) || kind == boss::BOOMERANG => target(who(0x64)),
+            _ => 0,
+        },
         behavior: object[0x40],
         goal: pair(0x60).map(|word| word as i16),
         // The arrow and the wind have where the picture was.
@@ -299,7 +329,9 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
             holder: None,
             ..common
         }),
-        police::CAR | police::FIRE => all.map(|common| read_police_object(object, common)),
+        police::CAR | police::FIRE | police::ROCKETS => {
+            all.map(|common| read_police_object(object, common))
+        }
         kind if strongman::is_here(kind) => all.map(|common| read_strongman(object, common)),
         _ if is_boss => all.map(|common| read_boss(object, common)),
         _ => all,
@@ -314,7 +346,7 @@ fn read_police_object(object: &[u8], common: Enemy) -> Enemy {
         done: object[0x30],
         part: object[0x0B],
         timer: object[if is_car { 0x53 } else { 0x51 }],
-        second_timer: if is_car { 0 } else { object[0x53] },
+        second_timer: object[if is_car { 0x55 } else { 0x53 }],
         points: if is_car { 0 } else { object[0x55] },
         puffs: if is_car { 0 } else { object[0x57] },
         goal: [if is_car { word(object, 0x60) as i16 } else { 0 }, 0],
@@ -338,9 +370,11 @@ fn read_police_object(object: &[u8], common: Enemy) -> Enemy {
 /// The one of the end of the third round, and its arms.
 fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
     let own = object[0] == strongman::KIND;
+    let pair = object[0] == strongman::PAIR;
     let kept = |at: usize| if own { long(object, at) } else { 0 };
     let Enemy { doing, visible, animated, animation, frame, steps, left_steps, .. } = common;
-    let Enemy { boxes, place, speed, screen, energy, strength, struck, toucher, .. } = common;
+    let Enemy { boxes, place, speed, screen, energy, strength, struck, toucher, target, .. } =
+        common;
     let Enemy { stays, shadow, no_shadow, in_front, behavior, attributes, .. } = common;
     Enemy {
         doing,
@@ -358,6 +392,7 @@ fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
         strength,
         struck,
         toucher,
+        target,
         stays,
         shadow,
         no_shadow,
@@ -369,11 +404,18 @@ fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
         distances: object[0x41],
         color: object[0x49],
         strong: strongman::Memory {
-            arms: slot(word(object, 0x50)).filter(|_| own),
-            count: object[0x5A],
-            way: word(object, 0x58) as i16,
+            arms: slot(word(object, 0x50)).filter(|_| own || pair),
+            other: slot(word(object, 0x52)).filter(|_| pair),
+            gone: match () {
+                () if pair => object[0x59],
+                () if own => object[0x68],
+                () => 0,
+            },
+            count: object[if pair { 0x58 } else { 0x5A }],
+            way: if pair { 0 } else { word(object, 0x58) as i16 },
             pull: [kept(0x5E), kept(0x62)],
-            warned: own && object[0x67] != 0,
+            warned: (own && object[0x67] != 0).then_some(false),
+            burnt: (own && object[0x69] & 1 != 0).then_some(object[0x6A] & 1 != 0),
             let_go: object[0x44] != 0,
         },
         ..Enemy::new(object[0], doing)
@@ -384,10 +426,7 @@ fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
 fn read_boss(object: &[u8], common: Enemy) -> Enemy {
     let own = boss::is_boss(object[0]);
     let kept = |has: bool, at: usize| if has { object[at] } else { 0 };
-    let who = |at: usize| match word(object, at) {
-        0 => None,
-        pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
-    };
+    let who = |at: usize| who(word(object, at));
     Enemy {
         boss: boss::Memory {
             strength: object[0x4A],
@@ -407,6 +446,11 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
             partner: slot(word(object, 0x6E)),
             falling: object[0x7B],
             dodges: own && object[0x6D] != 0,
+            pair: kept(own, 0x5D),
+            other: slot(word(object, 0x5E)).filter(|_| own && object[0x5D] != 0),
+            told: own && object[0x58] != 0,
+            chosen: (own && object[0] == enemy::clawed::KIND && word(object, 0x72) == 0xB880)
+                .into(),
             warned: own && object[0x56] & 1 != 0,
             still: if own && object[0x30] == 0xA {
                 [word(object, 0x54), object[0x76].into()]
@@ -419,6 +463,7 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
         strength: object[0x34],
         struck: object[0x37],
         toucher: common.toucher,
+        target: common.target,
         place: common.place,
         speed: common.speed,
         screen: common.screen,
@@ -617,7 +662,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 }
             }
             let Some(Known { players, ground, .. }) = &known else { continue };
-            let theirs = read(&ram);
+            let theirs = read(&ram, 0);
             let ours = world.as_mut().filter(|_| follows);
             match (theirs, ours) {
                 (Ok(theirs), Some(world)) if playing => {
@@ -651,9 +696,9 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         } else if ram[DONE] == 1 && last == Some((count, PLAYERS_DONE)) {
             last = Some((count, 1));
             // Both parts of the step are here only now.
-            let Some(Known { players, enemies: rules, ground }) = &known else { continue };
-            let acted = read(&before);
-            let Ok(theirs) = read(&ram).and_then(|theirs| acted.map(|_| theirs)) else {
+            let Some(Known { enemies: rules, ground, .. }) = &known else { continue };
+            let acted = read(&before, 0);
+            let Ok(theirs) = read(&ram, 0).and_then(|theirs| acted.map(|_| theirs)) else {
                 (world, playing) = (None, false);
                 if let Some(progress) = &mut progress {
                     progress.pass(&ram);
@@ -719,7 +764,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 Some(progress) => progress.stage.clone(),
                 None => Progress::stage_of(&before),
             };
-            ours.stage.knocked = before[KNOCKED] != 0;
+            ours.stage.knocked = before[KNOCKED];
             ours.stage.wind = before[WIND] != 0;
             ours.stage.wave = before[WAVE];
             ours.stage.rain = (before[RAIN], before[RAIN + 1]);
@@ -737,11 +782,11 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             for (index, foreigner) in foreigners.iter().enumerate() {
                 // Those that have just been made act in this same step.
                 if is_ours(&ours.others[index]) {
-                    ours.act(index, players, rules, &around);
+                    ours.act(index, rules, &around);
                 } else {
                     if ours.others[index].is_none() {
                         // Nothing acts, but what was there will not be drawn.
-                        ours.act(index, players, rules, &around);
+                        ours.act(index, rules, &around);
                     }
                     let boxes = ours.others[index].map(|other| other.boxes);
                     let mut now = read_other(&ram, index);
@@ -774,7 +819,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                         ours.cast_shadow(index);
                     }
                     // It may have touched the player.
-                    if theirs.other == Some(index as Slot) {
+                    if theirs.other == Some(Who::Other(index as Slot)) {
                         let player = &mut ours.player;
                         if player.other != theirs.other || player.contact != theirs.contact {
                             (player.contact, player.message) = (theirs.contact, theirs.message);

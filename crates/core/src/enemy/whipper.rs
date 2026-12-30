@@ -53,7 +53,7 @@ impl Enemy {
             }
             let x = match self.toucher {
                 Some(Who::Other(slot)) => scene.others[usize::from(slot)].map(|it| it.place[X]),
-                Some(Who::Player) => Some(scene.player.place[X]),
+                Some(Who::Player(seat)) => Some(scene.see_fighter(seat).place[X]),
                 None => None,
             };
             if x.map_or(0, whole).wrapping_sub(whole(self.place[X])).unsigned_abs() < FAR {
@@ -98,6 +98,7 @@ impl Enemy {
         const DIFFERENT: u8 = 1 << 1;
         if self.first(0) {
             self.animated = true;
+            self.choose_target(scene);
             self.begin_to_player(rules, STAND, scene.player);
             (self.left_steps, self.pace) = (1, 0x180);
             (self.timer, self.second_timer, self.third_timer) = (2, 0x50, 0x50);
@@ -150,7 +151,7 @@ impl Enemy {
         }
         match self.is_touched(rules, scene) {
             None => return,
-            Some(true) => scene.player.message = 1,
+            Some(true) => scene.fighter(self.toucher).message = 1,
             Some(false) => {}
         }
         self.second_timer = self.second_timer.wrapping_sub(1);

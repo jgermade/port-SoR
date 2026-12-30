@@ -106,8 +106,8 @@ pub mod struck {
 /// Who touched somebody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
-    /// The player.
-    Player,
+    /// A player: 0 or 1.
+    Player(u8),
     /// Another object.
     Other(Slot),
 }
@@ -617,6 +617,8 @@ pub struct Enemy {
     pub struck: u8,
     /// Who touched it.
     pub toucher: Option<Who>,
+    /// The player that it looks for.
+    pub target: u8,
     /// How it chooses what to do.
     pub behavior: u8,
     /// Where it goes, along and across the street.
@@ -690,9 +692,12 @@ pub struct Enemy {
 /// What an enemy finds when it acts.
 pub(crate) struct Scene<'a> {
     pub around: &'a Around<'a>,
+    /// The player that matters now: the one it looks for, unless [`Scene::turn_to`] says something else.
     pub player: &'a mut Fighter,
-    /// The number of the player.
-    pub number: u8,
+    /// The other one.
+    pub mate: &'a mut Fighter,
+    /// Which one is [`Scene::player`].
+    pub seat: u8,
     /// All the objects but the one that acts.
     pub others: &'a mut [Option<Enemy>],
     pub index: Slot,
@@ -705,10 +710,40 @@ pub(crate) struct Scene<'a> {
 }
 
 impl Scene<'_> {
+    /// From now on another player is the one that matters.
+    fn turn_to(&mut self, seat: u8) {
+        if self.seat != seat {
+            core::mem::swap(&mut self.player, &mut self.mate);
+            self.seat = seat;
+        }
+    }
+
+    /// The same, if it is a player.
+    fn turn_to_who(&mut self, who: Option<Who>) {
+        if let Some(Who::Player(seat)) = who {
+            self.turn_to(seat);
+        }
+    }
+
+    /// One of the players. For those that are not, the one that matters.
+    fn fighter(&mut self, who: Option<Who>) -> &mut Fighter {
+        match who {
+            Some(Who::Player(seat)) if seat != self.seat => self.mate,
+            _ => self.player,
+        }
+    }
+
+    /// The same, only to look.
+    fn see_fighter(&self, seat: u8) -> &Fighter {
+        if seat == self.seat { self.player } else { self.mate }
+    }
+
     /// Nobody else comes, and those that are left fall, because the round is over.
     fn end_fight(&mut self) {
         const ENEMIES: usize = 32;
-        self.player.message = 5;
+        for player in [&mut *self.player, &mut *self.mate].into_iter().filter(|it| it.here) {
+            player.message = 5;
+        }
         self.stage.wait_for_end();
         self.others.iter_mut().take(ENEMIES).flatten().for_each(Enemy::fall_dead);
     }
@@ -777,6 +812,7 @@ impl Enemy {
             strength: 0,
             struck: 0,
             toucher: None,
+            target: 0,
             behavior: 0,
             goal: [0; 2],
             pace: 0,
@@ -817,6 +853,11 @@ impl Enemy {
     /// Whether it is an enemy, but not one of those at the end of a round.
     pub(crate) fn is_common(&self) -> bool {
         matches!(self.kind, 0x20..=0x27 | 0x2A)
+    }
+
+    /// Whether it is the second one of two that end a round together.
+    pub(crate) fn is_second(&self) -> bool {
+        self.boss.pair == 2 || self.kind == strongman::KIND && self.distances != 0
     }
 
     /// Those that were left behind come back when the picture stops.
@@ -919,7 +960,7 @@ impl Enemy {
     /// Begins an animation looking at who touched it, or at who had thrown that one.
     fn begin_to_toucher(&mut self, rules: &Rules, animation: u8, scene: &Scene) {
         let x = |who| match who {
-            Some(Who::Player) => whole(scene.player.place[X]),
+            Some(Who::Player(seat)) => whole(scene.see_fighter(seat).place[X]),
             Some(Who::Other(slot)) => scene.others[usize::from(slot)]
                 .as_ref()
                 .map_or(whole(self.place[X]), |other| whole(other.place[X])),
@@ -946,6 +987,7 @@ impl Enemy {
 
     /// What the enemy does in a step. Says whether it is still there.
     pub(crate) fn act(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        scene.turn_to(self.target);
         if thing::is_thing(self.kind) {
             return self.act_as_thing(rules, scene);
         }
@@ -958,6 +1000,7 @@ impl Enemy {
             clawed::CLAWS => return self.act_as_claws(scene),
             clawed::ECHO => return self.act_as_echo(),
             strongman::KIND => return self.act_as_strongman(rules, scene),
+            strongman::PAIR => return self.act_as_pair(rules, scene),
             strongman::ARMS => {
                 self.act_as_arms(rules);
                 return true;
@@ -989,7 +1032,12 @@ impl Enemy {
             Doing::ThrowWeapon => self.throw_knife(rules, scene),
             Doing::Decide if self.kind == kind::HOLDER => self.go_behind(rules, scene),
             Doing::Decide if self.kind == kind::THROWER => self.go_around(rules, scene),
-            Doing::Decide => (self.doing, self.done) = rules.decision(self),
+            Doing::Decide => {
+                if self.kind != kind::LEAPER {
+                    self.choose_target(scene);
+                }
+                (self.doing, self.done) = rules.decision(self);
+            }
             Doing::Hurt if self.kind == kind::WHIPPER => self.suffer(rules, scene),
             Doing::Down if self.kind == kind::LEAPER => self.begin_to_fall(rules, scene),
             Doing::Approach if self.kind == kind::WHIPPER => self.come_to_whip(rules, scene),
@@ -1014,6 +1062,7 @@ impl Enemy {
                     self.begin_to_player(rules, FALLING, scene.player);
                     (self.frame, self.timer) = (3, 128);
                 }
+                self.choose_target(scene);
                 self.timer = self.timer.wrapping_sub(1);
                 let far = self.distance_along(scene.player);
                 if self.timer == 0 || far < 80 {
@@ -1021,7 +1070,7 @@ impl Enemy {
                     self.behavior = 0;
                 }
             }
-            Doing::Police => return police::act(self, scene.around.police, scene.others),
+            Doing::Police => return police::act(self, scene),
             Doing::Drive => return police::drive(self, rules, scene),
             Doing::Burn => return police::burn(self, rules, scene),
             Doing::Lurk => self.lurk(rules, scene),
@@ -1070,6 +1119,7 @@ impl Enemy {
         }
         (self.visible, self.behavior) = (true, self.behavior & !BEHIND);
         self.have_values_of_kind(rules, scene);
+        self.choose_target(scene);
         self.doing = Doing::Decide;
         self.begin(rules, STAND, false);
         // Some hide until the player is near.
@@ -1211,7 +1261,7 @@ impl Enemy {
             None => return,
             Some(true) if self.frame >= LAST_HIT => {
                 // This one knocks down.
-                scene.player.message = 1;
+                scene.fighter(self.toucher).message = 1;
                 return;
             }
             Some(false) if !self.has_done(1) && self.frame == LAST_HIT - 1 => {
@@ -1297,6 +1347,7 @@ impl Enemy {
 
     fn stalk(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
+            self.choose_target(scene);
             (self.timer, self.pace, self.animated) = (80, 0x280, true);
             self.begin_to_player(rules, STAND, scene.player);
             (self.frame, self.left_steps) = (1, 1);
@@ -1320,6 +1371,7 @@ impl Enemy {
         use crate::player::State;
         const FAST: u8 = 2;
         if self.first(0) {
+            self.choose_target(scene);
             self.animated = true;
             self.begin_to_player(rules, STAND, scene.player);
             (self.pace, self.timer) = (0x400, 96);
@@ -1465,14 +1517,17 @@ impl Enemy {
 
     fn hurt(&mut self, rules: &Rules, scene: &mut Scene) {
         use crate::player::State;
-        let bent = |player: &Fighter| player.state == State::Hit3;
+        let bent = |scene: &mut Scene, toucher: Option<Who>| match toucher {
+            Some(Who::Player(seat)) => {
+                let player = scene.see_fighter(seat);
+                (player.state == State::Hit3).then_some(player.number + 1)
+            }
+            _ => None,
+        };
         if self.first(0) {
             self.animated = false;
             self.begin_to_toucher(rules, HURT, scene);
-            self.part = 0;
-            if self.toucher == Some(Who::Player) && bent(scene.player) {
-                self.part = scene.number + 1;
-            }
+            self.part = bent(scene, self.toucher).unwrap_or(0);
         }
         match self.part {
             0 => {}
@@ -1512,7 +1567,9 @@ impl Enemy {
         }
         if again {
             match self.toucher {
-                Some(Who::Player) => scene.player.contact = Contact::None,
+                Some(Who::Player(_)) => {
+                    scene.fighter(self.toucher).contact = Contact::None;
+                }
                 Some(Who::Other(slot)) => {
                     if let Some(other) = &mut scene.others[usize::from(slot)] {
                         other.contact = 0;
@@ -1525,8 +1582,8 @@ impl Enemy {
             if self.energy < 0 || self.falls() {
                 return self.go(Doing::Down);
             }
-            if self.toucher == Some(Who::Player) && bent(scene.player) {
-                self.part = scene.number + 1;
+            if let Some(part) = bent(scene, self.toucher) {
+                self.part = part;
                 self.done &= !2;
                 return;
             }
@@ -1692,6 +1749,7 @@ impl Enemy {
 
     /// What the player who holds it says.
     fn held(&mut self, rules: &Rules, scene: &mut Scene) {
+        scene.turn_to_who(self.toucher);
         let message = if scene.player.hurt { 0 } else { scene.player.message };
         match message {
             0 | 11 | 12 => {
@@ -1706,6 +1764,12 @@ impl Enemy {
                     set_whole(&mut self.place[X], x);
                 }
                 match self.touch_thrown(rules, scene) {
+                    None if self.is_hit_by_mate(rules, scene) => {
+                        if self.first(4) {
+                            self.timer = 12;
+                            self.lose(scene.mate.damage);
+                        }
+                    }
                     None => self.done &= !(1 << 4),
                     Some((slot, _)) => {
                         if self.first(4) {
@@ -1766,7 +1830,7 @@ impl Enemy {
                     return;
                 }
                 const BLAZE: u8 = 2;
-                let (along, up) = match (scene.around.ground.round, scene.number) {
+                let (along, up) = match (scene.around.ground.round, scene.player.number) {
                     (LIFT, _) => (0x7_8000, -8 * ONE),
                     (_, BLAZE) => (0x9_8000, -5 * ONE),
                     _ => (0x5_8000, -6 * ONE),
@@ -1849,7 +1913,7 @@ impl Enemy {
     /// Goes where a throw says. Says whether it ends.
     fn follow(&mut self, paths: &[[[u8; 3]; PATH]; 3], scene: &Scene) -> bool {
         let player = &scene.player;
-        let path = &paths[usize::from(scene.number)];
+        let path = &paths[usize::from(scene.player.number)];
         let Some([x, up, frame]) = path.get(usize::from(player.frame)) else { return true };
         let x = i16::from(*x as i8);
         let to = [
@@ -1872,13 +1936,15 @@ impl Enemy {
         if self.first(0) {
             self.animation = self.animation & 2 | FALLING;
             (self.frame, self.animated, self.blinks) = (2, false, (8, 16));
+            self.points |= self.who_wins(scene) << 7;
         }
         self.be_carried(scene.around);
         self.blinks.1 = self.blinks.1.wrapping_sub(1);
         if self.blinks.1 == 0 {
             self.blinks.0 = self.blinks.0.wrapping_sub(1);
             if self.blinks.0 == 0 {
-                rules.things.reward(self.points, scene.player);
+                let winner = Some(Who::Player(self.points >> 7));
+                rules.things.reward(self.points & 0x7F, scene.fighter(winner));
                 scene.stage.lose(&rules.looks, scene.around.ground.round, self.kind, self.color);
                 return false;
             }
@@ -1886,6 +1952,31 @@ impl Enemy {
             self.blinks.1 = 3;
         }
         true
+    }
+
+    /// Looks for the player that is nearer along the street.
+    fn choose_target(&mut self, scene: &mut Scene) {
+        let far = |seat| self.distance_along(scene.see_fighter(seat));
+        self.target = match [0, 1].map(|seat| scene.see_fighter(seat).counted) {
+            [false, false] => return,
+            [true, true] => u8::from(far(1) <= far(0)),
+            [_, second] => second.into(),
+        };
+        scene.turn_to(self.target);
+    }
+
+    /// Who has the points when it dies: the player who has touched it, or who touched or threw what did.
+    fn who_wins(&self, scene: &Scene) -> u8 {
+        let mut who = self.toucher;
+        if let Some(Who::Other(slot)) = who {
+            who = scene.others[usize::from(slot)].and_then(|other| {
+                if usize::from(slot) < thing::HANDS.start { other.toucher } else { other.holder }
+            });
+        }
+        match who {
+            Some(Who::Player(seat)) => seat,
+            _ => self.target,
+        }
     }
 
     fn distance_along(&self, player: &Fighter) -> u16 {
@@ -1971,15 +2062,32 @@ impl Enemy {
 
     /// Looks for something that touches it, and tells it.
     fn touch(&mut self, rules: &Rules, scene: &mut Scene) -> Touch {
-        const SAME_HEIGHT: u16 = 8;
         if let Some((slot, hit)) = self.touch_thrown(rules, scene) {
             self.toucher = Some(Who::Other(slot));
             return Touch::Thrown(hit);
         }
-        let player = &mut *scene.player;
-        if player.hurt || matches!(player.contact, Contact::Hit | Contact::Touching) {
-            return Touch::None;
+        // The second one does not count when the first one is already touching something.
+        let index = scene.index;
+        for seat in [0, 1] {
+            let player = scene.fighter(Some(Who::Player(seat)));
+            if !player.here || player.hurt {
+                continue;
+            }
+            if matches!(player.contact, Contact::Hit | Contact::Touching) {
+                return Touch::None;
+            }
+            let touch = self.touch_player(rules, player);
+            if touch != Touch::None {
+                player.other = Some(Who::Other(index));
+                self.toucher = Some(Who::Player(seat));
+                return touch;
+            }
         }
+        Touch::None
+    }
+
+    fn touch_player(&mut self, rules: &Rules, player: &mut Fighter) -> Touch {
+        const SAME_HEIGHT: u16 = 8;
         let mut touch = Touch::None;
         let attack = player.attack.filter(|attack| attack[0] != 0);
         if attack.is_some_and(|attack| self.overlaps(rules, self.boxes[1], &attack)) {
@@ -2000,10 +2108,8 @@ impl Enemy {
             Touch::Struck => Contact::Landed,
             Touch::Near => Contact::Touching,
             Touch::Hits => Contact::Hit,
-            _ => return touch,
+            _ => player.contact,
         };
-        player.other = Some(scene.index);
-        self.toucher = Some(Who::Player);
         touch
     }
 
@@ -2013,7 +2119,7 @@ impl Enemy {
         match self.touch(rules, scene) {
             Touch::None => return Some(false),
             Touch::Hits => {
-                scene.player.message = 0;
+                scene.fighter(self.toucher).message = 0;
                 return Some(true);
             }
             Touch::Struck => self.go(Doing::Hurt),
@@ -2037,9 +2143,23 @@ impl Enemy {
         None
     }
 
+    /// Whether the other player hits it while the one that matters holds it.
+    fn is_hit_by_mate(&self, rules: &Rules, scene: &mut Scene) -> bool {
+        let index = scene.index;
+        let mate = &mut *scene.mate;
+        let attack = mate.attack.filter(|attack| attack[0] != 0 && mate.counted);
+        if !attack.is_some_and(|attack| self.overlaps(rules, self.boxes[1], &attack)) {
+            return false;
+        }
+        let hit = mate.damage != 0;
+        mate.contact = if hit { Contact::Landed } else { Contact::None };
+        mate.other = Some(Who::Other(index));
+        hit
+    }
+
     fn toucher_damage(&self, scene: &Scene) -> u8 {
         match self.toucher {
-            Some(Who::Player) => scene.player.damage,
+            Some(Who::Player(seat)) => scene.see_fighter(seat).damage,
             Some(Who::Other(slot)) => {
                 scene.others[usize::from(slot)].as_ref().map_or(0, |other| other.strength)
             }
@@ -2060,8 +2180,11 @@ impl Enemy {
         self.goal[0] = x + if x < whole(self.place[X]) { far } else { -far };
     }
 
-    /// As [`Self::stop_beside`], with its own distances.
+    /// As [`Self::stop_beside`], with its own distances. If the player has just gone, it thinks again.
     fn go_beside(&mut self, player: &Fighter) {
+        if !player.here {
+            return self.go(Doing::Decide);
+        }
         let [along, across] = self.distance;
         let depth = whole(player.place[DEPTH]);
         let goal = depth + across;
@@ -2490,7 +2613,7 @@ pub(crate) mod tests {
                 Enemy { doing: Doing::Down, done: 0x1B, speed: [0, 0, speed], ..enemy(100) };
             world.others[0] = Some(falling);
             let around = crate::player::tests::around(&ground);
-            world.act(0, &crate::player::tests::rules(0), &rules(), &around);
+            world.act(0, &rules(), &around);
             world.others[0].unwrap().speed[HEIGHT]
         };
         assert_eq!([0, 15 * ONE, 40 * ONE].map(after), [0x1_2000, 16 * ONE, 16 * ONE]);
@@ -2511,7 +2634,7 @@ pub(crate) mod tests {
             };
             world.others[0] = Some(Enemy { place: [x * ONE, 0, 0], ..new });
             let around = Around { camera: [camera, 0], ..crate::player::tests::around(&ground) };
-            world.act(0, &crate::player::tests::rules(0), &rules(), &around);
+            world.act(0, &rules(), &around);
             world.others[0].unwrap()
         };
         let waits = arrives(0, 400, 0, 0);

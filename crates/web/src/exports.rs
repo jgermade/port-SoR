@@ -1,7 +1,11 @@
 //! The functions that the page calls. It reads and writes what they point to in the memory of the module.
 
 use crate::Player;
-use port_sor_core::{game::Setup, sound};
+use port_sor_core::{
+    cast::PLAYERS,
+    game::{Setup, Start},
+    sound,
+};
 use std::cell::RefCell;
 
 thread_local! {
@@ -30,12 +34,15 @@ exports! {
     } }
     /// Takes the ROM that is in the last [`file`].
     fn load() -> bool { |player| player.load() }
-    /// Begins a round. Lives are in decimal.
-    fn start(round: u16, character: u8, level: u8, lives: u8, random: u32) -> bool { |player| {
-        player.start(Setup { round, player: character, level, lives, random, steps: 0, score: 0, calls: 1, extra: 0 })
+    /// Begins a round with one player, or with two: the second one is not here if there is no such character. Lives
+    /// are in decimal.
+    fn start(round: u16, first: u8, second: u8, level: u8, lives: u8, random: u32) -> bool { |player| {
+        let start = |character| Start { player: character, lives, score: 0, calls: 1, extra: 0 };
+        let players = [Some(first), (usize::from(second) < PLAYERS.len()).then_some(second)].map(|it| it.map(start));
+        player.start(Setup { round, level, random, steps: 0, players, gone: [None; 2] })
     } }
     /// A step: see [`Player::step`].
-    fn step(held: u8) -> u8 { |player| player.step(held) }
+    fn step(first: u8, second: u8) -> u8 { |player| player.step([first, second]) }
     /// The picture, with four bytes for each pixel.
     fn picture() -> *const u8 { |player| player.picture.as_ptr() }
     /// Makes the sound of the next picture. Says how many numbers there are, for left and right.

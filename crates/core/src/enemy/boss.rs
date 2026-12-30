@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     DataError,
-    player::{Contact, ONE, Slot, set_whole, whole},
+    player::{Contact, Fighter, ONE, Slot, set_whole, whole},
     rom::Rom,
     stage::flag,
 };
@@ -191,6 +191,14 @@ pub struct Memory {
     pub still: [u16; 2],
     /// Nothing hurts it now, because it is avoiding who jumps to it.
     pub dodges: bool,
+    /// Which one of two it is, or 0 if it is the only one, and where the other one is.
+    pub pair: u8,
+    /// See [`Self::pair`].
+    pub other: Option<Slot>,
+    /// The other one has already told everybody that both have no energy.
+    pub told: bool,
+    /// The player that the one with claws has chosen.
+    pub chosen: u8,
 }
 
 /// What the values of the program are for each kind.
@@ -226,6 +234,16 @@ pub fn is_boss(kind: u8) -> bool {
     matches!(kind, KIND | clawed::KIND)
 }
 
+/// Whom one of these enemies looks at in the rest of a step: the player, or what has just hit it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Seen {
+    pub place: [i32; 3],
+    pub speed: [i32; 3],
+    pub left: bool,
+    /// It hits from the air.
+    pub jumps: bool,
+}
+
 /// Whether the rest of the step is still to be done.
 type Goes = bool;
 const ENDS: Goes = false;
@@ -233,11 +251,16 @@ const GOES: Goes = true;
 
 impl Enemy {
     pub(super) fn act_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        if self.doing != Doing::Arrive && !scene.player.counted && !scene.mate.counted {
+            self.animated = false;
+            return true;
+        }
         self.animated = true;
         if self.stops_for_police(scene) {
             return true;
         }
-        if core::mem::take(&mut scene.stage.knocked)
+        let left = self.leave_knocked(scene);
+        if core::mem::replace(&mut scene.stage.knocked, left) != 0
             && matches!(self.doing, Doing::Decide | Doing::Hit | Doing::Stop)
         {
             self.fall_over(rules, scene.around.ground.round != LAST, 3);
@@ -268,12 +291,13 @@ impl Enemy {
 
     /// Whether the police has just come, and it stands still where it is.
     fn stops_for_police(&mut self, scene: &Scene) -> bool {
-        const STEPS: u16 = 300;
+        /// Until the fire comes, or the rockets of the second player.
+        const STEPS: [u16; 2] = [300, 390];
         const IN_THE_AIR: u16 = 20;
-        if scene.around.police.is_none() {
+        let Some(police) = scene.around.police else {
             self.boss.warned = false;
             return false;
-        }
+        };
         if self.doing == Doing::Arrive
             || core::mem::replace(&mut self.boss.warned, true)
             || self.doing == Doing::Stop
@@ -281,11 +305,67 @@ impl Enemy {
         {
             return false;
         }
-        self.boss.attacker = Some(Who::Player);
-        self.boss.still = [STEPS, IN_THE_AIR];
+        self.boss.attacker = Some(Who::Player(police.by_second.into()));
+        self.boss.still = [STEPS[usize::from(police.by_second)], IN_THE_AIR];
         (self.boss.hold, self.boss.plan, self.boss.near) = (0, plan::START, false);
         (self.doing, self.animated) = (Doing::Stop, false);
         true
+    }
+
+    /// What is left of [`crate::stage::Stage::knocked`] for the other one, if there are two.
+    fn leave_knocked(&self, scene: &Scene) -> u8 {
+        match self.boss.pair {
+            0 => 0,
+            pair => scene.stage.knocked & !(1 << (pair - 1)),
+        }
+    }
+
+    /// The nearest of the players. Each one of two enemies prefers one of them, but the program only looks at whether
+    /// the other player is near. Nobody else while it is held.
+    pub(super) fn choose_player(&self, scene: &Scene) -> u8 {
+        const NEAR: u16 = 0x78;
+        let [first, second] = [0, 1].map(|seat| scene.see_fighter(seat));
+        if self.boss.hold != 0 {
+            return self.target;
+        }
+        if !(first.counted && second.counted) {
+            return u8::from(second.counted);
+        }
+        let far = [first, second]
+            .map(|player| whole(player.place[X]).wrapping_sub(whole(self.place[X])).unsigned_abs());
+        let other = usize::from(self.boss.pair == 1);
+        match self.boss.pair {
+            0 => u8::from(far[1] < far[0]),
+            _ if far[other] < NEAR => 1 - other as u8,
+            _ if far[1 - other] < NEAR => other as u8,
+            _ => u8::from(far[1] < far[0]),
+        }
+    }
+
+    /// Two come at once, and the second one finds the first one.
+    fn find_other(&mut self, scene: &mut Scene) {
+        const ENEMIES: usize = 32;
+        let slot = scene.index;
+        let others = scene.others.iter_mut().enumerate().take(ENEMIES);
+        let mut others = others.filter_map(|(i, other)| Some((i, other.as_mut()?)));
+        if let Some((i, other)) = others.find(|other| other.1.kind == self.kind) {
+            (self.boss.pair, self.boss.other) = (2, Some(i as Slot));
+            (other.boss.pair, other.boss.other) = (1, Some(slot));
+        }
+    }
+
+    /// The other one is alone from now on.
+    fn leave_other(&self, scene: &mut Scene) {
+        let other = self.boss.other.filter(|_| self.boss.pair != 0);
+        if let Some(other) = other.and_then(|slot| scene.others[usize::from(slot)].as_mut()) {
+            (other.boss.pair, other.boss.other, other.behavior) = (0, None, 0);
+        }
+    }
+
+    /// Whether the other one of two has energy.
+    fn has_other(&self, scene: &Scene) -> bool {
+        let other = self.boss.other.filter(|_| self.boss.pair != 0);
+        other.and_then(|slot| scene.others[usize::from(slot)]).is_some_and(|other| other.energy > 0)
     }
 
     /// The fire hurts it wherever it is.
@@ -310,7 +390,7 @@ impl Enemy {
         self.fall_over(rules, self.left(), if self.energy <= 0 { 4 } else { 3 });
     }
 
-    fn begin_as_boss(&mut self, rules: &Rules, scene: &Scene) {
+    fn begin_as_boss(&mut self, rules: &Rules, scene: &mut Scene) {
         const EASIEST: u8 = 0;
         const HARD: u8 = 2;
         const HARDEST: u8 = 3;
@@ -326,6 +406,15 @@ impl Enemy {
         }
         // In a game with two there can be more than one.
         self.behavior &= !0x80;
+        if self.behavior != 0 {
+            self.find_other(scene);
+        }
+        self.target = if self.kind == clawed::KIND {
+            self.choose_for_claws(scene).0
+        } else {
+            self.choose_player(scene)
+        };
+        scene.turn_to(self.target);
         if scene.stage.flags & flag::LAST != 0 {
             self.behavior = 0;
         } else {
@@ -381,6 +470,17 @@ impl Enemy {
         whole(self.place[HEIGHT]) == whole(self.boss.floor)
     }
 
+    /// Whom the program goes on with after [`Self::suffer_as_boss`].
+    pub(super) fn seen(&self, scene: &Scene, touch: Touch) -> Seen {
+        if let (Touch::Thrown(true), Some(Who::Other(slot))) = (touch, self.toucher)
+            && let Some(Enemy { place, speed, animation, .. }) = scene.others[usize::from(slot)]
+        {
+            return Seen { place, speed, left: animation & 2 != 0, jumps: false };
+        }
+        let Fighter { place, speed, animation, .. } = *scene.player;
+        Seen { place, speed, left: animation & 2 != 0, jumps: clawed::jumps(scene.player) }
+    }
+
     /// How far a place is, along or across.
     pub(super) fn see(&mut self, i: usize, place: i16) {
         let far = place.wrapping_sub(whole(self.place[i]));
@@ -403,7 +503,7 @@ impl Enemy {
 
     fn attacker_x(&self, scene: &Scene) -> i16 {
         match self.boss.attacker {
-            Some(Who::Player) => whole(scene.player.place[X]),
+            Some(Who::Player(seat)) => whole(scene.see_fighter(seat).place[X]),
             Some(Who::Other(slot)) => {
                 scene.others[usize::from(slot)].map_or(0, |other| whole(other.place[X]))
             }
@@ -461,7 +561,7 @@ impl Enemy {
 
     /// Its last shout. The time does not count any more.
     fn cry_as_boss(&mut self, scene: &mut Scene) {
-        scene.stage.beaten |= scene.stage.flags & flag::LAST != 0;
+        scene.stage.beaten |= scene.stage.flags & flag::LAST != 0 && !self.has_other(scene);
         scene.orders.ask(noise::BOSS_CRY);
     }
 
@@ -470,6 +570,7 @@ impl Enemy {
         if self.boss.hold & hold::NEAR == 0 {
             return GOES;
         }
+        scene.turn_to(self.target);
         let message = scene.player.message;
         let first = |hold: &mut u8, bit: u8| {
             let new = *hold & bit == 0;
@@ -500,7 +601,8 @@ impl Enemy {
             }
             3 | 4 => {
                 self.struck |= if message == 4 { super::struck::DOWN } else { 0 };
-                (self.boss.damage, self.boss.attacker) = (message - 1, Some(Who::Player));
+                (self.boss.damage, self.boss.attacker) =
+                    (message - 1, Some(Who::Player(scene.seat)));
             }
             // The program keeps the wrong bit of the last one.
             5..=7 if message == 7 || first(&mut self.boss.hold, hold::THROWN) => {
@@ -543,10 +645,27 @@ impl Enemy {
     /// Looks for what touches it. `None` if the step ends there.
     fn touch_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> Option<Touch> {
         let touch = self.touch(rules, scene);
+        if let (Touch::Hits | Touch::Struck | Touch::Near, Some(Who::Player(seat))) =
+            (touch, self.toucher)
+        {
+            if touch == Touch::Near && self.boss.hold & hold::NEAR != 0 {
+                if seat != scene.seat {
+                    // Somebody has it already.
+                    let other = scene.fighter(self.toucher);
+                    (other.contact, other.message) = (Contact::None, 0);
+                    scene.turn_to(self.target);
+                }
+                return Some(touch);
+            }
+            scene.turn_to(seat);
+        }
         match touch {
             Touch::None => {}
             Touch::Hits => scene.player.message = 0,
-            Touch::Near => self.boss.hold |= hold::NEAR,
+            Touch::Near => {
+                self.boss.hold |= hold::NEAR;
+                self.target = scene.seat;
+            }
             Touch::Thrown(false) => self.boss.hold &= !hold::NEAR,
             Touch::Struck if self.boss.dodges && self.timer == 0 => {
                 (scene.player.contact, scene.player.message) = (Contact::None, 0);
@@ -554,7 +673,7 @@ impl Enemy {
             Touch::Struck => {
                 if self.timer == 0 {
                     (self.boss.damage, self.boss.attacker) =
-                        (scene.player.damage, Some(Who::Player));
+                        (scene.player.damage, Some(Who::Player(scene.seat)));
                 }
             }
             Touch::Thrown(true) if self.timer == 0 => {
@@ -592,14 +711,14 @@ impl Enemy {
     /// What it does alone.
     fn plan(&mut self, rules: &Rules, scene: &mut Scene) {
         self.struck &= super::struck::DOWN;
+        scene.turn_to(self.choose_player(scene));
         self.see_whether_barred(scene);
         self.see_player(scene);
-        if self.suffer_as_boss(rules, scene).is_none() {
-            return;
-        }
+        let Some(touch) = self.suffer_as_boss(rules, scene) else { return };
+        let seen_one = self.seen(scene, touch);
         let partner = self.boss.partner.and_then(|slot| scene.others[usize::from(slot)]);
         let in_hand = partner.is_some_and(|partner| partner.doing == Doing::Carried);
-        let mut player = [scene.player.speed[X], scene.player.place[DEPTH]].map(whole);
+        let mut player = [seen_one.speed[X], seen_one.place[DEPTH]].map(whole);
         if self.boss.plan < plan::AIM && !in_hand && self.take_boomerang(rules, scene) {
             // The program goes on as if the new boomerang, which is at no place yet, were the player.
             player = [0; 2];
@@ -610,7 +729,8 @@ impl Enemy {
             self.speed[X] = if seen < 0x120 { 4 * ONE } else { -4 * ONE };
             let back = player[1] >= 0x38;
             self.speed[DEPTH] = if back { -4 * ONE } else { 4 * ONE };
-            (self.boss.coming, self.boss.plan) = (0x48, plan::COME_IN);
+            let steps = if self.boss.pair == 2 { 0x46 } else { 0x48 };
+            (self.boss.coming, self.boss.plan) = (steps, plan::COME_IN);
             if self.animation & !2 != WALK {
                 self.turn(rules, WALK);
             }
@@ -634,7 +754,7 @@ impl Enemy {
                 return;
             }
         }
-        self.follow_plan(rules, scene);
+        self.follow_plan(rules, scene, seen_one.left);
     }
 
     /// Whether it can hit the player from here. It depends on whether the player comes or goes away.
@@ -661,7 +781,7 @@ impl Enemy {
         self.slide_on();
     }
 
-    fn follow_plan(&mut self, rules: &Rules, scene: &mut Scene) {
+    fn follow_plan(&mut self, rules: &Rules, scene: &mut Scene, looks_left: bool) {
         const SLOW: i32 = ONE + ONE / 2;
         let left = self.boss.side[X];
         let [along, across] = self.boss.far;
@@ -757,7 +877,7 @@ impl Enemy {
                 self.boss.plan = plan::CATCH;
                 self.turn(rules, THROW);
             }
-            plan::CATCH => self.catch(rules, scene),
+            plan::CATCH => self.catch(rules, scene, looks_left),
             plan::CHARGE => {
                 self.boss.near = false;
                 if along >= 0xE0 || along < 0x28 && across >= 0x10 {
@@ -845,12 +965,11 @@ impl Enemy {
     }
 
     /// Waits for the boomerang.
-    fn catch(&mut self, rules: &Rules, scene: &mut Scene) {
+    fn catch(&mut self, rules: &Rules, scene: &mut Scene, looks_left: bool) {
         if core::mem::take(&mut self.boss.near) {
             return self.start_again(rules);
         }
         let [along, across] = self.boss.far;
-        let looks_left = scene.player.animation & 2 != 0;
         if looks_left == self.boss.side[X] && along < 0xE0 && across < 0x14 {
             return self.charge_at(rules);
         }
@@ -882,6 +1001,7 @@ impl Enemy {
         (new.strength, new.attributes) = (self.boss.strength, LOOKS);
         (new.animated, new.stays) = (true, true);
         (new.boss.floor, new.boss.partner) = (self.boss.floor, Some(scene.index));
+        new.target = self.target;
         new.begin(rules, IN_HAND, false);
         scene.others[slot] = Some(new);
         true
@@ -947,9 +1067,14 @@ impl Enemy {
             return self.turn(rules, LYING);
         }
         self.timer = 0x6E;
-        if scene.stage.flags & flag::LAST != 0 {
-            scene.end_fight();
+        if scene.stage.flags & flag::LAST == 0 || self.has_other(scene) || self.boss.told {
+            return;
         }
+        let other = self.boss.other.filter(|_| self.boss.pair != 0);
+        if let Some(other) = other.and_then(|slot| scene.others[usize::from(slot)].as_mut()) {
+            other.boss.told = true;
+        }
+        scene.end_fight();
     }
 
     fn be_held(&mut self, rules: &Rules, scene: &mut Scene) {
@@ -979,16 +1104,24 @@ impl Enemy {
         self.visible = self.timer > HIDDEN && self.timer & 2 != 0;
         let last = scene.stage.flags & flag::LAST != 0;
         if self.timer == HIDDEN {
-            if self.boss.attacker == Some(Who::Player) {
-                rules.things.reward(rules.boss.of(self.kind).points, scene.player);
+            // The program gives them to the second player if it is not the first one, whoever it is.
+            let seat = u8::from(self.boss.attacker != Some(Who::Player(0)));
+            let player = scene.fighter(Some(Who::Player(seat)));
+            if player.here || player.counted {
+                rules.things.reward(rules.boss.of(self.kind).points, player);
             }
             if !last {
+                self.leave_other(scene);
                 scene.stage.lose(&rules.looks, scene.around.ground.round, self.kind, self.color);
                 return false;
             }
         }
-        scene.stage.ends |= self.timer == 0;
-        self.timer != 0
+        if self.timer != 0 {
+            return true;
+        }
+        scene.stage.ends |= self.boss.pair == 0;
+        self.leave_other(scene);
+        false
     }
 
     /// Falls a bit faster. Says whether it touches the floor.
@@ -1186,7 +1319,11 @@ impl Enemy {
                 self.slide_on();
             }
             Doing::Fly | Doing::ComeBack => {
-                match self.touch(rules, scene) {
+                let touch = self.touch(rules, scene);
+                if touch != Touch::None {
+                    scene.turn_to_who(self.toucher);
+                }
+                match touch {
                     Touch::Near => scene.player.contact = Contact::None,
                     Touch::Hits => scene.player.message = 1,
                     Touch::Struck => {
@@ -1259,7 +1396,8 @@ impl Enemy {
 pub(super) mod tests {
     use super::{super::thing::tests::Street, *};
     use crate::{
-        player::{Pad, State},
+        ground::{Floor, Ground},
+        player::{Pad, State, tests::around},
         police,
     };
 
@@ -1368,7 +1506,7 @@ pub(super) mod tests {
         let mut street = street(380);
         let struck = |street: &mut Street, damage| {
             let boss = &mut boss(street).boss;
-            (boss.damage, boss.attacker) = (damage, Some(Who::Player));
+            (boss.damage, boss.attacker) = (damage, Some(Who::Player(0)));
             street.step(NOTHING);
             assert_eq!(street.doing(0), Some(Doing::Hurt));
         };
@@ -1404,5 +1542,42 @@ pub(super) mod tests {
         assert!(street.world.stage.checks);
         assert!(street.until(|world| world.others[0].unwrap().doing == Doing::Decide));
         assert_eq!(boss(&mut street).energy, 10);
+    }
+
+    #[test]
+    fn of_two_each_one_chooses_a_player() {
+        let mut street = street(300);
+        let mut second = Fighter { counted: true, ..street.world.player };
+        let mut choose = |xs: [i32; 2], pair: u8, hold: u8| {
+            let world = &mut street.world;
+            world.player.place[X] = xs[0] * ONE;
+            second.place[X] = xs[1] * ONE;
+            world.mate = second;
+            let mut this = world.others[0].take().unwrap();
+            let ground = Ground::flat(Floor::Still, 160);
+            let around = around(&ground);
+            (this.boss.pair, this.boss.hold, this.target) = (pair, hold, 0);
+            let chosen = this.choose_player(&Scene {
+                around: &around,
+                player: &mut world.player,
+                mate: &mut world.mate,
+                seat: 0,
+                others: &mut world.others,
+                index: 0,
+                thrown: &mut world.thrown,
+                random: &mut world.random,
+                stage: &mut world.stage,
+                police: &mut world.police,
+                orders: &mut world.orders,
+            });
+            world.others[0] = Some(this);
+            chosen
+        };
+        // Alone, the one that is nearer.
+        assert_eq!([[290, 350], [200, 310]].map(|xs| choose(xs, 0, 0)), [0, 1]);
+        // With another one, each has its own player if the other player is near.
+        assert_eq!([1, 2].map(|pair| choose([290, 310], pair, 0)), [0, 1]);
+        // While it holds somebody it does not choose.
+        assert_eq!(choose([200, 310], 0, 1), 0);
     }
 }

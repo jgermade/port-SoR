@@ -5,7 +5,7 @@
 
 use crate::{
     DataError,
-    enemy::{Doing, Enemy, beach, kind, thing},
+    enemy::{Doing, Enemy, beach, kind, strongman, thing},
     ground::Ground,
     orders::{Orders, noise},
     pack,
@@ -35,6 +35,8 @@ const COLORS: u32 = 0xA5A;
 const KINDS: usize = 11;
 /// What ends a list.
 const END: u16 = 0x99;
+/// In the kind of those that are only for two players.
+const FOR_TWO: u8 = 0x80;
 /// Things that a segment can have loaded.
 const SETS: usize = 5;
 /// Where the cells of the enemy of the end of a round go among them.
@@ -60,6 +62,10 @@ const THIRD: u8 = 0x80;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
     kind: u8,
+    /// It is the end of a list, if it is in one of those that have it.
+    ends: bool,
+    /// Only when two players have played.
+    for_two: bool,
     behavior: u8,
     distances: u8,
     color: u8,
@@ -160,7 +166,18 @@ impl Rules {
     fn entry(&self, at: u16) -> Option<Entry> {
         match *self.list.get(usize::from(at)..usize::from(at) + 6)? {
             [kind, behavior, distances, color, fifth, sixth] => {
-                Some(Entry { kind, behavior, distances, color, x: sixth, depth: fifth })
+                let (ends, for_two) = (u16::from(kind) == END, kind & FOR_TWO != 0);
+                let kind = kind & !FOR_TWO;
+                Some(Entry {
+                    kind,
+                    ends,
+                    for_two,
+                    behavior,
+                    distances,
+                    color,
+                    x: sixth,
+                    depth: fifth,
+                })
             }
             _ => None,
         }
@@ -331,7 +348,8 @@ pub struct Stage {
     /// The one of the end of the round has no energy, and the time does not count.
     pub beaten: bool,
     /// A player has come back, and the one of the end of the round falls when it finds it.
-    pub knocked: bool,
+    /// When there are two, each one has a bit.
+    pub knocked: u8,
     /// The wind takes papers along the street.
     pub wind: bool,
     /// Which of the pictures of the waves is seen, and the steps that it stays.
@@ -351,6 +369,8 @@ pub struct Stage {
     pub orders: Orders,
     /// The level, from 0.
     pub level: u8,
+    /// Two players have played, even if one of them is not here any more.
+    pub two: bool,
     /// What is being loaded.
     pub loader: Loader,
 }
@@ -360,11 +380,13 @@ impl Stage {
     pub fn start(
         rules: &Rules,
         level: u8,
+        two: bool,
         others: &mut [Option<Enemy>],
         ground: &Ground,
         camera: i16,
     ) -> Self {
-        let mut stage = Self { level, at: rules.start, third: rules.thirds[1], ..Self::default() };
+        let mut stage =
+            Self { level, two, at: rules.start, third: rules.thirds[1], ..Self::default() };
         stage.load(rules, 0);
         stage.fill(rules, others, ground, camera);
         if rules.round == BEACH {
@@ -404,6 +426,13 @@ impl Stage {
         if self.flags & (flag::ALL | flag::LAST) == flag::ALL && self.alive == 0 {
             self.end_segment();
         }
+    }
+
+    /// Whether a bit of [`Self::knocked`] is there. It is asked once.
+    pub(crate) fn knocks(&mut self, bit: u8) -> bool {
+        let there = self.knocked & 1 << bit != 0;
+        self.knocked &= !(1 << bit);
+        there
     }
 
     /// Nobody else comes, because the round ends.
@@ -560,9 +589,9 @@ impl Stage {
         }
     }
 
-    /// Whether an enemy of the lists is there in this level, with one player.
+    /// Whether an enemy of the lists is there in this level.
     fn counts(&self, entry: &Entry) -> bool {
-        entry.depth & 3 <= self.level && entry.kind & 0x80 == 0
+        entry.depth & 3 <= self.level && (self.two || !entry.for_two)
     }
 
     /// Puts the enemies of a segment in the street, in its three parts.
@@ -658,7 +687,7 @@ impl Stage {
         self.at = start + rules.word(self.at).unwrap_or(0);
         self.waves = (start..)
             .step_by(6)
-            .map_while(|at| rules.entry(at).filter(|entry| u16::from(entry.kind) != END))
+            .map_while(|at| rules.entry(at).filter(|entry| !entry.ends))
             .filter(|entry| self.counts(entry))
             .collect();
         let empty = rules.list.get(usize::from(start)).is_none_or(|kind| u16::from(*kind) == END);
@@ -788,7 +817,9 @@ fn put(entry: &Entry, x: i16, ground: &Ground, camera: i16) -> Enemy {
         object.pace = camera as u16;
     }
     if is_thing {
-        object.drop = entry.distances;
+        // Of two that end a round, this says which one it is.
+        let is_one = entry.kind == strongman::KIND;
+        *(if is_one { &mut object.distances } else { &mut object.drop }) = entry.distances;
         object.color = if entry.kind == thing::kind::LAMP { entry.color } else { 0 };
     } else {
         (object.distances, object.color) = (entry.distances, entry.color);
@@ -835,7 +866,7 @@ mod tests {
         fn new() -> Self {
             let (rules, ground) = (rules(), Ground::flat(Floor::Still, 160));
             let mut others = vec![None; 40];
-            let stage = Stage::start(&rules, 0, &mut others, &ground, 0x200);
+            let stage = Stage::start(&rules, 0, false, &mut others, &ground, 0x200);
             Self { rules, stage, others, ground }
         }
 
@@ -1004,5 +1035,16 @@ mod tests {
         assert_eq!(stage.attributes(&looks, 0x24, 4), 0x130 + 2 * 0x12C + 0x2000);
         assert_eq!(stage.attributes(&looks, 0x22, 3), 0x130 + 0x12C + 0x4000);
         assert_eq!(stage.attributes(&looks, 0x10, 0), 0);
+    }
+
+    #[test]
+    fn some_come_only_for_two_players() {
+        let (rules, ground) = (rules(), Ground::flat(Floor::Still, 160));
+        let there = [false, true].map(|two| {
+            let mut others = vec![None; 40];
+            let stage = Stage::start(&rules, 0, two, &mut others, &ground, 0x200);
+            (others.iter().flatten().count(), stage.alive)
+        });
+        assert_eq!(there, [(1, 1), (2, 2)]);
     }
 }

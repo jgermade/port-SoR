@@ -19,6 +19,8 @@ const CAMERA: usize = 0xE000;
 const STREET: u16 = 2;
 const SHIP: u16 = 4;
 const SEGMENT: usize = 0xFF04;
+/// Who has played, a bit for each player. With both, nothing changes it.
+pub const TWO: usize = 0xFF38;
 const LEVEL: usize = 0xFFC6;
 /// Where the program unpacks the lists, in the low half of its addresses.
 const LISTS: u16 = 0x6800;
@@ -149,7 +151,7 @@ impl Progress {
         let rules = stage::Rules::read(rom, round)?;
         let start = word(ram, CAMERA + 2) as i16;
         let mut others = [None; OBJECTS];
-        let stage = Stage::start(&rules, ram[LEVEL + 1], &mut others, ground, start);
+        let stage = Stage::start(&rules, ram[LEVEL + 1], ram[TWO] == 3, &mut others, ground, start);
         let mut progress = Self {
             round,
             rules,

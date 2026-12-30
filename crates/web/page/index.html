@@ -21,6 +21,7 @@
   fieldset input { position: absolute; opacity: 0; }
   fieldset span { display: block; padding: 10px; text-align: center; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
   fieldset input:checked + span { border-color: var(--hot); color: var(--hot); }
+  fieldset input:disabled + span { opacity: .35; cursor: default; }
   fieldset input:focus-visible + span, button:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
   input[type=file] { width: 100%; padding: 10px; border: 1px dashed var(--line); border-radius: 6px; font: inherit; color: var(--dim); }
   button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px; padding: 10px 16px; cursor: pointer; }
@@ -31,7 +32,7 @@
   canvas { width: 100%; height: 100%; display: block; background: #000; image-rendering: pixelated; }
   #notice { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; background: #000a; }
   #title { white-space: pre-line; text-align: center; }
-  #keys { font-size: 14px; }
+  #keys, #keys-first, #keys-second { font-size: 14px; }
   kbd { font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
   #touch { display: none; width: 100%; max-width: 640px; justify-content: space-between; align-items: center; user-select: none; -webkit-user-select: none; }
   #pad { width: 150px; height: 150px; border: 1px solid var(--line); border-radius: 50%; background:
@@ -39,8 +40,10 @@
   #buttons { display: flex; gap: 10px; }
   #buttons div { width: 60px; height: 60px; border: 1px solid var(--line); border-radius: 50%; display: grid; place-content: center; text-align: center; font-size: 13px; color: var(--dim); }
   .down { border-color: var(--hot) !important; color: var(--hot) !important; }
+  legend i { display: none; font-style: normal; }
   @media (hover: none) and (pointer: coarse) {
-    #touch { display: flex; } #keys { display: none; }
+    legend i { display: inline; }
+    #touch { display: flex; } #keys, #keys-first, #keys-second { display: none; }
     #screen { width: min(100%, calc((100dvh - 220px) * 4 / 3)); }
   }
 </style>
@@ -48,12 +51,18 @@
 <body>
 <form id="menu">
   <h1>port-SoR</h1>
-  <p>Rounds 1 and 2 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
+  <p>Rounds 1 to 3 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
   <input type="file" id="file" aria-label="ROM">
   <fieldset><legend>Player</legend>
     <label><input type="radio" name="character" value="0" checked><span>Axel</span></label>
     <label><input type="radio" name="character" value="1"><span>Adam</span></label>
     <label><input type="radio" name="character" value="2"><span>Blaze</span></label>
+  </fieldset>
+  <fieldset><legend>Second player<i>, with a gamepad or a keyboard</i></legend>
+    <label><input type="radio" name="second" value="255" checked><span>None</span></label>
+    <label><input type="radio" name="second" value="0" disabled><span>Axel</span></label>
+    <label><input type="radio" name="second" value="1"><span>Adam</span></label>
+    <label><input type="radio" name="second" value="2"><span>Blaze</span></label>
   </fieldset>
   <fieldset><legend>Level</legend>
     <label><input type="radio" name="level" value="0"><span>Easy</span></label>
@@ -75,6 +84,8 @@
     <div id="notice" hidden><strong id="title"></strong><button id="again"></button></div>
   </div>
   <p id="keys"><kbd>←↑↓→</kbd> walk · <kbd>X</kbd> hit · <kbd>C</kbd> jump · <kbd>Z</kbd> police · <kbd>Enter</kbd> pause · or a gamepad</p>
+  <p id="keys-first" hidden>First: <kbd>←↑↓→</kbd> walk · <kbd>,</kbd> hit · <kbd>.</kbd> jump · <kbd>/</kbd> police · <kbd>Enter</kbd> pause</p>
+  <p id="keys-second" hidden>Second: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk · <kbd>F</kbd> hit · <kbd>G</kbd> jump · <kbd>H</kbd> police · or a gamepad. With two gamepads, one each</p>
   <div id="touch"><div id="pad"></div><div id="buttons"><div data-bit="64">police</div><div data-bit="16">hit</div><div data-bit="32">jump</div></div></div>
 </main>
 <script type="module">
@@ -88,12 +99,16 @@ const canvas = $("picture").getContext("2d");
 const RATE = 59.92, MOST = 4;
 const START = 128;
 const KEYS = { ArrowUp: 1, ArrowDown: 2, ArrowLeft: 4, ArrowRight: 8, KeyX: 16, KeyB: 16, KeyC: 32, Space: 32, KeyZ: 64, Enter: START, KeyP: START };
+// With two, the first one has these too, that are next to the arrows, and these are the keys of the second one.
+const NEAR_ARROWS = { Comma: 16, Period: 32, Slash: 64 };
+const SECOND = { KeyW: 1, KeyS: 2, KeyA: 4, KeyD: 8, KeyF: 16, KeyG: 32, KeyH: 64 };
 
 const view = (at, size) => new Uint8Array(core.memory.buffer, at, size);
 const message = () => new TextDecoder().decode(view(core.message(), core.message_size()));
 
 // What is down in each place.
-const down = { keys: 0, pad: 0, buttons: 0 };
+const down = { keys: 0, second: 0, pad: 0, buttons: 0 };
+let two = false;
 let playing = false, paused = false, begun = 0, made = 0, wait = 0, before = 0;
 let audio = null, speaker = null;
 
@@ -139,21 +154,27 @@ async function listen() {
   }
 }
 
-function gamepad() {
-  let held = 0;
-  for (const pad of navigator.getGamepads?.() ?? []) {
-    if (!pad) continue;
-    const [x = 0, y = 0] = pad.axes;
-    const is = (i) => pad.buttons[i]?.pressed;
-    if (is(12) || y < -0.4) held |= 1;
-    if (is(13) || y > 0.4) held |= 2;
-    if (is(14) || x < -0.4) held |= 4;
-    if (is(15) || x > 0.4) held |= 8;
-    if (is(2) || is(1)) held |= 16;
-    if (is(0)) held |= 32;
-    if (is(3)) held |= 64;
-    if (is(9)) held |= START;
+// What each player holds in the gamepads. If there are two players and only one, it is for the second one.
+function gamepads() {
+  const held = [0, 0];
+  const pads = [...navigator.getGamepads?.() ?? []].filter((pad) => pad);
+  for (const [i, pad] of pads.entries()) {
+    held[two && (pads.length === 1 || i === 1) ? 1 : 0] |= buttons(pad);
   }
+  return held;
+}
+function buttons(pad) {
+  let held = 0;
+  const [x = 0, y = 0] = pad.axes;
+  const is = (i) => pad.buttons[i]?.pressed;
+  if (is(12) || y < -0.4) held |= 1;
+  if (is(13) || y > 0.4) held |= 2;
+  if (is(14) || x < -0.4) held |= 4;
+  if (is(15) || x > 0.4) held |= 8;
+  if (is(2) || is(1)) held |= 16;
+  if (is(0)) held |= 32;
+  if (is(3)) held |= 64;
+  if (is(9)) held |= START;
   return held;
 }
 
@@ -177,7 +198,9 @@ function pause(now) {
 function tick(time) {
   if (!playing) return;
   requestAnimationFrame(tick);
-  const held = down.keys | down.pad | down.buttons | gamepad();
+  const pads = gamepads();
+  const first = down.keys | down.pad | down.buttons | pads[0], second = down.second | pads[1];
+  const held = first | second;
   if (held & ~before & START) pause(!paused);
   before = held;
   if (paused) return;
@@ -186,7 +209,7 @@ function tick(time) {
   if (due - made > MOST) { begun = time; made = 0; return; }
   for (; made < due; made++) {
     if (wait === 0) {
-      wait = core.step(held & ~START);
+      wait = core.step(first & ~START, second & ~START);
       if (wait === 0) return over();
       show();
     }
@@ -202,8 +225,12 @@ function over() {
 }
 
 function begin() {
-  const { character, level, round } = Object.fromEntries(new FormData($("menu")));
-  if (!core.start(+round, +character, +level, 3, Date.now() >>> 0)) return $("error").textContent = message();
+  const { character, second, level, round } = Object.fromEntries(new FormData($("menu")));
+  if (!core.start(+round, +character, +second, +level, 3, Date.now() >>> 0)) return $("error").textContent = message();
+  two = second !== "255";
+  Object.assign(down, { keys: 0, second: 0, pad: 0, buttons: 0 });
+  $("keys").hidden = two;
+  $("keys-first").hidden = $("keys-second").hidden = !two;
   $("menu").hidden = true;
   $("game").hidden = false;
   notice(null);
@@ -220,6 +247,17 @@ $("file").addEventListener("change", async () => {
   $("begin").disabled = !core.load();
   $("error").textContent = message();
 });
+// They cannot be the same one.
+function choose() {
+  const { character } = Object.fromEntries(new FormData($("menu")));
+  for (const input of document.getElementsByName("second")) {
+    input.disabled = input.value === character;
+    if (input.disabled && input.checked) document.getElementsByName("second")[0].checked = true;
+  }
+}
+$("menu").addEventListener("change", choose);
+// Some browsers keep what was chosen before.
+choose();
 $("menu").addEventListener("submit", async (event) => { event.preventDefault(); await listen(); begin(); });
 $("again").addEventListener("click", () => {
   if (paused) return pause(false);
@@ -229,13 +267,15 @@ $("again").addEventListener("click", () => {
 
 for (const kind of ["keydown", "keyup"]) {
   addEventListener(kind, (event) => {
-    const bit = KEYS[event.code];
+    const other = two && SECOND[event.code];
+    const bit = other || KEYS[event.code] || two && NEAR_ARROWS[event.code];
     if (!bit || !playing || event.target.tagName === "BUTTON") return;
     event.preventDefault();
-    if (kind === "keydown") down.keys |= bit; else down.keys &= ~bit;
+    const whose = other ? "second" : "keys";
+    if (kind === "keydown") down[whose] |= bit; else down[whose] &= ~bit;
   });
 }
-addEventListener("blur", () => { down.keys = 0; });
+addEventListener("blur", () => { down.keys = down.second = 0; });
 document.addEventListener("visibilitychange", () => { if (document.hidden && playing && !paused) pause(true); });
 
 function walk(event) {

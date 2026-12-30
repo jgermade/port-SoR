@@ -136,6 +136,7 @@ impl Enemy {
     pub(super) fn come_near(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.animated = true;
+            self.choose_target(scene);
             self.begin_to_player(rules, STAND, scene.player);
             (self.left_steps, self.pace) = (1, 0x200);
         }
@@ -251,6 +252,7 @@ impl Enemy {
             if self.is_far() {
                 return;
             }
+            self.choose_target(scene);
             self.animated = false;
             scene.orders.ask(noise::JUMP);
             self.begin_to_player(rules, PUNCHING, scene.player);
@@ -300,10 +302,10 @@ impl Enemy {
             self.speed[X] = if self.left() { -10 * ONE } else { 10 * ONE };
         }
         match self.is_touched(rules, scene) {
-            Some(true) => scene.player.message = 1,
+            Some(true) => scene.fighter(self.toucher).message = 1,
             Some(false) => {}
             None if self.doing == Doing::Held => {
-                scene.player.contact = Contact::None;
+                scene.fighter(self.toucher).contact = Contact::None;
                 self.go(Doing::Kick);
                 self.done = 1;
             }

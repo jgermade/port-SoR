@@ -172,6 +172,7 @@ impl Enemy {
     fn come_juggling(&mut self, rules: &Rules, scene: &mut Scene) {
         const FAR: i16 = 0x6C;
         if self.first(0) {
+            self.choose_target(scene);
             self.take_axes(scene);
             if !self.is_seen() {
                 return self.go(Doing::Wander);
@@ -579,7 +580,10 @@ impl Enemy {
                     other.contact = Touch::Hits.code();
                 }
             }
-            _ => (scene.player.contact, scene.player.message) = (Contact::Hit, 1),
+            who => {
+                let player = scene.fighter(who);
+                (player.contact, player.message) = (Contact::Hit, 1);
+            }
         }
     }
 
@@ -674,9 +678,9 @@ impl Enemy {
 
     fn hit_player(&self, scene: &mut Scene) -> bool {
         self.tell_that_it_hits(scene);
-        if self.toucher == Some(Who::Player) {
+        if matches!(self.toucher, Some(Who::Player(_))) {
             // It will not be there when the player looks for it.
-            scene.player.owed = Some(self.strength);
+            scene.fighter(self.toucher).owed = Some(self.strength);
         }
         false
     }
@@ -689,12 +693,15 @@ impl Enemy {
             Some(Who::Other(slot)) => scene.others[usize::from(slot)],
             _ => None,
         };
-        let by_player = weapon.is_some_and(|weapon| weapon.holder == Some(Who::Player));
-        if !by_player || !matches!(scene.player.state, State::Strike) {
+        let seat = weapon.and_then(|weapon| match weapon.holder {
+            Some(Who::Player(seat)) => Some(seat),
+            _ => None,
+        });
+        let Some(seat) = seat.filter(|seat| scene.see_fighter(*seat).state == State::Strike) else {
             return self.be_struck(rules, scene);
-        }
+        };
         if !self.first(BACK) {
-            return self.go_to_other(rules, scene);
+            return self.go_to_other(rules, scene, seat);
         }
         let depth = rules.juggler.returns[usize::from(random(scene.random) & 3)];
         let x = scene.around.camera[0] + if self.speed[X] < 0 { 320 } else { 0 };
@@ -703,7 +710,8 @@ impl Enemy {
 
     fn be_struck(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.has_done(3) {
-            return self.go_to_other(rules, scene);
+            let seat = u8::from(self.toucher == Some(Who::Player(1)));
+            return self.go_to_other(rules, scene, seat);
         }
         self.animated = true;
         self.speed[HEIGHT] = -5 * ONE;
@@ -711,10 +719,10 @@ impl Enemy {
         self.go(Doing::Drop);
     }
 
-    /// To a player. The program looks for the other one.
-    fn go_to_other(&mut self, rules: &Rules, scene: &mut Scene) {
+    /// To the player who has not sent it back.
+    fn go_to_other(&mut self, rules: &Rules, scene: &mut Scene, seat: u8) {
         self.strength = 0x30;
-        let goal = [X, DEPTH].map(|i| whole(scene.player.place[i]));
+        let goal = [X, DEPTH].map(|i| whole(scene.see_fighter(1 - seat).place[i]));
         self.aim(rules, scene.around, goal, 0x400);
     }
 }

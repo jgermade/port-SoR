@@ -62,7 +62,18 @@ impl Camera {
         (whole(self.limits[1]) as u16).wrapping_sub(whole(self.limits[0]) as u16)
     }
 
-    fn shake(&mut self) {
+    /// Begins to shake, if something asks for it and it does not do it already. Says whether it begins.
+    pub(crate) fn start_shaking(&mut self, asked: bool) -> bool {
+        const STEPS: u8 = 8;
+        let begins = asked && self.shakes == 0;
+        if begins {
+            self.shakes = STEPS;
+        }
+        begins
+    }
+
+    /// A step of that.
+    pub(crate) fn shake(&mut self) {
         if self.shakes > 0 {
             self.shakes -= 1;
             let moved = if self.shakes % 2 == 1 { 3 } else { -3 };
@@ -74,15 +85,16 @@ impl Camera {
     /// Follows the player, who was drawn at some place of the screen, plus 128. Says whether the picture can begin to
     /// go on, which is when the arrow appears.
     pub fn follow(&mut self, stops: &Stops, stage: &mut Stage, seen: u16) -> bool {
-        self.look(stops, stage, seen, false)
+        self.look(stops, stage, [Some(seen), None], false)
     }
 
-    /// The same. If the player calls the police in this step, the picture can already go back.
+    /// The same with those who are here: with two of them, both have to pull. If one calls the police in this step, the
+    /// picture can already go back.
     pub(crate) fn look(
         &mut self,
         stops: &Stops,
         stage: &mut Stage,
-        seen: u16,
+        seen: [Option<u16>; 2],
         calls: bool,
     ) -> bool {
         let goes_on = core::mem::take(&mut stage.goes_on);
@@ -94,10 +106,12 @@ impl Camera {
         self.limits[0] = self.place[0];
         let least = if calls { 0 } else { self.limits[0] };
         self.shake();
-        let seen = i32::from(seen) << 16;
-        let far = match seen {
-            seen if seen < MIDDLE[0] => seen - MIDDLE[0],
-            seen if seen >= MIDDLE[1] => seen - MIDDLE[1],
+        let seen = || seen.into_iter().flatten().map(|seen| i32::from(seen) << 16);
+        let far = match (seen().min(), seen().max()) {
+            (Some(first), Some(last)) if last >= MIDDLE[1] => {
+                (last - MIDDLE[1]).min(first - MIDDLE[0]).max(0)
+            }
+            (Some(first), Some(last)) => (last - MIDDLE[1]).max(first - MIDDLE[0]).min(0),
             _ => 0,
         };
         let moved = self.place[0] + far.clamp(-FASTEST, FASTEST);
@@ -150,5 +164,25 @@ mod tests {
             camera.pixels()[1]
         });
         assert_eq!(ys, [3, 0, 3, 0, 0]);
+    }
+
+    #[test]
+    fn two_players_have_to_pull_together() {
+        let moved = |seen: [Option<u16>; 2]| {
+            let mut camera = camera(50);
+            camera.look(&STOPS, &mut Stage::default(), seen, false);
+            camera.pixels()[0]
+        };
+        assert_eq!(moved([Some(0x150), Some(0x140)]), 53);
+        // One at the left side keeps it, or lets it go only as far as they are from there.
+        assert_eq!(moved([Some(0x150), Some(0xA0)]), 50);
+        assert_eq!(moved([Some(0x112), Some(0x150)]), 52);
+        // Who is not here does not count.
+        assert_eq!(moved([None, Some(0x150)]), 53);
+        assert_eq!(moved([None, None]), 50);
+        // It goes back only when one of them calls the police.
+        let mut camera = Camera { limits: [0, 100 * ONE], ..camera(50) };
+        camera.look(&STOPS, &mut Stage::default(), [Some(0x100), None], true);
+        assert_eq!(camera.pixels()[0], 47);
     }
 }

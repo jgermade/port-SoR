@@ -5,7 +5,7 @@
 use crate::{
     enemy::{self, Doing, Enemy, Scene, Who, thing},
     orders::Orders,
-    player::{Around, Fighter, Pad, Rules, Slot, whole},
+    player::{Around, Fighter, Others, Pad, Rules, Slot, whole},
     police::Police,
     stage::Stage,
 };
@@ -35,8 +35,10 @@ pub(crate) struct Shown {
 /// All that acts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct World {
-    /// The player.
+    /// The first player, who may be the only one.
     pub player: Fighter,
+    /// The second one, who may not be here.
+    pub mate: Fighter,
     /// The enemies, in the order in which they act.
     pub others: [Option<Enemy>; OBJECTS],
     /// Those that fly and hit the others.
@@ -50,12 +52,14 @@ pub struct World {
     /// Which ones are drawn in this step, and in which strip. The program notes it when each one ends, and what others do
     /// to it later, or what is put in a place that has already passed, waits for the next step.
     listed: [Option<usize>; OBJECTS],
-    /// The strip of the player, who can be moved later too.
-    pub(crate) player_row: usize,
+    /// The strips of the players, who can be moved later too.
+    pub(crate) player_rows: [usize; 2],
     /// What is drawn of each one, which advances just after that.
     pub(crate) frames: [Option<Shown>; OBJECTS],
-    /// Whether the player is behind.
-    pub(crate) player_behind: bool,
+    /// Whether each player is behind.
+    pub(crate) players_behind: [bool; 2],
+    /// Who has been the last one to touch the other.
+    pub(crate) second_first: bool,
     /// What this step has asked the sound for. Who counts the steps takes it.
     pub orders: Orders,
 }
@@ -65,41 +69,102 @@ impl World {
     pub fn new(player: Fighter) -> Self {
         Self {
             player,
+            mate: Fighter::absent(),
             others: [None; OBJECTS],
             thrown: [None; 5],
             random: 0,
             stage: Stage::default(),
             police: None,
             listed: [None; OBJECTS],
-            player_row: 0,
+            player_rows: [0; 2],
             frames: [None; OBJECTS],
-            player_behind: false,
+            players_behind: [false; 2],
+            second_first: false,
             orders: Orders::default(),
         }
     }
 
-    /// The first part.
+    /// A player: 0 or 1.
+    pub fn fighter(&self, seat: usize) -> &Fighter {
+        if seat == 0 { &self.player } else { &self.mate }
+    }
+
+    pub(crate) fn fighter_mut(&mut self, seat: usize) -> &mut Fighter {
+        if seat == 0 { &mut self.player } else { &mut self.mate }
+    }
+
+    /// One of the players, and then the other one.
+    fn pair(&mut self, seat: u8) -> (&mut Fighter, Others<'_>) {
+        let (one, mate) = match seat {
+            0 => (&mut self.player, &mut self.mate),
+            _ => (&mut self.mate, &mut self.player),
+        };
+        (one, Others { all: &mut self.others, mate, seat })
+    }
+
+    /// The first part with one player.
     pub fn move_player(&mut self, rules: &Rules, pad: Pad, around: &Around) {
-        self.player.step(rules, pad, around, &mut self.others);
+        if self.move_one(0, rules, pad, around) {
+            self.player.stay(rules, around);
+        }
+        self.player_rows[0] = row_of(whole(self.player.place[1]));
+    }
+
+    /// What each player does before anything looks at both. Says whether they have to stay in the picture.
+    pub(crate) fn move_one(&mut self, seat: u8, rules: &Rules, pad: Pad, around: &Around) -> bool {
+        let (player, mut others) = self.pair(seat);
+        let stays = player.move_with(rules, pad, around, &mut others);
+        self.end_player(seat);
+        stays
+    }
+
+    /// What the program does after a player acts.
+    pub(crate) fn end_player(&mut self, seat: u8) {
         self.take_orders();
-        self.cast_player_shadow();
+        let players = [&mut self.player, &mut self.mate];
+        thing::cast_shadow(&mut self.others, players, Who::Player(seat));
     }
 
-    /// Those of the player.
+    /// After both have acted: they stay in the picture. `None` is for one that does not.
+    pub(crate) fn end_players(&mut self, rules: [Option<&Rules>; 2], around: &Around) {
+        for (player, rules) in [&mut self.player, &mut self.mate].into_iter().zip(rules) {
+            if let Some(rules) = rules {
+                player.stay(rules, around);
+            }
+        }
+        self.player_rows = [&self.player, &self.mate].map(|player| row_of(whole(player.place[1])));
+    }
+
+    /// What the players do to each other when they touch.
+    pub(crate) fn touch_each_other(&mut self, rules: [&Rules; 2]) {
+        let players = [&self.player, &self.mate];
+        if players.iter().any(|player| !player.here || player.safe.is_some() || player.hurt) {
+            return;
+        }
+        let ways = [0, 1].map(|seat: usize| players[seat].way_to_touch(rules[seat]));
+        if ways.contains(&0) {
+            return;
+        }
+        self.second_first = !self.second_first;
+        // Both are looked at in each step, and what the last one says stays.
+        for seat in if self.second_first { [0, 1] } else { [1, 0] } {
+            let (player, others) = self.pair(seat);
+            player.touch_mate(rules[usize::from(seat)], others.mate, seat, ways);
+        }
+    }
+
+    /// Those of the players.
     pub(crate) fn take_orders(&mut self) {
-        self.orders.add(core::mem::take(&mut self.player.orders));
-    }
-
-    pub(crate) fn cast_player_shadow(&mut self) {
-        self.player_row = row_of(whole(self.player.place[1]));
-        thing::cast_shadow(&mut self.others, &mut self.player, Who::Player);
+        for player in [&mut self.player, &mut self.mate] {
+            self.orders.add(core::mem::take(&mut player.orders));
+        }
     }
 
     /// The second part: all the enemies.
-    pub fn move_enemies(&mut self, players: &Rules, rules: &enemy::Rules, around: &Around) {
+    pub fn move_enemies(&mut self, rules: &enemy::Rules, around: &Around) {
         let (ours, mut around) = (self.police.is_some(), *around);
         for index in 0..OBJECTS {
-            self.act(index, players, rules, &around);
+            self.act(index, rules, &around);
             if ours {
                 around.police = self.police;
             }
@@ -108,13 +173,14 @@ impl World {
     }
 
     /// What an object does in the second part.
-    pub fn act(&mut self, index: usize, players: &Rules, rules: &enemy::Rules, around: &Around) {
+    pub fn act(&mut self, index: usize, rules: &enemy::Rules, around: &Around) {
         self.listed[index] = None;
         let Some(mut enemy) = self.others[index].take() else { return };
         let mut scene = Scene {
             around,
             player: &mut self.player,
-            number: players.number(),
+            mate: &mut self.mate,
+            seat: 0,
             others: &mut self.others,
             index: index as Slot,
             thrown: &mut self.thrown,
@@ -133,7 +199,7 @@ impl World {
     /// What the program does after each object acts, even if it is not one of ours.
     pub fn cast_shadow(&mut self, index: usize) {
         let whose = Who::Other(index as Slot);
-        thing::cast_shadow(&mut self.others, &mut self.player, whose);
+        thing::cast_shadow(&mut self.others, [&mut self.player, &mut self.mate], whose);
     }
 
     /// What the program does when an enemy dies, for one that is not of ours.
@@ -153,10 +219,12 @@ impl World {
     pub(crate) fn knock_all(&mut self) {
         const ENEMIES: usize = 32;
         self.stage.checks = true;
-        self.stage.knocked = true;
-        let held = self.player.held.map(usize::from);
+        self.stage.knocked = 3;
+        let held = [&self.player, &self.mate].map(|player| player.held);
         let enemies = self.others.iter_mut().enumerate().take(ENEMIES);
-        for (_, enemy) in enemies.filter(|(index, _)| Some(*index) != held) {
+        for (_, enemy) in
+            enemies.filter(|(index, _)| !held.contains(&Some(Who::Other(*index as Slot))))
+        {
             if let Some(enemy) = enemy {
                 enemy.fall_back();
             }
@@ -165,9 +233,12 @@ impl World {
 
     /// The end of the second part: the frames of the enemies advance when they are drawn.
     pub fn draw(&mut self, rules: &enemy::Rules, around: &Around) {
-        self.player_behind = core::mem::take(&mut self.player.behind);
         let mut rows = [0; ROWS];
-        rows[self.player_row] = 1;
+        let players = [&mut self.player, &mut self.mate].into_iter().zip(self.player_rows);
+        for ((player, row), behind) in players.zip(&mut self.players_behind) {
+            rows[row] += usize::from(player.here);
+            *behind = core::mem::take(&mut player.behind);
+        }
         for (other, listed) in self.others.iter().zip(&mut self.listed) {
             if let (Some(_), Some(row)) = (other, *listed) {
                 rows[row] += 1;
@@ -197,7 +268,7 @@ mod tests {
         ground::{Floor, Ground},
         player::{
             Contact, ENERGY, ONE, State, button,
-            tests::{around, fighter, rules},
+            tests::{around, fighter, rules, rules_for_two},
         },
     };
 
@@ -216,7 +287,7 @@ mod tests {
         let ground = Ground::flat(Floor::Still, 160);
         let (players, around) = (rules(0), around(&ground));
         world.move_player(&players, pad, &around);
-        world.move_enemies(&players, &enemy::tests::rules(), &around);
+        world.move_enemies(&enemy::tests::rules(), &around);
     }
 
     /// Steps until something happens, and says whether it does.
@@ -265,8 +336,8 @@ mod tests {
         let mut world = world(enemies);
         let enemy = world.others[0].as_mut().unwrap();
         (enemy.doing, enemy.animation) = (Doing::Held, 2);
-        enemy.toucher = Some(enemy::Who::Player);
-        (world.player.contact, world.player.other) = (Contact::Touching, Some(0));
+        enemy.toucher = Some(enemy::Who::Player(0));
+        (world.player.contact, world.player.other) = (Contact::Touching, Some(Who::Other(0)));
         let ground = Ground::flat(Floor::Still, 160);
         world.move_player(&rules(0), NOTHING, &around(&ground));
         world
@@ -275,7 +346,7 @@ mod tests {
     #[test]
     fn holds_and_throws_an_enemy_which_hits_another_one() {
         let mut world = holding(&[120, 60]);
-        assert_eq!((world.player.state, world.player.held), (State::Hold, Some(0)));
+        assert_eq!((world.player.state, world.player.held), (State::Hold, Some(Who::Other(0))));
         let ground = Ground::flat(Floor::Still, 160);
         let (players, around) = (rules(0), around(&ground));
         let away = Pad { held: button::B | button::LEFT, pressed: button::B };
@@ -283,7 +354,7 @@ mod tests {
         assert_eq!((world.player.state, world.player.left), (State::Throw, true));
         // What the ROM says that this state tells the enemy.
         world.player.message = 5;
-        world.act(0, &players, &enemy::tests::rules(), &around);
+        world.act(0, &enemy::tests::rules(), &around);
         assert_eq!((doing(&world, 0), world.thrown[0]), (Some(Doing::Down), Some(0)));
         assert!(world.others[0].unwrap().energy < 10);
         assert!(until(&mut world, |world| world.thrown == [None; 5]));
@@ -296,7 +367,7 @@ mod tests {
         let away = Pad { held: button::LEFT, pressed: 0 };
         for _ in 0..3 {
             world.move_player(&rules(0), away, &around(&ground));
-            assert_eq!((world.player.state, world.player.held), (State::Hold, Some(0)));
+            assert_eq!((world.player.state, world.player.held), (State::Hold, Some(Who::Other(0))));
         }
         world.move_player(&rules(0), away, &around(&ground));
         assert_eq!((world.player.state, world.player.held), (State::Stand, None));
@@ -331,7 +402,7 @@ mod tests {
         for _ in 0..50 {
             let around = Around { police: Some(fire), ..calm };
             world.move_player(&players, call, &around);
-            world.move_enemies(&players, &rules, &around);
+            world.move_enemies(&rules, &around);
         }
         assert_eq!(world.player, before);
         assert_eq!([0, 1].map(|i| doing(&world, i)), [Some(Doing::Stop); 2]);
@@ -339,10 +410,10 @@ mod tests {
         // The fire only reaches the first one, and then all.
         world.others[0].as_mut().unwrap().place[1] = 90 * ONE;
         fire.line = 60;
-        world.move_enemies(&players, &rules, &Around { police: Some(fire), ..calm });
+        world.move_enemies(&rules, &Around { police: Some(fire), ..calm });
         assert_eq!([0, 1].map(|i| doing(&world, i)), [Some(Doing::Down), Some(Doing::Stop)]);
         fire.ends = true;
-        world.move_enemies(&players, &rules, &Around { police: Some(fire), ..calm });
+        world.move_enemies(&rules, &Around { police: Some(fire), ..calm });
         assert_eq!((doing(&world, 1), police(&world)), (Some(Doing::Down), 0));
 
         // There are no more calls.
@@ -383,10 +454,11 @@ mod tests {
         let enemy = world.others[0].as_mut().unwrap();
         let catches = [(kind::HOLDER, Doing::Grip), (kind::THROWER, Doing::Throw)];
         enemy.kind = kind;
-        enemy.toucher = Some(enemy::Who::Player);
+        enemy.toucher = Some(enemy::Who::Player(0));
         (enemy.doing, enemy.done) = (catches.iter().find(|(of, _)| *of == kind).unwrap().1, 0);
         let player = &mut world.player;
-        (player.contact, player.other, player.message) = (Contact::Hit, Some(0), message);
+        (player.contact, player.other, player.message) =
+            (Contact::Hit, Some(Who::Other(0)), message);
         world
     }
 
@@ -396,9 +468,12 @@ mod tests {
         let ground = Ground::flat(Floor::Still, 160);
         let (players, around, rules) = (rules(0), around(&ground), enemy::tests::rules());
         world.move_player(&players, NOTHING, &around);
-        assert_eq!((world.player.state, world.player.held), (State::CaughtBehind, Some(0)));
+        assert_eq!(
+            (world.player.state, world.player.held),
+            (State::CaughtBehind, Some(Who::Other(0)))
+        );
         assert_eq!(world.player.energy, ENERGY);
-        world.act(0, &players, &rules, &around);
+        world.act(0, &rules, &around);
         // They are together now.
         assert_eq!(world.player.place[0], 136 * ONE);
         world.player.chance = Some(8);
@@ -406,7 +481,7 @@ mod tests {
         assert_eq!((world.player.state, world.player.chance), (State::ThrowBack, None));
         // What the ROM says that this state tells the enemy.
         world.player.message = 8;
-        world.act(0, &players, &rules, &around);
+        world.act(0, &rules, &around);
         assert_eq!(doing(&world, 0), Some(Doing::Down));
         assert_eq!(world.others[0].unwrap().energy, 6);
     }
@@ -427,7 +502,7 @@ mod tests {
     fn an_enemy_throws_the_player() {
         let mut world = caught(kind::THROWER, 2);
         step(&mut world, NOTHING);
-        assert_eq!((world.player.state, world.player.held), (State::Caught, Some(0)));
+        assert_eq!((world.player.state, world.player.held), (State::Caught, Some(Who::Other(0))));
         assert_eq!(world.player.place[0], 72 * ONE);
         // Otherwise they would be free too soon: the frames of these rules are short.
         world.player.left_steps = 20;
@@ -455,7 +530,7 @@ mod tests {
         let police = Some(Police::default());
         for (around, stays) in [(Around { police, ..calm }, true), (calm, false)] {
             let mut world = world(&[100]);
-            world.move_enemies(&rules(0), &enemy::tests::rules(), &around);
+            world.move_enemies(&enemy::tests::rules(), &around);
             assert_eq!(world.others[0].is_some(), stays);
         }
     }
@@ -485,7 +560,7 @@ mod tests {
         (enemy.boxes, enemy.done) = ([2, 0], 1);
         let ground = Ground::flat(Floor::Still, 160);
         world.move_player(&rules(0), NOTHING, &around(&ground));
-        world.act(0, &rules(0), &enemy::tests::rules(), &around(&Ground::flat(Floor::Still, 160)));
+        world.act(0, &enemy::tests::rules(), &around(&Ground::flat(Floor::Still, 160)));
         assert_eq!((world.player.contact, world.player.message), (Contact::Hit, 1));
     }
 
@@ -520,7 +595,7 @@ mod tests {
             let mut world = alone(kind::LEAPER, 200, Doing::Down);
             world.others[0].as_mut().unwrap().behavior = 1 << 4;
             let around = Around { steps, ..around(&ground) };
-            world.act(0, &rules(0), &enemy::tests::rules(), &around);
+            world.act(0, &enemy::tests::rules(), &around);
             assert_eq!(doing(&world, 0), Some(next));
         }
         let mut world = alone(kind::LEAPER, 200, Doing::Flip);
@@ -542,7 +617,7 @@ mod tests {
     fn some_beg_when_they_are_hit() {
         let mut world = alone(kind::WHIPPER, 130, Doing::Hurt);
         let enemy = world.others[0].as_mut().unwrap();
-        (enemy.behavior, enemy.toucher) = (1 << 4, Some(enemy::Who::Player));
+        (enemy.behavior, enemy.toucher) = (1 << 4, Some(enemy::Who::Player(0)));
         step(&mut world, NOTHING);
         let enemy = world.others[0].unwrap();
         assert_eq!((enemy.doing, enemy.frame, enemy.animated), (Doing::Beg, 3, false));
@@ -553,15 +628,15 @@ mod tests {
 
         // The others only suffer, and those without energy fall.
         let mut world = alone(kind::WHIPPER, 130, Doing::Hurt);
-        world.others[0].as_mut().unwrap().toucher = Some(enemy::Who::Player);
+        world.others[0].as_mut().unwrap().toucher = Some(enemy::Who::Player(0));
         step(&mut world, NOTHING);
         assert_eq!(doing(&world, 0), Some(Doing::Reel));
         let mut world = alone(kind::WHIPPER, 130, Doing::Hurt);
         let enemy = world.others[0].as_mut().unwrap();
-        (enemy.behavior, enemy.toucher) = (1 << 4, Some(enemy::Who::Player));
+        (enemy.behavior, enemy.toucher) = (1 << 4, Some(enemy::Who::Player(0)));
         (enemy.energy, world.player.damage) = (0, 1);
         let ground = Ground::flat(Floor::Still, 160);
-        world.act(0, &rules(0), &enemy::tests::rules(), &around(&ground));
+        world.act(0, &enemy::tests::rules(), &around(&ground));
         assert_eq!(doing(&world, 0), Some(Doing::Down));
     }
 
@@ -578,7 +653,7 @@ mod tests {
         world.others[32] = Some(Enemy::new(crate::police::KIND, Doing::Police));
         let police = Police { line: 1, ends: true, ..Police::default() };
         let burning = Around { police: Some(police), ..around(&ground) };
-        world.act(32, &rules(0), &enemy::tests::rules(), &burning);
+        world.act(32, &enemy::tests::rules(), &burning);
         assert_eq!(doing(&world, 0), Some(Doing::BreakIn));
 
         world.others[0].as_mut().unwrap().done |= 1 << 2;
@@ -605,7 +680,7 @@ mod tests {
         for enemy in world.others.iter_mut().flatten() {
             (enemy.visible, enemy.attributes) = (true, 1);
         }
-        world.player.held = Some(1);
+        world.player.held = Some(Who::Other(1));
         let hidden = world.others[2].as_mut().unwrap();
         hidden.visible = false;
         let before = world.others;
@@ -622,10 +697,90 @@ mod tests {
         world.others[0].as_mut().unwrap().behind = true;
         world.player.behind = true;
         step(&mut world, NOTHING);
-        assert!(world.player_behind && !world.player.behind);
+        assert!(world.players_behind[0] && !world.player.behind);
         assert_eq!(world.frames[0].map(|shown| shown.behind), Some(true));
         step(&mut world, NOTHING);
-        assert!(!world.player_behind);
+        assert!(!world.players_behind[0]);
         assert_eq!(world.frames[0].map(|shown| shown.behind), Some(false));
+    }
+
+    /// Both are here, and nobody else. The second one is ahead of the first one.
+    fn two(apart: i32) -> World {
+        let mut world = world(&[]);
+        let mut place = world.player.place;
+        place[0] += apart * ONE;
+        world.mate = Fighter { place, ..fighter() };
+        world
+    }
+
+    fn step_two(world: &mut World, pads: [Pad; 2]) {
+        let ground = Ground::flat(Floor::Still, 160);
+        let (rules, around) = (rules_for_two(), around(&ground));
+        for (seat, pad) in (0..).zip(pads) {
+            world.move_one(seat, &rules, pad, &around);
+        }
+        world.touch_each_other([&rules; 2]);
+        world.end_players([Some(&rules); 2], &around);
+        world.move_enemies(&enemy::tests::rules(), &around);
+    }
+
+    #[test]
+    fn a_player_hits_the_other_one() {
+        let hits = Pad { held: button::B, pressed: button::B };
+        let mut world = two(30);
+        step_two(&mut world, [hits, NOTHING]);
+        assert!((0..60).any(|_| {
+            step_two(&mut world, [NOTHING; 2]);
+            world.mate.energy < ENERGY
+        }));
+        assert_eq!((world.player.energy, world.mate.other), (ENERGY, Some(Who::Player(0))));
+        // From far they do not touch.
+        let mut world = two(150);
+        step_two(&mut world, [hits, NOTHING]);
+        (0..60).for_each(|_| step_two(&mut world, [NOTHING; 2]));
+        assert_eq!(world.mate.energy, ENERGY);
+    }
+
+    #[test]
+    fn nobody_touches_who_is_not_here() {
+        let mut world = two(30);
+        world.mate = Fighter { place: world.mate.place, ..Fighter::absent() };
+        step_two(&mut world, [Pad { held: button::B, pressed: button::B }, NOTHING]);
+        (0..60).for_each(|_| step_two(&mut world, [NOTHING; 2]));
+        assert_eq!((world.mate.contact, world.second_first), (Fighter::absent().contact, false));
+    }
+
+    #[test]
+    fn an_enemy_goes_for_the_player_who_is_nearer() {
+        let target = |x: i32, first: bool, second: bool| {
+            let mut world = two(100);
+            (world.player.counted, world.mate.counted) = (first, second);
+            let waits = Enemy { doing: Doing::Arrive, ..enemy::tests::enemy(x) };
+            world.others[0] = Some(waits);
+            step(&mut world, NOTHING);
+            world.others[0].unwrap().target
+        };
+        assert_eq!([110, 190].map(|x| target(x, true, true)), [0, 1]);
+        // In the middle, the second one.
+        assert_eq!(target(150, true, true), 1);
+        assert_eq!((target(190, true, false), target(110, false, true)), (0, 1));
+    }
+
+    #[test]
+    fn an_enemy_thinks_again_when_its_player_has_gone() {
+        let after = |here: bool| {
+            let mut world = two(100);
+            let stalks = (Doing::Stalk, 1, 1, 9);
+            let mut enemy = enemy::tests::enemy(300);
+            (enemy.doing, enemy.done, enemy.target, enemy.timer) = stalks;
+            world.others[0] = Some(enemy);
+            if !here {
+                world.mate = Fighter { counted: true, ..Fighter::absent() };
+            }
+            step(&mut world, NOTHING);
+            doing(&world, 0)
+        };
+        assert_eq!(after(true), Some(Doing::Stalk));
+        assert_eq!(after(false), Some(Doing::Decide));
     }
 }

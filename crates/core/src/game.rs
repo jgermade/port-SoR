@@ -13,7 +13,7 @@ use crate::{
     ground::Ground,
     orders::{Orders, noise},
     player::{Around, Fighter, Obstacle, Pad, Rules, State, button, whole},
-    police::{Police, Way},
+    police::{Police, QUAKE, Way},
     rom::Rom,
     round::Round,
     screen::Screen,
@@ -44,16 +44,25 @@ const EXTRA_LIVES: u8 = 10;
 pub struct Setup {
     /// The round, from 0 on.
     pub round: u16,
-    /// 0 is Axel, 1 is Adam and 2 is Blaze.
-    pub player: u8,
     /// From 0, the easiest one, to 3.
     pub level: u8,
-    /// Lives after the one that begins.
-    pub lives: u8,
     /// Where the random numbers come from.
     pub random: u32,
     /// The program counts steps from the start of the round, and some things look at the low bits.
     pub steps: u16,
+    /// Who plays. One of them has to be here.
+    pub players: [Option<Start>; 2],
+    /// The points of those who played before and have no lives left. There are as many enemies as with them.
+    pub gone: [Option<u32>; 2],
+}
+
+/// How a player begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    /// 0 is Axel, 1 is Adam and 2 is Blaze.
+    pub player: u8,
+    /// Lives after the one that begins.
+    pub lives: u8,
     /// The points of the rounds before.
     pub score: u32,
     /// Times that the player can call the police.
@@ -85,7 +94,8 @@ pub enum Moment {
 #[derive(Debug, Clone)]
 pub struct Game {
     rom: Rom,
-    players: Rules,
+    /// Of those who began the round.
+    players: [Option<Rules>; 2],
     enemies: enemy::Rules,
     ground: Ground,
     round: stage::Rules,
@@ -101,16 +111,16 @@ pub struct Game {
     pub time: (u8, u8),
     /// Steps since the start.
     pub steps: u16,
-    /// Where the player was drawn, across.
-    seen: u16,
-    /// Extra lives that the points have given.
-    extra: u8,
+    /// Where each player was drawn, across.
+    seen: [Option<u16>; 2],
+    /// Extra lives that the points of each one have given.
+    extra: [u8; 2],
     /// The time that is seen. It is not written again when it is over.
     seen_time: u8,
-    /// The points that are seen: those that there were after the part of the player.
-    score: u32,
-    /// The one of the end of the round, and the energy that is seen.
-    boss: Option<(usize, i16)>,
+    /// The points that are seen: those that there were after the part of the players.
+    scores: [u32; 2],
+    /// Those of the end of the round, and the energy that is seen.
+    bosses: [Option<(usize, i16)>; 2],
     screen: Screen,
     /// What the last step has asked the sound for.
     pub orders: Orders,
@@ -150,14 +160,84 @@ fn less(count: u8) -> u8 {
     if count & 0xF == 0 { count.wrapping_sub(7) } else { count - 1 }
 }
 
+/// How a step of a player ends.
+#[derive(Clone, Copy)]
+enum Turn {
+    Acts {
+        /// The edges of the picture stop them.
+        stays: bool,
+    },
+    /// They have lost a life, and begin another one.
+    Back,
+    /// Nobody has lives left.
+    Out,
+}
+
+/// What a player does in a step.
+fn player_part(
+    world: &mut World,
+    seat: usize,
+    rules: &Rules,
+    extra: &mut u8,
+    pad: Pad,
+    around: &Around,
+) -> Turn {
+    let player = world.fighter_mut(seat);
+    if !player.here {
+        (player.counted, player.place) = (false, [0; 3]);
+        return Turn::Acts { stays: false };
+    }
+    if player.has_fallen() || player.is_lost() {
+        if player.has_fallen() {
+            if player.energy != 0 {
+                player.lose_life();
+            }
+            player.cry(rules);
+        }
+        if player.lives == 0 {
+            // For the rest of this step they are still counted, and are at the edge of the picture.
+            *player = Fighter {
+                counted: true,
+                gone: true,
+                number: player.number,
+                score: player.score,
+                orders: player.orders,
+                place: [0; 3],
+                ..Fighter::absent()
+            };
+            world.end_player(seat as u8);
+            if !world.fighter(1 - seat).here {
+                return Turn::Out;
+            }
+            return Turn::Acts { stays: true };
+        }
+        player.come_in(rules, around.camera[0], seat);
+        world.knock_all();
+        world.end_player(seat as u8);
+        return Turn::Back;
+    }
+    let stays = world.move_one(seat as u8, rules, pad, around);
+    let player = world.fighter_mut(seat);
+    if *extra < EXTRA_LIVES && player.score >= life_points(*extra) {
+        *extra += 1;
+        player.gain_life();
+        world.orders.ask(noise::LIFE);
+    }
+    Turn::Acts { stays }
+}
+
 impl Game {
     /// Begins a round.
     pub fn new(rom: Rom, setup: Setup) -> Result<Self, DataError> {
-        let Setup { round: number, player, level, .. } = setup;
-        let players = Rules::read(&rom, player)?;
+        let Setup { round: number, level, .. } = setup;
+        let read =
+            |start: Option<Start>| start.map(|start| Rules::read(&rom, start.player)).transpose();
+        let [first, second] = setup.players;
+        let players = [read(first)?, read(second)?];
         let ground = Ground::read(&rom, number)?;
         let round = stage::Rules::read(&rom, number)?;
         let stops = Stops::read(&rom, number)?;
+        let two = (0..2).all(|seat| setup.players[seat].is_some() || setup.gone[seat].is_some());
         let mut others = [None; OBJECTS];
         let map = Round::read(&rom, number)?;
         let start = map.planes[0].start.map(|at| at as i16);
@@ -167,13 +247,20 @@ impl Game {
             limits: [start[0], stop as i16].map(|at| i32::from(at) << 16),
             shakes: 0,
         };
-        let stage = Stage::start(&round, level, &mut others, &ground, start[0]);
-        let mut fighter = Fighter::new(setup.lives);
-        fighter.score = setup.score;
-        fighter.come_in(&players, start[0]);
-        fighter.calls = setup.calls;
+        let stage = Stage::start(&round, level, two, &mut others, &ground, start[0]);
+        let mut fighters = [Fighter::absent(); 2];
+        for (seat, fighter) in fighters.iter_mut().enumerate() {
+            if let (Some(start_of), Some(rules)) = (setup.players[seat], &players[seat]) {
+                *fighter = Fighter { score: start_of.score, ..Fighter::new(start_of.lives) };
+                fighter.come_in(rules, start[0], seat);
+                fighter.calls = start_of.calls;
+            } else if let Some(score) = setup.gone[seat] {
+                (fighter.gone, fighter.score) = (true, score);
+            }
+        }
         let screen = Screen::new(&rom, number, map, &stage)?;
-        let mut world = World::new(fighter);
+        let mut world = World::new(fighters[0]);
+        world.mate = fighters[1];
         (world.others, world.stage, world.random) = (others, stage, setup.random);
         let mut game = Self {
             players,
@@ -187,11 +274,11 @@ impl Game {
             moment: Moment::Coming(FADE),
             time: (time_for(number, 0), TIME_STEPS),
             steps: setup.steps,
-            seen: 0,
-            extra: setup.extra,
-            score: setup.score,
+            seen: [None; 2],
+            extra: setup.players.map(|start| start.map_or(0, |start| start.extra)),
+            scores: fighters.map(|player| player.score),
             seen_time: time_for(number, 0),
-            boss: None,
+            bosses: [None; 2],
             screen,
             orders: Orders::default(),
             rom,
@@ -204,11 +291,11 @@ impl Game {
         Ok(game)
     }
 
-    /// A step of the game, with the buttons.
-    pub fn step(&mut self, pad: Pad) -> Result<(), DataError> {
+    /// A step of the game, with the buttons of each player.
+    pub fn step(&mut self, pads: [Pad; 2]) -> Result<(), DataError> {
         let before = self.moment;
         self.orders = Orders::default();
-        self.advance(pad)?;
+        self.advance(pads)?;
         self.orders.add(core::mem::take(&mut self.world.orders));
         self.orders.add(core::mem::take(&mut self.world.stage.orders));
         match before {
@@ -223,10 +310,10 @@ impl Game {
         noise::MUSIC[usize::from(self.ground.round) % noise::MUSIC.len()]
     }
 
-    fn advance(&mut self, pad: Pad) -> Result<(), DataError> {
+    fn advance(&mut self, pads: [Pad; 2]) -> Result<(), DataError> {
         match self.moment {
             Moment::Over | Moment::Finished => return Ok(()),
-            Moment::Counting(count) => self.count(count, pad)?,
+            Moment::Counting(count) => self.count(count, pads)?,
             Moment::Leaving(left) => {
                 self.steps = self.steps.wrapping_add(1);
                 self.screen.darken(left);
@@ -234,9 +321,11 @@ impl Game {
                 self.moment = Moment::Leaving(left - 1);
                 if left == 1 {
                     self.orders.ask(noise::FAREWELL);
-                    self.boss = None;
+                    self.bosses = [None; 2];
+                    let players = [&self.world.player, &self.world.mate].into_iter();
+                    let calls = players.filter(|player| player.here).map(|player| player.calls);
                     self.moment = Moment::Counting(Count::new(
-                        self.world.player.calls,
+                        calls.sum(),
                         (self.time.0 >> 4) * 10 + (self.time.0 & 0xF),
                         self.level,
                     ));
@@ -259,7 +348,9 @@ impl Game {
                 if left == 1 {
                     self.moment = Moment::Playing;
                     self.time.0 = TIME_AFTER;
-                    self.world.player.energy = 0;
+                    for seat in 0..2 {
+                        self.world.fighter_mut(seat).energy = 0;
+                    }
                     self.orders.ask(self.music());
                 }
             }
@@ -269,16 +360,19 @@ impl Game {
                 if alone && !self.world.stage.beaten {
                     self.pass_time();
                 }
-                self.watch_boss();
-                if alone {
+                self.watch_bosses();
+                if alone && !self.world.stage.two {
                     self.screen.call_second();
                 }
+                let players = [&self.world.player, &self.world.mate];
+                self.screen.call_gone(&self.rom, players, self.scores)?;
                 self.screen.cycle();
                 let obstacles = obstacles(&self.world.others);
-                self.players_part(pad, &obstacles)?;
+                self.players_part(pads, &obstacles)?;
                 if self.moment == Moment::Over {
                     return Ok(());
                 }
+                self.unpack()?;
                 self.objects(false, &obstacles)?;
                 if let Some(shade) = self.world.stage.shade.take() {
                     self.screen.shade_rain(&self.rom, shade)?;
@@ -286,7 +380,6 @@ impl Game {
                 if self.world.stage.roll(self.ground.round) {
                     self.screen.roll(&self.rom, self.world.stage.wave)?;
                 }
-                self.unpack()?;
                 if let Some(police) = &mut self.world.police
                     && let Some(colors) = police.colors.take()
                 {
@@ -319,7 +412,7 @@ impl Game {
     }
 
     /// A picture of the scene that counts the points of the round.
-    fn count(&mut self, mut count: Count, pad: Pad) -> Result<(), DataError> {
+    fn count(&mut self, mut count: Count, pads: [Pad; 2]) -> Result<(), DataError> {
         let Self { rom, screen, orders, .. } = self;
         // The program does not count those that it needs to prepare it.
         self.steps = self.steps.wrapping_add(u16::from(count.begins() || !count.is_black()));
@@ -327,10 +420,16 @@ impl Game {
             Count::prepare(rom, screen)?;
             orders.ask(noise::COUNT_MUSIC);
         }
-        let skips = pad.held & button::START != 0;
+        let skips = (0..2)
+            .any(|seat| self.world.fighter(seat).here && pads[seat].held & button::START != 0);
         let given = count.step(rom, self.ground.round, skips, screen, orders)?;
-        self.score += given.points;
-        self.world.player.score = self.score;
+        for (seat, score) in self.scores.iter_mut().enumerate() {
+            let player = self.world.fighter_mut(seat);
+            if player.here {
+                *score += given.points;
+                player.score = *score;
+            }
+        }
         for _ in 0..given.time {
             self.time.0 = less(self.time.0);
             self.seen_time = self.time.0;
@@ -338,7 +437,8 @@ impl Game {
         if given.skipped {
             self.seen_time = 0;
         }
-        screen.write_bar(rom, &self.world.player, self.score, self.seen_time);
+        let players = [&self.world.player, &self.world.mate];
+        screen.write_bar(rom, players, self.scores, self.seen_time);
         self.moment = if given.ends { Moment::Finished } else { Moment::Counting(count) };
         Ok(())
     }
@@ -355,25 +455,25 @@ impl Game {
         if self.moment != Moment::Finished || round > LAST {
             return Ok(None);
         }
-        let player = &self.world.player;
+        let start = |seat: usize| {
+            let player = self.world.fighter(seat);
+            player.here.then(|| Start {
+                player: player.number,
+                lives: player.lives,
+                score: self.scores[seat],
+                calls: 1,
+                extra: self.extra[seat],
+            })
+        };
         let setup = Setup {
             round,
-            player: self.players.number(),
             level: self.level,
-            lives: player.lives,
             random: self.world.random,
             steps: 0,
-            score: self.score,
-            calls: 1,
-            extra: self.extra,
+            players: [start(0), start(1)],
+            gone: [0, 1].map(|seat| self.world.fighter(seat).gone.then_some(self.scores[seat])),
         };
         Self::new(self.rom, setup).map(Some)
-    }
-
-    /// The time that there is for a part of the round.
-    fn set_time(&mut self, segment: u16) {
-        self.seen_time = time_for(self.ground.round, segment);
-        self.time = (self.seen_time, TIME_STEPS);
     }
 
     fn pass_time(&mut self) {
@@ -388,18 +488,24 @@ impl Game {
         }
     }
 
-    /// Finds the one of the end of the round, and its energy.
-    fn watch_boss(&mut self) {
-        let is_boss = |other: &Option<Enemy>| {
-            other.is_some_and(|enemy| enemy::ends_round(enemy.kind) && enemy.doing != Doing::Arrive)
-        };
+    /// Finds the one of the end of the round, or both of them, and their energy.
+    fn watch_bosses(&mut self) {
         let others = &self.world.others;
-        if self.world.stage.flags & flag::LAST != 0
-            && let Some(slot) =
-                self.boss.map(|(slot, _)| slot).or_else(|| others.iter().position(is_boss))
-        {
-            let left = others[slot].filter(|enemy| enemy::ends_round(enemy.kind));
-            self.boss = Some((slot, left.map_or(0, |enemy| enemy.energy)));
+        for (second, boss) in [false, true].into_iter().zip(&mut self.bosses) {
+            let is_boss = |other: &Option<Enemy>| {
+                other.is_some_and(|enemy| {
+                    enemy::ends_round(enemy.kind)
+                        && enemy.doing != Doing::Arrive
+                        && enemy.is_second() == second
+                })
+            };
+            if self.world.stage.flags & flag::LAST != 0
+                && let Some(slot) =
+                    boss.map(|(slot, _)| slot).or_else(|| others.iter().position(is_boss))
+            {
+                let left = others[slot].filter(|enemy| enemy::ends_round(enemy.kind));
+                *boss = Some((slot, left.map_or(0, |enemy| enemy.energy)));
+            }
         }
     }
 
@@ -411,8 +517,8 @@ impl Game {
         }
     }
 
-    /// The first part of the objects: the picture and the player.
-    fn players_part(&mut self, pad: Pad, obstacles: &[Obstacle]) -> Result<(), DataError> {
+    /// The first part of the objects: the picture and the players.
+    fn players_part(&mut self, pads: [Pad; 2], obstacles: &[Obstacle]) -> Result<(), DataError> {
         self.unpack()?;
         let from = self.camera.place[0];
         let mut around = Around {
@@ -425,14 +531,15 @@ impl Game {
             alone: false,
         };
         let stage = &mut self.world.stage;
-        let mut calls = false;
+        let mut caller = None;
         if let Some(police) = &mut self.world.police {
             police.view = whole(from);
             around.police = Some(*police);
         } else {
-            calls = self.world.player.can_call(pad, &around);
+            let players = [&self.world.player, &self.world.mate];
+            caller = (0..2).find(|seat| players[*seat].can_call(pads[*seat], &around));
         }
-        if calls {
+        if caller.is_some() {
             // The picture does not shake any more.
             (self.camera.shakes, self.camera.place[1]) = (0, 0);
         }
@@ -446,7 +553,11 @@ impl Game {
                 );
             }
             _ => {
-                if self.camera.look(&self.stops, stage, self.seen, calls) {
+                // The program moves the picture after the players act, and looks at the place of one who has just gone.
+                let players = [&self.world.player, &self.world.mate];
+                let seen =
+                    [0, 1].map(|i| self.seen[i].map(|x| if players[i].is_out() { 0 } else { x }));
+                if self.camera.look(&self.stops, stage, seen, caller.is_some()) {
                     show_sign(&mut self.world.others, Enemy::new(ARROW, Doing::Appear));
                     self.seen_time = time_for(self.ground.round, self.world.stage.segment);
                     self.time = (self.seen_time, TIME_STEPS);
@@ -454,41 +565,49 @@ impl Game {
             }
         }
         around.camera = self.camera.pixels();
-        let player = &mut self.world.player;
-        if player.has_fallen() || player.is_lost() {
-            if player.has_fallen() {
-                if player.energy != 0 {
-                    player.lose_life();
+        let mut stays = [false; 2];
+        for seat in 0..2 {
+            stays[seat] = {
+                let Some(rules) = &self.players[seat] else { continue };
+                let extra = &mut self.extra[seat];
+                let turn = player_part(&mut self.world, seat, rules, extra, pads[seat], &around);
+                match turn {
+                    Turn::Out => {
+                        self.moment = Moment::Over;
+                        self.orders.ask(noise::FAREWELL);
+                        return Ok(());
+                    }
+                    Turn::Back => {
+                        let segment = self.world.stage.segment;
+                        self.seen_time = time_for(self.ground.round, segment);
+                        self.time = (self.seen_time, TIME_STEPS);
+                    }
+                    _ => {}
                 }
-                player.cry(&self.players);
+                matches!(turn, Turn::Back | Turn::Acts { stays: true })
+            };
+            if caller == Some(seat) {
+                let police = Police::called(from, seat == 1);
+                (self.world.police, around.police) = (Some(police), Some(police));
+                self.screen.keep_colors();
             }
-            if player.lives == 0 {
-                self.moment = Moment::Over;
-                self.orders.ask(noise::FAREWELL);
-                return Ok(());
-            }
-            self.world.take_orders();
-            self.world.knock_all();
-            let player = &mut self.world.player;
-            player.come_in(&self.players, around.camera[0]);
-            player.stay_inside(&around, true);
-            let segment = self.world.stage.segment;
-            self.set_time(segment);
-            self.world.cast_player_shadow();
-            return Ok(());
         }
-        self.world.move_player(&self.players, pad, &around);
-        if calls {
-            self.world.police = Some(Police::called(from));
-            self.screen.keep_colors();
+        if let ([Some(first), Some(second)], None) = (&self.players, around.police) {
+            self.world.touch_each_other([first, second]);
         }
-        let player = &mut self.world.player;
-        if self.extra < EXTRA_LIVES && player.score >= life_points(self.extra) {
-            self.extra += 1;
-            player.gain_life();
-            self.orders.ask(noise::LIFE);
+        // What the players do shakes the picture in the same step. What the others do, in the next one.
+        let shaken = [&mut self.world.player, &mut self.world.mate]
+            .map(|player| core::mem::take(&mut player.shakes));
+        if shaken.contains(&true) && self.camera.start_shaking(true) {
+            self.orders.ask(noise::CRASH);
+            self.camera.shake();
+            around.camera = self.camera.pixels();
         }
-        self.score = player.score;
+        let rules = [0, 1].map(|seat| {
+            self.players[seat].as_ref().filter(|_| stays[seat] && around.police.is_none())
+        });
+        self.world.end_players(rules, &around);
+        self.scores = [self.world.player.score, self.world.mate.score];
         Ok(())
     }
 
@@ -503,13 +622,18 @@ impl Game {
             police: self.world.police,
             alone: start,
         };
-        self.world.move_enemies(&self.players, &self.enemies, &around);
-        const SHAKES: u8 = 8;
-        if core::mem::take(&mut self.world.stage.shaken) && self.camera.shakes == 0 {
-            self.camera.shakes = SHAKES;
+        self.world.move_enemies(&self.enemies, &around);
+        self.camera.start_shaking(core::mem::take(&mut self.world.stage.shaken));
+        if let Some(police) = &mut self.world.police
+            && core::mem::take(&mut police.quakes)
+        {
+            self.camera.shakes = QUAKE;
         }
-        let x = whole(self.world.player.place[0]);
-        self.seen = x.wrapping_sub(self.camera.pixels()[0]).wrapping_add(ORIGIN) as u16;
+        let left = self.camera.pixels()[0];
+        self.seen = [&self.world.player, &self.world.mate].map(|player| {
+            let x = whole(player.place[0]).wrapping_sub(left).wrapping_add(ORIGIN) as u16;
+            player.here.then_some(x)
+        });
         Ok(())
     }
 
@@ -536,23 +660,23 @@ impl Game {
     /// Gives everything to the video chip.
     fn show(&mut self, moment: Moment) -> Result<(), DataError> {
         self.screen.move_planes(&self.camera);
-        self.screen.write_bar(&self.rom, &self.world.player, self.score, self.seen_time);
-        if let Some((_, energy)) = self.boss {
-            self.screen.write_boss(&self.rom, energy)?;
-        }
-        let number = self.players.number();
+        let players = [&self.world.player, &self.world.mate];
+        self.screen.write_bar(&self.rom, players, self.scores, self.seen_time);
+        let energies = self.bosses.map(|boss| boss.map(|(_, energy)| energy));
+        self.screen.write_bosses(&self.rom, energies)?;
         let letters = match moment {
             Moment::Coming(_) => self.screen.letters[0].clone(),
             Moment::Late(_) => self.screen.letters[1].clone(),
             _ => Vec::new(),
         };
         let Self { rom, enemies, world, camera, .. } = self;
-        self.screen.put_sprites(rom, enemies, &letters, world, number, camera)
+        self.screen.put_sprites(rom, enemies, &letters, world, camera)
     }
 
-    /// Whether the player has come from above and is still in the air.
+    /// Whether a player has come from above and is still in the air.
     pub fn is_coming_in(&self) -> bool {
-        self.world.player.returning && self.world.player.state == State::Fall
+        let coming = |player: &Fighter| player.returning && player.state == State::Fall;
+        [&self.world.player, &self.world.mate].into_iter().any(coming)
     }
 }
 

@@ -17,7 +17,9 @@ use crate::{
 pub const KIND: u8 = 0x30;
 /// Its arms, in front of it and of the player.
 pub const ARMS: u8 = 0x31;
-/// The animations of both.
+/// Nobody: what waits until both of them have died, when there are two.
+pub const PAIR: u8 = 0x39;
+/// The animations of the first two.
 pub(super) const ANIMATIONS: u32 = 0x3_4B94;
 
 /// Energy and strength, by level.
@@ -31,6 +33,8 @@ const HELD_AT: u32 = 0x3_5060;
 const TURNED: u16 = 0x2343;
 const HOLDING: u16 = 0x23FE;
 
+/// Places where the program looks for them.
+const PLACES: usize = 32;
 /// Places in the table of animations. The first two and the next three are of the arms.
 const ARMS_REST: u8 = 0;
 const ARMS_OUT: [u8; 2] = [0xE, 0xC];
@@ -56,16 +60,22 @@ const POINTS: u8 = 10;
 /// What only it remembers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Memory {
-    /// The arms.
+    /// The arms. For [`PAIR`], the one that made it.
     pub arms: Option<Slot>,
+    /// For [`PAIR`], the other one.
+    pub other: Option<Slot>,
+    /// It has died, and [`PAIR`] can take it away. For that one, bits of those that have no energy.
+    pub gone: u8,
     /// Steps, or how many times it has moved the player.
     pub count: u8,
     /// To which side, or how much, by what it does.
     pub way: i16,
     /// How the speed changes in the air, along and up. The first one is also how much it shakes.
     pub pull: [i32; 2],
-    /// The police is here.
-    pub warned: bool,
+    /// The police is here, and whether the second player called it.
+    pub warned: Option<bool>,
+    /// The police called by the second player killed it, or by the first one.
+    pub burnt: Option<bool>,
     /// It has let the player go.
     pub let_go: bool,
 }
@@ -122,30 +132,37 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
             (0xF, Choke),
         ],
         ARMS => &[(0, Appear), (1, Carried), (2, Hit), (3, Reach), (4, Grip)],
+        PAIR => &[(0, Appear), (1, Carried)],
         _ => &[],
     }
 }
 
 /// Whether a kind is one of these.
 pub fn is_here(kind: u8) -> bool {
-    matches!(kind, KIND | ARMS)
+    matches!(kind, KIND | ARMS | PAIR)
 }
 
 impl Enemy {
     pub(super) fn act_as_strongman(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
-        if core::mem::take(&mut scene.stage.knocked)
+        if !scene.player.here && !scene.mate.here {
+            self.set_animated(scene, false);
+            return true;
+        }
+        if scene.stage.knocks(0)
             && self.energy > 0
             && !matches!(self.doing, Doing::Fall | Doing::Held)
         {
             let other = |other: &Self| other.kind == KIND && other.doing != Doing::Fall;
-            scene.stage.knocked = scene.others.iter().take(32).flatten().any(other);
+            if scene.others.iter().take(PLACES).flatten().any(other) {
+                scene.stage.knocked |= 1;
+            }
             self.fly_off(scene);
-            self.be_burnt(scene, false);
-        } else if scene.around.police.is_some() {
-            self.strong.warned = true;
+            self.be_burnt(scene, None);
+        } else if let Some(police) = scene.around.police {
+            self.strong.warned = Some(police.by_second);
             return true;
-        } else if core::mem::take(&mut self.strong.warned) {
-            self.be_burnt(scene, true);
+        } else if let Some(by_second) = self.strong.warned.take() {
+            self.be_burnt(scene, Some(by_second));
         }
         match self.doing {
             Doing::Arrive => self.begin_as_strongman(rules, scene),
@@ -187,10 +204,13 @@ impl Enemy {
     }
 
     /// What the police does to it when it goes away. The program does most of it too when a player comes back.
-    fn be_burnt(&mut self, scene: &mut Scene, hurts: bool) {
+    fn be_burnt(&mut self, scene: &mut Scene, by_second: Option<bool>) {
         const DAMAGE: i16 = 10;
-        if hurts {
+        if by_second.is_some() {
             self.energy -= DAMAGE;
+            if self.energy <= 0 {
+                self.strong.burnt = by_second;
+            }
         }
         if self.doing == Doing::Grip {
             scene.player.let_go = true;
@@ -209,6 +229,32 @@ impl Enemy {
     fn ends(&mut self) -> bool {
         self.timer = self.timer.wrapping_sub(1);
         self.timer == 0
+    }
+
+    /// Looks for the nearest player from now on. The second one, if both are as far.
+    fn choose_as_strong(&mut self, scene: &mut Scene) {
+        let [first, second] = [0, 1].map(|seat| {
+            let player = scene.see_fighter(seat);
+            (player.here, (player.place[X] - self.place[X]).abs())
+        });
+        self.target = u8::from(second.0 && (!first.0 || second.1 <= first.1));
+        scene.turn_to(self.target);
+    }
+
+    /// What touches it. A player who does it is the one it looks for from now on.
+    fn is_touched_by(&mut self, rules: &Rules, scene: &mut Scene) -> Touch {
+        let touch = self.touch(rules, scene);
+        if let (true, Some(Who::Player(seat))) = (touch != Touch::None, self.toucher) {
+            self.target = seat;
+            scene.turn_to(seat);
+        }
+        touch
+    }
+
+    /// The points go to who has killed it.
+    fn give_points(&mut self, rules: &Rules, scene: &mut Scene) {
+        let seat = self.strong.burnt.take().map_or(self.target, u8::from);
+        rules.things.reward(POINTS, scene.fighter(Some(Who::Player(seat))));
     }
 
     fn arms<'a>(&self, scene: &'a mut Scene) -> Option<&'a mut Self> {
@@ -330,7 +376,7 @@ impl Enemy {
     /// What touches it. Says whether something did, and then it does not go on.
     fn is_met(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
         const PEPPER: u8 = thing::kind::PEPPER;
-        match self.touch(rules, scene) {
+        match self.is_touched_by(rules, scene) {
             Touch::None => return false,
             Touch::Hits => match self.doing {
                 Doing::Retreat => {
@@ -386,15 +432,21 @@ impl Enemy {
     }
 
     fn begin_as_strongman(&mut self, rules: &Rules, scene: &mut Scene) {
-        /// The program looks for a place from the first one on.
-        const PLACES: usize = 32;
-        scene.stage.knocked = false;
+        scene.stage.knocks(0);
         self.stays = true;
         let slot = thing::free(scene.others, Some(scene.index), 0..PLACES).unwrap_or(PLACES);
         let mut arms = Self::new(ARMS, Doing::Appear);
         (arms.no_shadow, arms.in_front) = (true, self.in_front);
         scene.others[slot] = Some(arms);
         self.strong.arms = Some(slot as Slot);
+        if self.distances != 0 && self.behavior & 1 == 0 {
+            // The second one of two brings who waits for both.
+            let mut pair = Self::new(PAIR, Doing::Appear);
+            pair.strong.arms = Some(scene.index);
+            if let Some(slot) = thing::free(scene.others, Some(scene.index), 0..PLACES) {
+                scene.others[slot] = Some(pair);
+            }
+        }
         let [energy, strength] = rules.strongman.values[usize::from(scene.stage.level.min(3))];
         (self.energy, self.strength) = (energy.into(), strength);
         if self.behavior & 0xF != 0 {
@@ -404,6 +456,7 @@ impl Enemy {
             scene.stage.named = true;
         }
         self.turn_to(Doing::Approach);
+        self.choose_as_strong(scene);
         self.stand_as_strongman(rules, scene);
     }
 
@@ -464,6 +517,7 @@ impl Enemy {
         }
         if !self.is_seen() || self.ends() {
             self.set_animated(scene, false);
+            self.choose_as_strong(scene);
             self.turn_to(Doing::Pause);
             self.timer = 4;
             return;
@@ -538,11 +592,63 @@ impl Enemy {
         self.advance_all();
     }
 
-    /// The round is over when it has no energy.
+    /// The round is over when it has no energy, and the other one neither.
     fn end_all(&self, scene: &mut Scene) {
-        if self.behavior & 1 == 0 {
+        if self.behavior & 1 != 0 {
+            return;
+        }
+        match Self::pair(scene) {
+            Some(pair) => pair.strong.gone |= 1 << (self.distances & 1),
+            None => scene.end_fight(),
+        }
+    }
+
+    /// Who waits for both, if they are two.
+    fn pair<'a>(scene: &'a mut Scene) -> Option<&'a mut Self> {
+        scene.others.iter_mut().take(PLACES).flatten().find(|other| other.kind == PAIR)
+    }
+
+    /// Whether the other one of two is still alive.
+    fn is_other_alive(scene: &mut Scene) -> bool {
+        let alive = |other: &Self| other.kind == KIND && other.doing != Doing::Die;
+        Self::pair(scene).is_some() && scene.others.iter().take(PLACES).flatten().any(alive)
+    }
+
+    /// What waits for both of them. Says whether it is still there.
+    pub(super) fn act_as_pair(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        const BOTH: u8 = 3;
+        if self.doing == Doing::Appear {
+            (self.visible, self.stays, self.doing) = (false, true, Doing::Carried);
+            let is_one = |other: &Option<Self>| other.is_some_and(|other| other.kind == KIND);
+            self.strong.other = scene.others.iter().position(is_one).map(|slot| slot as Slot);
+            self.behavior = self
+                .strong
+                .arms
+                .and_then(|slot| scene.others[usize::from(slot)])
+                .map_or(0, |maker| maker.behavior);
+        }
+        if self.strong.gone == BOTH {
+            self.strong.gone = 0;
             scene.end_fight();
         }
+        for (bit, slot) in [(1, self.strong.arms), (2, self.strong.other)] {
+            let Some(slot) = slot.map(usize::from) else { continue };
+            let Some(dead) = scene.others[slot].filter(|it| it.strong.gone != 0) else { continue };
+            self.strong.count += bit;
+            if let Some(arms) = dead.strong.arms {
+                scene.others[usize::from(arms)] = None;
+            }
+            scene.others[slot] = None;
+        }
+        if self.strong.count != BOTH {
+            return true;
+        }
+        if self.behavior != 0 {
+            scene.stage.lose(&rules.looks, scene.around.ground.round, PAIR, 0);
+            return false;
+        }
+        scene.stage.ends = true;
+        true
     }
 
     fn charge_as_strongman(&mut self, rules: &Rules, scene: &mut Scene) {
@@ -687,7 +793,7 @@ impl Enemy {
 
     /// Goes to where the player has it.
     fn follow_player_hands(&mut self, rules: &Rules, scene: &Scene, how: usize) {
-        let held_at = &rules.strongman.held_at[usize::from(scene.number).min(2)][how];
+        let held_at = &rules.strongman.held_at[usize::from(scene.player.number).min(2)][how];
         let [along, up] = held_at[usize::from(scene.player.frame).min(3)];
         let along = if self.strong.way < 0 { -along } else { along };
         shift(&mut self.place[X], along);
@@ -696,7 +802,7 @@ impl Enemy {
 
     fn go_to_toucher(&mut self, scene: &Scene) {
         match self.toucher {
-            Some(Who::Player) => self.place = scene.player.place,
+            Some(Who::Player(_)) => self.place = scene.player.place,
             Some(Who::Other(slot)) => {
                 if let Some(other) = &scene.others[usize::from(slot)] {
                     self.place = other.place;
@@ -811,7 +917,7 @@ impl Enemy {
 
     fn toucher_looks_left(&self, scene: &Scene) -> bool {
         match self.toucher {
-            Some(Who::Player) => scene.player.animation & 2 != 0,
+            Some(Who::Player(_)) => scene.player.animation & 2 != 0,
             Some(Who::Other(slot)) => {
                 scene.others[usize::from(slot)].is_some_and(|other| other.left())
             }
@@ -830,7 +936,7 @@ impl Enemy {
                 self.struck |= struck::LET_GO;
                 return self.turn_to(Doing::Retreat);
             }
-            if self.touch(rules, scene) == Touch::Hits {
+            if self.is_touched_by(rules, scene) == Touch::Hits {
                 (scene.player.contact, scene.player.message) = (Contact::Hit, 2);
                 return self.turn_to(Doing::Grip);
             }
@@ -862,10 +968,10 @@ impl Enemy {
         const HIDDEN: u8 = 0x28;
         match self.part {
             0 => {
-                scene.stage.beaten |= self.behavior & 1 == 0;
+                scene.stage.beaten |= self.behavior & 1 == 0 && !Self::is_other_alive(scene);
                 if self.behavior & 0xF != 0 {
                     (self.timer, self.part) = (0x50, 4);
-                    rules.things.reward(POINTS, scene.player);
+                    self.give_points(rules, scene);
                 } else {
                     (self.timer, self.part) = (0x14, 1);
                     self.get_up(rules, scene);
@@ -895,7 +1001,7 @@ impl Enemy {
                 if self.ends() {
                     self.place[HEIGHT] = FLOOR;
                     (self.timer, self.part) = (0x50, 4);
-                    rules.things.reward(POINTS, scene.player);
+                    self.give_points(rules, scene);
                 } else {
                     let height = whole(self.place[HEIGHT]) + self.strong.way;
                     set_whole(&mut self.place[HEIGHT], height);
@@ -918,6 +1024,11 @@ impl Enemy {
                 }
             }
             _ => {
+                const LESSER: u8 = 2;
+                if self.color >> 4 != LESSER && Self::pair(scene).is_some() {
+                    self.strong.gone = 1;
+                    return true;
+                }
                 if let Some(arms) = self.strong.arms {
                     scene.others[usize::from(arms)] = None;
                 }
@@ -961,7 +1072,7 @@ impl Enemy {
             0 => {
                 self.animated = false;
                 self.hide_arms(scene);
-                let right = (scene.player.animation & 2 != 0) == (scene.number == 2);
+                let right = (scene.player.animation & 2 != 0) == (scene.player.number == 2);
                 self.strong.way = if right { 1 } else { -1 };
                 self.attributes = TURNED;
                 self.show(rules, THROWN[usize::from(right)]);
@@ -1045,6 +1156,7 @@ impl Enemy {
                 if self.ends() {
                     self.strong.way -= 1;
                     if self.strong.way <= 0 {
+                        self.choose_as_strong(scene);
                         self.stand_as_strongman(rules, scene);
                         self.head_to_target(scene);
                         self.turn_to(Doing::Pause);
@@ -1172,7 +1284,8 @@ pub(super) mod tests {
         let this = man(&mut street);
         (this.doing, this.part) = (Doing::Grip, 0);
         let player = &mut street.world.player;
-        (player.state, player.held, player.other) = (State::Caught, Some(0), Some(0));
+        (player.state, player.held, player.other) =
+            (State::Caught, Some(Who::Other(0)), Some(Who::Other(0)));
         assert!(street.until(|world| world.player.state == State::Tossed));
         assert!(street.until(|world| world.player.state == FLIES));
         let player = &street.world.player;
@@ -1202,7 +1315,7 @@ pub(super) mod tests {
             street.step(NOTHING);
         }
         let this = *man(&mut street);
-        assert_eq!((this.place, this.energy, this.strong.warned), (place, 0x20, true));
+        assert_eq!((this.place, this.energy, this.strong.warned), (place, 0x20, Some(false)));
         street.world.police = None;
         street.step(NOTHING);
         assert_eq!((man(&mut street).energy, street.doing(0)), (0x16, Some(Doing::Fall)));
@@ -1213,9 +1326,9 @@ pub(super) mod tests {
     #[test]
     fn it_falls_when_a_player_comes_back() {
         let mut street = street(380, 0x20);
-        street.world.stage.knocked = true;
+        street.world.stage.knocked = 3;
         street.step(NOTHING);
-        assert_eq!((street.doing(0), street.world.stage.knocked), (Some(Doing::Fall), false));
+        assert_eq!((street.doing(0), street.world.stage.knocked), (Some(Doing::Fall), 2));
         assert_eq!(man(&mut street).energy, 0x20);
     }
 
@@ -1238,12 +1351,12 @@ pub(super) mod tests {
         let held = |message| {
             let mut street = street(230, 0x20);
             let this = man(&mut street);
-            (this.doing, this.toucher) = (Doing::Held, Some(Who::Player));
+            (this.doing, this.toucher) = (Doing::Held, Some(Who::Player(0)));
             let ground = crate::ground::Ground::flat(crate::ground::Floor::Still, 160);
             for _ in 0..2 {
                 street.world.player.message = message;
                 let around = crate::player::tests::around(&ground);
-                street.world.act(0, &crate::player::tests::rules(0), &street.rules, &around);
+                street.world.act(0, &street.rules, &around);
             }
             (man(&mut street).doing, man(&mut street).part)
         };
@@ -1261,11 +1374,30 @@ pub(super) mod tests {
     fn thrown_it_reaches_the_floor_and_gets_up() {
         let mut street = street(230, 0x20);
         let this = man(&mut street);
-        (this.doing, this.part, this.toucher) = (Doing::Rolled, 0, Some(Who::Player));
+        (this.doing, this.part, this.toucher) = (Doing::Rolled, 0, Some(Who::Player(0)));
         street.step(NOTHING);
         assert!(street.world.thrown.contains(&Some(0)));
         assert!(street.until(|world| world.others[0].unwrap().place[HEIGHT] < FLOOR));
         assert!(street.until(|world| world.others[0].unwrap().doing == Doing::Sprawl));
         assert_eq!((man(&mut street).energy, street.world.thrown), (0x1C, [None; 5]));
+    }
+
+    #[test]
+    fn two_have_to_die_for_the_round_to_end() {
+        let mut street = street(380, 0x20);
+        let place = man(&mut street).place;
+        street.world.others[5] = Some(Enemy { place, ..Enemy::new(KIND, Doing::Arrive) });
+        let mut pair = Enemy::new(PAIR, Doing::Appear);
+        pair.strong.arms = Some(5);
+        street.world.others[6] = Some(pair);
+        street.step(NOTHING);
+        let is_there = |street: &Street, slot: usize| street.world.others[slot].is_some();
+        for (slot, ends) in [(5, false), (0, true)] {
+            street.world.others[slot].as_mut().unwrap().strong.gone = 1;
+            street.step(NOTHING);
+            street.step(NOTHING);
+            assert!(!is_there(&street, slot) && is_there(&street, 6));
+            assert_eq!(street.world.stage.ends, ends);
+        }
     }
 }

@@ -37,6 +37,7 @@ impl Enemy {
     pub(super) fn run_past(&mut self, rules: &Rules, scene: &mut Scene) {
         const PACE: u16 = 0x500;
         if self.first(0) {
+            self.choose_target(scene);
             if !core::mem::replace(&mut self.armed, true)
                 && !self.take_weapon(thing::kind::KNIFE, scene)
             {
@@ -52,7 +53,7 @@ impl Enemy {
         }
         match self.is_touched(rules, scene) {
             None => return,
-            Some(true) => scene.player.message = 1,
+            Some(true) => scene.fighter(self.toucher).message = 1,
             Some(false) => {}
         }
         if !self.has_done(1) {
@@ -76,6 +77,7 @@ impl Enemy {
     pub(super) fn come_armed(&mut self, rules: &Rules, scene: &mut Scene) {
         let knife = self.kind == kind::KNIFER;
         if self.first(0) {
+            self.choose_target(scene);
             self.animated = true;
             self.begin_to_player(rules, self.walking(), scene.player);
             self.left_steps = 1;

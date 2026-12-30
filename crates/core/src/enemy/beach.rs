@@ -276,7 +276,7 @@ impl Enemy {
                         Some(Who::Other(slot)) => {
                             scene.others[usize::from(slot)].is_some_and(|by| by.left())
                         }
-                        _ => scene.player.animation & 2 != 0,
+                        who => scene.fighter(who).animation & 2 != 0,
                     };
                     let mut place = self.place.map(|at| i32::from(whole(at)) << 16);
                     set_whole(&mut place[HEIGHT], whole(self.place[HEIGHT]) - TOP);

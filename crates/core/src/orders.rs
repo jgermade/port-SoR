@@ -73,6 +73,10 @@ pub mod noise {
     pub const SHOT_FALLS: u8 = 0xAA;
     /// See [`SHOT`].
     pub const FIRE: u8 = 0xAD;
+    /// The rockets go.
+    pub const ROCKET: u8 = 0xCD;
+    /// They come down.
+    pub const ROCKETS_COME: u8 = 0xAC;
     /// The music goes away before the end of the round, and then this one comes.
     pub const HUSH: u8 = 0xE0;
     /// See [`HUSH`].

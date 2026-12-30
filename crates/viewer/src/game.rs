@@ -2,11 +2,12 @@
 
 use crate::{
     compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, Scene, word},
-    simulate::{decimal, read, read_other, score},
+    progress::TWO,
+    simulate::{HERE, decimal, read, read_other, score},
 };
 use port_sor_core::{
     enemy::Doing,
-    game::{Game, Moment, Setup},
+    game::{Game, Moment, Setup, Start},
     orders::{Orders, noise},
     palette::rgb,
     player::Pad,
@@ -33,8 +34,8 @@ const EXTRA: usize = 0xFF26;
 const WAVE: usize = 0xFB1B;
 const CAMERA: [usize; 2] = [0xE002, 0xE00E];
 const TIME: [usize; 2] = [0xFB01, 0xFB59];
-/// Where the buttons of this step are.
-const PAD: usize = PLAYER + 0x54;
+/// Where the buttons of this step are, for each player.
+const PADS: [usize; 2] = [PLAYER + 0x54, PLAYER + 0xD4];
 /// Sounds that `play.py` has noted, if it was asked to: how many, and the last ones, with the number, who asked and from
 /// where.
 const ORDERS: usize = 0xFD00;
@@ -44,8 +45,8 @@ const OF_STREETS: [u8; 2] = [0xC3, 0xCC];
 /// The scene that counts the points of a round, and the pictures that are black before it.
 const COUNTING: u8 = 0x1A;
 const BLACK: u8 = 0x18;
-/// The buttons that are down in any scene.
-const HELD: usize = 0xFC04;
+/// The buttons of each player that are down in any scene.
+const HELD: [usize; 2] = [0xFC04, 0xFC08];
 /// The points that the round gives.
 const POINTS: usize = 0xFC3C;
 /// How many differences are told.
@@ -54,14 +55,20 @@ const TOLD: u32 = 12;
 fn begin(rom: &Rom, ram: &[u8]) -> Result<Game, Box<dyn Error>> {
     let setup = Setup {
         round: word(ram, ROUND),
-        player: ram[PLAYER + 0x50],
         level: ram[LEVEL + 1],
-        lives: ram[LIVES],
         random: u32::from(word(ram, RANDOM)) << 16 | u32::from(word(ram, RANDOM + 2)),
         steps: word(ram, COUNT),
-        score: score(ram),
-        calls: ram[LIVES + 1],
-        extra: ram[EXTRA],
+        players: [0, 1].map(|seat| {
+            (ram[HERE] >> seat & 1 != 0).then(|| Start {
+                player: ram[PLAYER + 0x80 * seat + 0x50],
+                lives: ram[LIVES + 3 * seat],
+                score: score(ram, seat),
+                calls: ram[LIVES + 3 * seat + 1],
+                extra: ram[EXTRA + seat],
+            })
+        }),
+        gone: [0, 1]
+            .map(|seat| (ram[TWO] == 3 && ram[HERE] >> seat & 1 == 0).then(|| score(ram, seat))),
     };
     println!("{setup:x?}");
     Ok(Game::new(rom.clone(), setup)?)
@@ -113,8 +120,13 @@ fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<
     if game.round() == 2 {
         tell("the waves".into(), game.world.stage.wave.to_string(), ram[WAVE].to_string());
     }
-    if let Ok(player) = read(ram) {
-        tell("the player".into(), format!("{:x?}", game.world.player), format!("{player:x?}"));
+    for seat in 0..2 {
+        let ours = game.world.fighter(seat);
+        if let Ok(player) = read(ram, seat) {
+            tell(format!("player {seat}"), format!("{ours:x?}"), format!("{player:x?}"));
+        } else if ram[PLAYER + 0x80 * seat] != 1 {
+            tell(format!("player {seat} is here"), ours.here.to_string(), false.to_string());
+        }
     }
     for index in 0..OBJECTS {
         let theirs = read_other(ram, index);
@@ -237,16 +249,16 @@ fn follow_count(
         if ours.steps == count && !matches!(ours.moment, Moment::Counting(all) if all.is_black()) {
             break;
         }
-        ours.step(Pad { held: ram[HELD], pressed: 0 })?;
+        ours.step(HELD.map(|at| Pad { held: ram[at], pressed: 0 }))?;
         noted(&ours.orders).iter().for_each(|number| heard.ask(number));
     }
     let left = match ours.moment {
         Moment::Counting(count) => count.left,
         _ => [0; 3],
     };
-    let mine = (ours.world.player.score, ours.time.0, left);
+    let mine = ([0, 1].map(|seat| ours.world.fighter(seat).score), ours.time.0, left);
     let theirs = (
-        score(ram),
+        [0, 1].map(|seat| score(ram, seat)),
         ram[TIME[0]],
         std::array::from_fn(|i| decimal(&ram[POINTS + 4 * i..POINTS + 4 * i + 4])),
     );
@@ -272,7 +284,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
     let mut file = BufReader::new(File::open(path)?);
     let mut ram = vec![0; RAM];
     let mut game: Option<Game> = None;
-    let mut pad = Pad::default();
+    let mut pads = [Pad::default(); 2];
     // The step in which the players have acted.
     let mut acted = None;
     let mut played = 0;
@@ -305,7 +317,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         if ram[DONE] != 1 {
             // Sometimes the recording has a step before the players act, and not after that.
             if acted != Some(count) {
-                pad = Pad { held: ram[PAD], pressed: ram[PAD + 1] };
+                pads = PADS.map(|at| Pad { held: ram[at], pressed: ram[at + 1] });
             }
             if ram[DONE] == PLAYERS_DONE {
                 acted = Some(count);
@@ -323,9 +335,14 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
             continue;
         };
         let mut heard = Orders::default();
-        while ours.steps != count {
-            ours.step(pad)?;
+        while ours.steps != count && ours.moment != Moment::Over {
+            ours.step(pads)?;
             noted(&ours.orders).iter().for_each(|number| heard.ask(number));
+        }
+        if ours.moment == Moment::Over {
+            // The original goes on for some steps with nobody.
+            println!("nobody has lives left at step {count}");
+            break;
         }
         pictures.compare(played - 1, ours)?;
         let mut all = differences(ours, &ram, &mut missing);

@@ -21,13 +21,15 @@ impl Enemy {
             self.go(Doing::Gloat);
             return true;
         }
-        let message = scene.player.message;
+        let messages = [0, 1].map(|seat| scene.see_fighter(seat).message);
         match self.is_touched(rules, scene) {
             None => return true,
             Some(false) => return false,
             Some(true) => {}
         }
-        let player = &mut *scene.player;
+        let toucher = self.toucher;
+        let message = messages[usize::from(toucher == Some(crate::enemy::Who::Player(1)))];
+        let player = scene.fighter(toucher);
         let far = whole(player.place[HEIGHT]).abs_diff(whole(self.place[HEIGHT]));
         if player.held.is_none() && far < SAME_HEIGHT {
             player.message = 2;
@@ -43,6 +45,7 @@ impl Enemy {
     pub(super) fn go_around(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.animated = true;
+            self.choose_target(scene);
             self.begin_to_player(rules, STAND, scene.player);
             (self.left_steps, self.pace, self.timer) = (1, 0x200, 96);
         }
@@ -152,6 +155,7 @@ impl Enemy {
     pub(super) fn throw(&mut self, rules: &Rules, scene: &mut Scene) {
         const FAR: i16 = 48;
         const LAST: u8 = 3;
+        scene.turn_to_who(self.toucher);
         let player = &mut *scene.player;
         if self.first(0) {
             self.struck &= !struck::ALONE;
@@ -193,7 +197,7 @@ impl Enemy {
         if !self.has_done(2) {
             match self.is_touched(rules, scene) {
                 None => return,
-                Some(true) => scene.player.message = 1,
+                Some(true) => scene.fighter(self.toucher).message = 1,
                 Some(false) => {}
             }
             if self.animated {

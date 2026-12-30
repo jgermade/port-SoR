@@ -30,12 +30,15 @@ const LYING: u8 = 3;
 pub const CAR: u8 = 0x05;
 /// See [`CAR`].
 pub const FIRE: u8 = 0x0E;
-pub(crate) const ANIMATIONS: [(u8, u32); 2] = [(CAR, 0x7_0A78), (FIRE, 0x1_E78C)];
+/// The rockets that come instead of the fire when the second player calls.
+pub const ROCKETS: u8 = 0x0D;
+pub(crate) const ANIMATIONS: [(u8, u32); 3] =
+    [(CAR, 0x7_0A78), (FIRE, 0x1_E78C), (ROCKETS, 0x1_E2B2)];
 const ATTRIBUTES: [u16; 2] = [0x25C, 6];
 /// The colors of the car.
 pub(crate) const COLORS: u32 = 0x5A78;
-/// The lists of cells of the car, and of the shot and the fire.
-const CELLS: [u8; 2] = [0, 9];
+/// The lists of cells of the car, and of the shot and the fire, or of the rockets.
+const CELLS: [[u8; 2]; 2] = [[0, 9], [0, 10]];
 /// The first list of the cells of the enemies that were where the car goes. There are three for each kind.
 const ENEMY_CELLS: u8 = 12;
 /// The places of the objects of the scene.
@@ -62,6 +65,11 @@ const BURNS: u8 = 0xC;
 /// Where each flame is from the one before, and its animations.
 const PATH: [u32; 2] = [0x66B4, 0x66A5];
 const FLAME: u32 = 0x6720;
+/// Where the rockets come from, along and across the picture.
+const LAUNCHES: u32 = 0x64B2;
+const PLACES_OF_ROCKETS: usize = 16;
+/// How long the picture shakes with them.
+pub(crate) const QUAKE: u8 = 0x74;
 
 /// What the picture does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +90,8 @@ pub(crate) struct Tables {
     path: [[i8; 2]; FLAMES as usize + 1],
     /// The last one is negative.
     flame: [u8; 12],
+    /// Along and across the picture, for each rocket.
+    launches: [[i16; 2]; PLACES_OF_ROCKETS],
 }
 
 impl Tables {
@@ -90,7 +100,12 @@ impl Tables {
             rom.array::<{ FLAMES as usize + 1 }>(address).ok_or(DataError { address })
         });
         let (along, across) = (along?, across?);
+        let mut launches = [[0; 2]; PLACES_OF_ROCKETS];
+        for (address, value) in (LAUNCHES..).step_by(2).zip(launches.as_flattened_mut()) {
+            *value = rom.u16(address).ok_or(DataError { address })? as i16;
+        }
         Ok(Self {
+            launches,
             path: core::array::from_fn(|i| [along[i] as i8, across[i] as i8]),
             flame: rom.array(FLAME).ok_or(DataError { address: FLAME })?,
         })
@@ -114,6 +129,14 @@ pub struct Police {
     pub car: bool,
     /// The fire has been heard.
     pub heard: bool,
+    /// The second player has called.
+    pub by_second: bool,
+    /// With rockets, the picture shakes from now on.
+    pub quakes: bool,
+    /// With rockets, the steps until another enemy falls.
+    pub wait: u8,
+    /// With rockets, the first enemy that has not been looked at.
+    pub next: u8,
     /// In this step the car has its colors, or the street has its own again.
     pub colors: Option<Colors>,
 }
@@ -134,9 +157,39 @@ fn put(others: &mut [Option<Enemy>], place: Option<usize>, new: Enemy) -> Option
 }
 
 impl Police {
-    /// The players have called when the left side of the picture was at some place.
-    pub(crate) fn called(from: i32) -> Self {
-        Self { way: Way::Away, view: whole(from), from, ..Self::default() }
+    /// A player has called when the left side of the picture was at some place.
+    pub(crate) fn called(from: i32, by_second: bool) -> Self {
+        const FIRST_WAIT: u8 = 0x30;
+        Self {
+            by_second,
+            wait: FIRST_WAIT,
+            way: Way::Away,
+            view: whole(from),
+            from,
+            ..Self::default()
+        }
+    }
+
+    /// With rockets, the enemies fall one after another. Says whether there are more.
+    fn knock_next(&mut self, others: &mut [Option<Enemy>]) -> bool {
+        const PAUSE: u8 = 4;
+        if self.wait > 0 {
+            self.wait -= 1;
+            return true;
+        }
+        self.wait = PAUSE;
+        let enemies = others.iter_mut().zip(1..).take(ENEMIES).skip(self.next.into());
+        for (enemy, next) in enemies {
+            if let Some(enemy) = enemy
+                && enemy.visible
+                && enemy.is_common()
+            {
+                (enemy.doing, enemy.done, enemy.toucher) = (Doing::Down, 0, Some(Who::Player(1)));
+                self.next = next;
+                return true;
+            }
+        }
+        false
     }
 
     /// Moves the picture in a step, if it does not follow the player.
@@ -184,7 +237,7 @@ impl Police {
         }
         if now >= from {
             self.way = Way::Here;
-            let mut fire = Enemy::new(FIRE, Doing::Burn);
+            let mut fire = Enemy::new(if self.by_second { ROCKETS } else { FIRE }, Doing::Burn);
             set_whole(&mut fire.place[0], camera.pixels()[0]);
             put(others, thing::free(others, None, PLACES), fire);
         }
@@ -216,6 +269,9 @@ pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool 
     const GUNNER: u8 = 2;
     const FLASH: u8 = 3;
     const SMOKE: u8 = 4;
+    /// Steps until the rockets are far.
+    const LAUNCH: u8 = 0x3C;
+    let by_second = scene.police.is_some_and(|police| police.by_second);
     let round = scene.around.ground.round;
     let camera = scene.around.camera[0];
     // One more of them, where this one is.
@@ -232,6 +288,8 @@ pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool 
         0 => {
             let (state, animation) = match this.part {
                 WHEELS => (5, 4),
+                GUNNER if by_second => (6, 12),
+                FLASH if by_second => (11, 24),
                 GUNNER => (6, 8),
                 FLASH => (9, 16),
                 SMOKE => (10, 20),
@@ -241,7 +299,9 @@ pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool 
             this.done = state;
             if state == 1 {
                 this.visible = false;
-                CELLS.into_iter().for_each(|list| scene.stage.loader.want(list));
+                CELLS[usize::from(by_second)]
+                    .into_iter()
+                    .for_each(|list| scene.stage.loader.want(list));
             }
         }
         1 if scene.stage.loader.is_busy() => {}
@@ -301,8 +361,9 @@ pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool 
         7 => {
             if ends(&mut this.timer) {
                 (this.done, this.animated) = (8, true);
-                put(scene.others, first(scene.others, scene.index), more(this, FLASH, 6));
-                scene.orders.ask(noise::SHOT);
+                let flash = Enemy { second_timer: LAUNCH, ..more(this, FLASH, 6) };
+                put(scene.others, first(scene.others, scene.index), flash);
+                scene.orders.ask(if by_second { noise::ROCKET } else { noise::SHOT });
             }
         }
         8 => this.animated &= this.frame < 2,
@@ -311,6 +372,13 @@ pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool 
                 put(scene.others, first(scene.others, scene.index), more(this, SMOKE, 0x40));
             }
             return this.frame < 3;
+        }
+        11 if !ends(&mut this.second_timer) => {}
+        11 => {
+            if let Some(police) = scene.police {
+                police.way = Way::Back;
+            }
+            return false;
         }
         10 if this.frame >= 3 => {
             if let Some(police) = scene.police {
@@ -326,6 +394,9 @@ pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool 
 /// What the shot and the flames do. Says whether they are still there.
 pub(crate) fn burn(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool {
     const FALLS: u8 = 4;
+    if this.kind == ROCKETS {
+        return launch(this, rules, scene);
+    }
     let round = scene.around.ground.round;
     let Some(police) = scene.police else {
         // The two last ones end in the same step, and the first of them has ended the scene.
@@ -413,6 +484,74 @@ pub(crate) fn burn(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool {
     true
 }
 
+/// What the rockets do, and what sends them. Says whether they are still there.
+fn launch(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool {
+    const EXPLODES: u8 = 4;
+    const LAST: u8 = 0x30;
+    const FASTER: i32 = 0x8880;
+    let round = scene.around.ground.round;
+    let camera = scene.around.camera[0];
+    if let Some(police) = scene.police {
+        let x = whole(this.place[0]) + camera - police.view;
+        set_whole(&mut this.place[0], x);
+    }
+    match this.done {
+        0 => {
+            begins(this, rules, 0, 0, round);
+            this.timer = 40;
+            this.done = if this.part == 0 { 1 } else { 3 };
+            if this.part == 0 {
+                this.visible = false;
+                scene.orders.ask(noise::ROCKETS_COME);
+            }
+        }
+        1 => {
+            if !ends(&mut this.timer) {
+                return true;
+            }
+            this.timer = 2;
+            let Some(place) = thing::free(scene.others, Some(scene.index), PLACES) else {
+                return true;
+            };
+            let number = usize::from(this.second_timer) % PLACES_OF_ROCKETS;
+            let [along, across] = rules.police.launches[number];
+            let mut rocket = Enemy { part: 1, animated: true, ..Enemy::new(ROCKETS, Doing::Burn) };
+            set_whole(&mut rocket.speed[0], 8);
+            set_whole(&mut rocket.speed[2], 14);
+            set_whole(&mut rocket.place[1], across);
+            set_whole(&mut rocket.place[0], along + camera - 0x30);
+            scene.others[place] = Some(rocket);
+            this.second_timer += 1;
+            if this.second_timer >= LAST {
+                (this.done, this.timer) = (5, 56);
+            }
+        }
+        3 => {
+            this.speed[2] += FASTER;
+            advance(this);
+            let [x, depth, height] = this.place.map(whole);
+            let (floor, level) = scene.around.ground.at(x, depth, height);
+            if floor == Floor::Air || level == 0 {
+                return true;
+            }
+            if let Some(police) = scene.police {
+                police.quakes |= !core::mem::replace(&mut police.heard, true);
+                police.ends = true;
+            }
+            this.done = 4;
+            this.begin(rules, EXPLODES, false);
+        }
+        4 => return this.frame < 7,
+        _ => {
+            if ends(&mut this.timer) {
+                *scene.police = None;
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Another flame to a side. If there is no place, it tries again in the next step.
 fn spread(this: &mut Enemy, side: u8, rules: &Rules, scene: &mut Scene) {
     let Some(place) = thing::free(scene.others, Some(scene.index), PLACES) else {
@@ -447,9 +586,16 @@ pub(crate) fn call(others: &mut [Option<Enemy>]) {
 }
 
 /// What the object that waits does in a step. Says whether it is still there.
-pub(crate) fn act(this: &mut Enemy, police: Option<Police>, others: &mut [Option<Enemy>]) -> bool {
+pub(crate) fn act(this: &mut Enemy, scene: &mut Scene) -> bool {
     this.done |= 1;
     this.visible = false;
+    if let Some(police) = scene.police
+        && police.by_second
+    {
+        this.done |= 4;
+        return !police.ends || police.knock_next(scene.others);
+    }
+    let (police, others) = (scene.around.police, &mut *scene.others);
     let Some(police) = police.filter(|police| police.line != 0) else { return true };
     for enemy in others.iter_mut().take(ENEMIES).flatten() {
         let falls = enemy.animation & !2 == FALLING;
@@ -460,7 +606,7 @@ pub(crate) fn act(this: &mut Enemy, police: Option<Police>, others: &mut [Option
                 falls || whole(enemy.place[1]) <= police.line
             };
         if enemy.visible && enemy.doing != Doing::Foreign && enemy.is_common() && !safe {
-            (enemy.doing, enemy.done, enemy.toucher) = (Doing::Down, 0, Some(Who::Player));
+            (enemy.doing, enemy.done, enemy.toucher) = (Doing::Down, 0, Some(Who::Player(0)));
         }
     }
     !police.ends
@@ -474,7 +620,7 @@ mod tests {
         ground::Ground,
         player::{
             Around,
-            tests::{around, fighter, rules as player_rules},
+            tests::{around, fighter},
         },
         stage::Loader,
         world::World,
@@ -506,7 +652,7 @@ mod tests {
             *place = Some(*other);
         }
         call(&mut world.others);
-        world.police = Some(Police::called(from));
+        world.police = Some(Police::called(from, false));
         Street { world, camera, rules, heard: Vec::new(), most: 0 }
     }
 
@@ -521,7 +667,7 @@ mod tests {
             }
             let around =
                 Around { camera: self.camera.pixels(), police: *police, ..around(&ground) };
-            self.world.move_enemies(&player_rules(0), &self.rules, &around);
+            self.world.move_enemies(&self.rules, &around);
             // The cells are ready when the picture gets there. The car would be too far before that.
             if self.world.police.is_none_or(|police| police.view == self.camera.pixels()[0]) {
                 self.world.stage.loader = Loader::default();

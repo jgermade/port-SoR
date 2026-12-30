@@ -26,6 +26,7 @@ impl Enemy {
     pub(super) fn go_behind(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.animated = true;
+            self.choose_target(scene);
             self.begin_to_player(rules, STAND, scene.player);
             (self.pace, self.left_steps, self.timer) = (0x200, 1, 80);
         }
@@ -67,6 +68,7 @@ impl Enemy {
 
     pub(super) fn sneak(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
+            self.choose_target(scene);
             (self.steps, self.pace) = (3, 0x480);
         }
         if !self.is_behind(scene.player) {
@@ -75,13 +77,11 @@ impl Enemy {
         self.boxes[0] = HANDS;
         match self.is_touched(rules, scene) {
             None => {}
-            Some(true) if scene.player.held.is_some() || is_held(scene.player) => {
-                scene.player.message = 1;
-                self.go(Doing::Lurk);
-            }
             Some(true) => {
-                scene.player.message = 3;
-                self.go(Doing::Grip);
+                let player = scene.fighter(self.toucher);
+                let busy = player.held.is_some() || is_held(player);
+                player.message = if busy { 1 } else { 3 };
+                self.go(if busy { Doing::Lurk } else { Doing::Grip });
             }
             Some(false) => {
                 self.goal[1] = whole(scene.player.place[1]);
@@ -101,9 +101,10 @@ impl Enemy {
             self.animated = false;
             (self.speed[0], self.speed[1]) = (0, 0);
         }
+        scene.turn_to_who(self.toucher);
         let player = &mut *scene.player;
         let left = player.animation & 2 != 0;
-        let far = FAR[usize::from(scene.number)];
+        let far = FAR[usize::from(player.number)];
         self.animation = HOLDING | u8::from(left) << 1;
         self.frame = 0;
         let [x, depth, height] = self.place.map(whole);

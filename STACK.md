@@ -11,7 +11,7 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, nine kinds of enemies, the first three bosses and the weapons act, the program of rounds 1 to 6, the sound, rounds 1 to 3 in a web page, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, nine kinds of enemies, the first three bosses and the weapons act, the program of rounds 1 to 6, the sound, rounds 1 to 3 in a web page, for one player or two, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
@@ -74,7 +74,8 @@ The enemies `$25` and `$26` seldom do some things. `BEHAVIOR=0x10` with `ENEMY=0
 45 steps in all of them.
 
 In six of the games a player goes alone against the enemies of the round, and there the camera and the program of the round are compared too.
-`BOT=SEED tools/refemu/play.py` records one of these games.
+`BOT=SEED tools/refemu/play.py` records one of these games. In three more, two players go together through rounds 1 to 3, and our
+game has nothing but their buttons.
 
 A recording can be followed with nothing but its buttons, from the start of its round, and with its pictures. It has to
 end without an error:

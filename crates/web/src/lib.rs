@@ -29,7 +29,7 @@ pub struct Player {
     rom: Option<&'static Rom>,
     game: Option<Game>,
     sound: Option<Sound<'static>>,
-    held: u8,
+    held: [u8; 2],
 }
 
 impl Player {
@@ -51,7 +51,7 @@ impl Player {
     /// Begins a round.
     pub fn start(&mut self, setup: Setup) -> bool {
         let Some(rom) = self.rom else { return false };
-        self.held = 0;
+        self.held = [0; 2];
         let game = Game::new(rom.clone(), setup).and_then(|game| Ok((game, Sound::new(rom)?)));
         match game {
             Ok((game, sound)) => {
@@ -69,19 +69,20 @@ impl Player {
         false
     }
 
-    /// A step with these buttons down. Says for how many pictures it stays, or 0 when it is over.
-    pub fn step(&mut self, held: u8) -> u8 {
+    /// A step with these buttons of each player down. Says for how many pictures it stays, or 0 when it is over.
+    pub fn step(&mut self, held: [u8; 2]) -> u8 {
         let Some(game) = &mut self.game else { return 0 };
-        let pressed = held & !self.held;
-        self.held = held;
-        let mut pad = Pad { held, pressed };
+        let before = std::mem::replace(&mut self.held, held);
+        let mut pads = [0, 1].map(|i| Pad { held: held[i], pressed: held[i] & !before[i] });
         // The page keeps START for the pause, so any other button skips the count of the points.
-        if matches!(game.moment, Moment::Counting(_))
-            && pressed & (button::A | button::B | button::C) != 0
-        {
-            pad.held |= button::START;
+        for pad in &mut pads {
+            if matches!(game.moment, Moment::Counting(_))
+                && pad.pressed & (button::A | button::B | button::C) != 0
+            {
+                pad.held |= button::START;
+            }
         }
-        if let Err(error) = game.step(pad) {
+        if let Err(error) = game.step(pads) {
             self.fail(error.to_string());
             return 0;
         }
@@ -147,18 +148,15 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use port_sor_core::count::Count;
+    use port_sor_core::{count::Count, game::Start};
 
     const SETUP: Setup = Setup {
         round: 0,
-        player: 0,
         level: 1,
-        lives: 3,
         random: 0,
         steps: 0,
-        score: 0,
-        calls: 1,
-        extra: 0,
+        players: [Some(Start { player: 0, lives: 3, score: 0, calls: 1, extra: 0 }), None],
+        gone: [None; 2],
     };
 
     #[test]
@@ -167,7 +165,7 @@ mod tests {
         assert!(!player.load());
         assert!(!player.message.is_empty());
         assert!(!player.start(SETUP));
-        assert_eq!(player.step(0), 0);
+        assert_eq!(player.step([0; 2]), 0);
         player.play();
         assert!(player.samples.is_empty() && player.picture.is_empty());
     }
@@ -192,7 +190,7 @@ mod tests {
             {
                 pictures += 1;
                 let held = if pictures > 200 && round != 1 { button::B } else { 0 };
-                let stays = player.step(held);
+                let stays = player.step([held, 0]);
                 assert_eq!(stays, u8::from(player.game.is_some()));
             }
             assert_eq!(pictures > 600, round == 1, "{pictures}");
@@ -201,6 +199,6 @@ mod tests {
             }
         }
         assert!(player.game.is_none() && !player.message.is_empty());
-        assert_eq!(player.step(0), 0);
+        assert_eq!(player.step([0; 2]), 0);
     }
 }

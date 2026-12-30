@@ -1,7 +1,7 @@
 //! What a player does in each step of the first game.
 //!
-//! Nothing with a second player is here yet. In the program the player is an object of
-//! 128 bytes, updated at `$001C44`.
+//! In the program each one is an object of 128 bytes, updated at `$001C44`. What one does to the other when they touch
+//! is at `$004478`. The duel between both at the end of the game is not here.
 
 use crate::{
     DataError,
@@ -45,12 +45,16 @@ const DAMAGE: u32 = 0x423C;
 const OVER: u32 = 0x4C3E;
 /// The same, over the one of the end of the first round.
 const OVER_BOSS: u32 = 0x4B6E;
+/// The same, over the other player, by animation from [`OVER_FROM`] on.
+const OVER_MATE: u32 = 0x4884;
+const OVER_FROM: u8 = 0x70;
+const OVERS: usize = 15;
 const OVER_CLAWED: u32 = 0x4BAA;
 const OVER_STRONGMAN: u32 = 0x4BE6;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
-const STATES: u8 = 0x8E;
+const STATES: u8 = 0x96;
 /// All places of animations are below.
 const PLACES: u8 = 0xA0;
 /// The most energy that a player has.
@@ -212,12 +216,24 @@ pub enum State {
     VaultBack = 0x80,
     /// An enemy throws them.
     Thrown = 0x82,
+    /// The other player throws them backwards: in the air.
+    Slammed = 0x72,
+    /// The same, before that.
+    Suplexed = 0x84,
+    /// Hit by the other player, who holds them.
+    Kneed = 0x8A,
     /// Lifted by the enemy of the end of the third round.
     Tossed = 0x8C,
+    /// On the shoulders of the other player.
+    Climb = 0x90,
+    /// Jumping from there.
+    Somersault = 0x92,
+    /// Falling after that, with a kick.
+    Dive = 0x94,
 }
 
 impl State {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 66] = [
         Self::Stand,
         Self::Idle,
         Self::Walk,
@@ -278,6 +294,12 @@ impl State {
         Self::VaultBack,
         Self::Thrown,
         Self::Tossed,
+        Self::Slammed,
+        Self::Suplexed,
+        Self::Kneed,
+        Self::Climb,
+        Self::Somersault,
+        Self::Dive,
     ];
 
     /// The state with a value of the program, and whether it faces left.
@@ -414,6 +436,8 @@ pub struct Rules {
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
     over_boss: [[[[i8; 2]; FRAMES]; 2]; 3],
+    /// The same over the other player, by who that is, and whether it is the other one who moves.
+    over_mate: Vec<Option<(bool, OverMate)>>,
     /// The same, from the enemy that throws the player.
     thrown: [[i8; 2]; FRAMES],
     /// Along and across, for each state.
@@ -457,6 +481,22 @@ impl Rules {
             }
             Ok(all)
         };
+        let over_mate = |place: u32| {
+            let entry = word(OVER_MATE + 2 * place)?;
+            if entry & 0x8000 == 0 {
+                return Ok(None);
+            }
+            let list = OVER_MATE + (entry & 0x7FFE);
+            let ours = list + u32::from(byte(list + u32::from(number))?);
+            let mut all = [[[0; 2]; FRAMES]; 3];
+            for (mate, all) in (0..).zip(&mut all) {
+                let list = list + u32::from(byte(ours + mate)?);
+                for (frame, moved) in (0..).zip(all) {
+                    *moved = [byte(list + 2 * frame)? as i8, byte(list + 2 * frame + 1)? as i8];
+                }
+            }
+            Ok(Some((entry & 1 != 0, all)))
+        };
         let speeds = long(table)?;
         // They are in sixteenths of a pixel.
         let speed = |address| Ok(i32::from(byte(address)? as i8) * (ONE / 16));
@@ -494,6 +534,7 @@ impl Rules {
                 [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
                 [over(OVER_STRONGMAN, 6)?, over(OVER_STRONGMAN, 24)?],
             ],
+            over_mate: (0..OVERS as u32).map(over_mate).collect::<Result<_, _>>()?,
             thrown: over(OVER, 14)?,
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
@@ -522,9 +563,20 @@ impl Rules {
 /// A box in its place: start and end along the street, across it, and in height.
 pub type Placed = [i16; 6];
 
+/// Along and up, in each frame, by who the other player is.
+type OverMate = [[[i8; 2]; FRAMES]; 3];
+
 /// A player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fighter {
+    /// Whether there is one. All the rest is nothing if there is not.
+    pub here: bool,
+    /// The enemies count with them. When a player has no lives left, that lasts a step more.
+    pub counted: bool,
+    /// They have played, and have no lives left.
+    pub gone: bool,
+    /// 0 is Axel, 1 is Adam and 2 is Blaze.
+    pub number: u8,
     /// What they are doing.
     pub state: State,
     /// Which side they look to.
@@ -569,16 +621,16 @@ pub struct Fighter {
     pub energy: i16,
     /// What has touched them since they acted, or what they have.
     pub contact: Contact,
-    /// The object of the last contact.
-    pub other: Option<Slot>,
+    /// Who made the last contact.
+    pub other: Option<Who>,
     /// How the enemy hurts them, or what they do to the enemy that they hold.
     pub message: u8,
     /// They are drawn behind those that have the same depth.
     pub behind: bool,
     /// They are drawn in front of the street.
     pub in_front: bool,
-    /// The enemy that they hold, or the one who holds them.
-    pub held: Option<Slot>,
+    /// Whom they hold, or who holds them.
+    pub held: Option<Who>,
     /// Steps that they have to walk away to let the enemy go.
     pub hold_steps: u8,
     /// The last hit to the enemy that is held, if there is a series.
@@ -611,6 +663,10 @@ pub struct Fighter {
     pub damage: u8,
     /// Whether their hit knocks down.
     pub knocks: bool,
+    /// Climbing on the other player, and not thrown by them.
+    pub climbs: bool,
+    /// They have shaken the street. [`crate::game::Game`] takes it.
+    pub shakes: bool,
     /// Bits of [`struck`].
     pub struck: u8,
     /// Times that they can call the police.
@@ -634,8 +690,81 @@ pub struct Fighter {
 /// Number of an object that is not a player.
 pub type Slot = u8;
 
+/// All the others, for a player who acts.
+pub(crate) struct Others<'a> {
+    pub all: &'a mut [Option<Enemy>],
+    pub mate: &'a mut Fighter,
+    /// Which player acts.
+    pub seat: u8,
+}
+
+impl core::ops::Deref for Others<'_> {
+    type Target = [Option<Enemy>];
+
+    fn deref(&self) -> &Self::Target {
+        self.all
+    }
+}
+
+impl core::ops::DerefMut for Others<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.all
+    }
+}
+
+/// What a player sees of somebody. If they are not there any more, it is all nothing.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    kind: u8,
+    place: [i32; 3],
+    animation: u8,
+    strength: u8,
+}
+
+impl Others<'_> {
+    fn see(&self, who: Who) -> Option<Seen> {
+        const PLAYER: u8 = 1;
+        match who {
+            Who::Player(_) => Some(Seen {
+                kind: PLAYER,
+                place: self.mate.place,
+                animation: self.mate.animation,
+                strength: self.mate.damage,
+            }),
+            Who::Other(slot) => self.all[usize::from(slot)].as_ref().map(|enemy| Seen {
+                kind: enemy.kind,
+                place: enemy.place,
+                animation: enemy.animation,
+                strength: enemy.strength,
+            }),
+        }
+    }
+
+    /// The other one, if that is who is held.
+    fn mate_in(&mut self, held: Option<Who>) -> Option<&mut Fighter> {
+        matches!(held, Some(Who::Player(_))).then_some(&mut *self.mate)
+    }
+
+    fn enemy(&mut self, who: Option<Who>) -> Option<&mut Enemy> {
+        match who {
+            Some(Who::Other(slot)) => self.all[usize::from(slot)].as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Bits of [`struck`] of an enemy or of the other player.
+    fn mark(&mut self, who: Option<Who>, bits: u8) {
+        if let Some(mate) = self.mate_in(who) {
+            mate.struck |= bits;
+        } else if let Some(enemy) = self.enemy(who) {
+            enemy.struck |= bits;
+        }
+    }
+}
+
 const GRAVITY_UP: i32 = 0xE800;
 const GRAVITY_ATTACKING: i32 = 0x8800;
+const GRAVITY_CLIMBING: i32 = 0x3800;
 const FASTEST_FALL: i32 = 12 * ONE;
 const X: usize = 0;
 const DEPTH: usize = 1;
@@ -650,6 +779,8 @@ const WALKING_ARMED: u8 = 0x30;
 const OVER_ENEMY: u8 = 0x7C;
 /// The same, when an enemy throws the player.
 const THROWN: u8 = 0x8C;
+/// Over the other player, in [`State::Climb`].
+const CLIMBING: u8 = 0x9C;
 const ADAM: u8 = 1;
 const BLAZE: u8 = 2;
 
@@ -692,6 +823,10 @@ impl Fighter {
     /// Someone who has not come into the round yet.
     pub fn new(lives: u8) -> Self {
         Self {
+            here: true,
+            counted: true,
+            gone: false,
+            number: 0,
             state: State::Stand,
             left: false,
             place: [0; 3],
@@ -735,6 +870,8 @@ impl Fighter {
             down_steps: 0,
             damage: 0,
             knocks: false,
+            climbs: false,
+            shakes: false,
             struck: 0,
             calls: 1,
             returning: false,
@@ -747,23 +884,62 @@ impl Fighter {
         }
     }
 
+    /// Nobody.
+    pub fn absent() -> Self {
+        Self { here: false, counted: false, energy: 0, calls: 0, ..Self::new(0) }
+    }
+
+    /// What they can do to the other player in this state: nothing, everything, or only hit.
+    pub(crate) fn way_to_touch(&self, rules: &Rules) -> u8 {
+        rules.edges[self.state as usize / 2] & 0x7F
+    }
+
+    /// Hits the other player, or takes hold of them.
+    pub(crate) fn touch_mate(&mut self, rules: &Rules, mate: &mut Self, seat: u8, ways: [u8; 2]) {
+        const ONLY_HITS: u8 = 2;
+        const SIDE: u8 = 2;
+        let (Some(attack), Some(body)) = (self.attack, mate.body) else { return };
+        let apart = |i: usize| attack[i] > body[i + 1] || attack[i + 1] < body[i];
+        if [0, 2, 4].into_iter().any(apart) {
+            return;
+        }
+        if self.damage != 0 {
+            self.contact = Contact::Landed;
+            mate.message = self.damage_of(rules) >> 4;
+        } else if ways.contains(&ONLY_HITS) {
+            return;
+        } else {
+            self.contact = Contact::Touching;
+            let same_side = (self.animation ^ mate.animation) & SIDE == 0;
+            mate.message = 2 + u8::from(same_side);
+        }
+        mate.contact = Contact::Hit;
+        self.other = Some(Who::Player(1 - seat));
+        mate.other = Some(Who::Player(seat));
+    }
+
     /// Comes from above, at the start of a round or with another life. Only the lives and the points stay.
-    pub(crate) fn come_in(&mut self, rules: &Rules, camera: i16) {
+    pub(crate) fn come_in(&mut self, rules: &Rules, camera: i16, seat: usize) {
         const SAFE: u8 = 48;
-        const DEPTH_IN: i16 = 64;
-        *self = Self { score: self.score, orders: self.orders, ..Self::new(self.lives) };
+        const DEPTHS_IN: [i16; 2] = [64, 32];
+        *self = Self {
+            number: rules.number,
+            score: self.score,
+            orders: self.orders,
+            ..Self::new(self.lives)
+        };
         (self.safe, self.returning) = (Some(SAFE), true);
-        self.place = [camera, DEPTH_IN, 0].map(|at| i32::from(at) << 16);
+        self.place = [camera, DEPTHS_IN[seat], 0].map(|at| i32::from(at) << 16);
         self.speed[HEIGHT] = 3 * ONE / 2;
         self.change(rules, State::Fall);
     }
 
     /// A spark where a hit has touched somebody, unless they are behind.
-    fn spark(&self, rules: &Rules, others: &mut [Option<Enemy>]) {
+    fn spark(&self, rules: &Rules, others: &mut Others) {
         let place = usize::from(self.animation / 4);
         let offsets = rules.sparks.get(place).copied().flatten();
         let x = whole(self.place[X]) as u16;
-        let other = self.other.and_then(|other| others[usize::from(other)].as_ref());
+        let other = self.other.and_then(|other| others.see(other));
         let there = other.map_or(0, |other| whole(other.place[X]) as u16);
         // The program means to compare with the other one on both sides, but on the left it does it with the animation.
         let ahead = if self.left { x >= u16::from((self.animation / 2) & !1) } else { there >= x };
@@ -807,6 +983,12 @@ impl Fighter {
         self.state == State::Dead && self.down_steps <= 1
     }
 
+    /// Whether the next step takes the last life from them.
+    pub(crate) fn is_out(&self) -> bool {
+        let after = if self.energy == 0 { self.lives } else { one_less(self.lives) };
+        self.is_lost() && self.lives == 0 || self.has_fallen() && after == 0
+    }
+
     /// Whether they call the police in this step.
     pub(crate) fn can_call(&self, pad: Pad, around: &Around) -> bool {
         let asks = pad.pressed & button::A != 0 && !self.returning;
@@ -815,6 +997,26 @@ impl Fighter {
 
     /// One step of the game. Two moments of the program are here: what the player does, and the edges of the picture.
     pub fn step(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
+        let mut nobody = Self::absent();
+        let mut others = Others { all: others, mate: &mut nobody, seat: 0 };
+        if self.move_with(rules, pad, around, &mut others) {
+            self.stay(rules, around);
+        }
+    }
+
+    /// The edges of the picture and of the street.
+    pub(crate) fn stay(&mut self, rules: &Rules, around: &Around) {
+        self.stay_inside(around, rules.edges[self.state as usize / 2] & 0x80 == 0);
+    }
+
+    /// The first of those moments. Says whether the second one follows.
+    pub(crate) fn move_with(
+        &mut self,
+        rules: &Rules,
+        pad: Pad,
+        around: &Around,
+        others: &mut Others,
+    ) -> bool {
         let before = self.place;
         if self.landed {
             self.series_steps = self.series_steps.wrapping_sub(1);
@@ -825,7 +1027,7 @@ impl Fighter {
         if let Some(police) = &around.police {
             self.wait(rules, around.ground, police.view);
             self.contact = Contact::None;
-            return;
+            return false;
         }
         let calls = self.can_call(pad, around);
         if calls {
@@ -836,6 +1038,7 @@ impl Fighter {
             self.spark(rules, others);
         }
         let shown = (self.state, self.animation, self.frame);
+        let shown_at = (self.animation, self.frame);
         self.receive(rules, others);
         if let Some(steps) = self.safe {
             self.safe = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
@@ -848,7 +1051,7 @@ impl Fighter {
                 *place = place.wrapping_add(speed);
             }
         }
-        self.follow_held(rules, others);
+        self.follow_held(rules, others, shown_at);
         self.meet_obstacles(around.obstacles);
         self.meet_walls(around.ground, before);
         let boxes = self.boxes(rules);
@@ -875,8 +1078,14 @@ impl Fighter {
         self.hurt &= ends & 0xF0 != 0;
         self.held = self.held.filter(|_| ends & 0xF != 0);
         if let Some(held) = self.held {
-            match (ends & 0xF, &mut others[usize::from(held)]) {
-                (1, Some(held)) => held.behind = true,
+            // The other player is never behind because of this.
+            match (ends & 0xF, held) {
+                (1, Who::Player(_)) => {}
+                (1, held) if others.see(held).is_some() => {
+                    if let Some(held) = others.enemy(Some(held)) {
+                        held.behind = true;
+                    }
+                }
                 _ => self.behind = true,
             }
         }
@@ -893,9 +1102,7 @@ impl Fighter {
         }
         self.contact = Contact::None;
         // The picture goes away without them.
-        if around.police.is_none() && !calls {
-            self.stay_inside(around, rules.edges[state] & 0x80 == 0);
-        }
+        around.police.is_none() && !calls
     }
 
     /// Nobody moves until the police goes, not even in the air. Whoever is on the floor, and out of the picture to the
@@ -919,12 +1126,12 @@ impl Fighter {
             (self.chance, self.thrown_steps) = (None, 0);
             (self.knee, self.knees, self.passing_back) = (State::Knee3, false, false);
             (self.bounces, self.down_steps, self.can_land, self.on_feet) = (0, 0, false, false);
-            self.let_go = false;
+            (self.let_go, self.climbs) = (false, false);
         }
     }
 
     /// What a contact of the step before does.
-    fn receive(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+    fn receive(&mut self, rules: &Rules, others: &mut Others) {
         if self.hurt {
             return;
         }
@@ -941,10 +1148,11 @@ impl Fighter {
         self.struck = 0;
         let how = self.message;
         if let Some(held) = self.held {
-            if matches!(self.state, State::Caught | State::CaughtBehind | State::Kick) {
-                if let Some(enemy) = &mut others[usize::from(held)] {
-                    enemy.struck |= struck::ALONE;
-                }
+            if let Some(mate) = others.mate_in(Some(held)) {
+                mate.message = 5;
+                self.struck |= struck::LET_GO;
+            } else if matches!(self.state, State::Caught | State::CaughtBehind | State::Kick) {
+                others.mark(Some(held), struck::ALONE);
             } else {
                 // It is let go.
                 self.message = 5;
@@ -956,15 +1164,18 @@ impl Fighter {
             3 => return self.be_caught(rules, State::CaughtBehind, others),
             _ => return,
         }
+        self.be_struck(rules, others, how == 1 || self.speed[HEIGHT] != 0);
+    }
+
+    /// Somebody hits them, and they may fall.
+    fn be_struck(&mut self, rules: &Rules, others: &mut Others, falls: bool) {
         let Some(other) = self.other else { return };
         // What is not there any more has only zeros.
-        let enemy = others[usize::from(other)];
-        let (from, damage, kind) =
-            enemy.map_or_else(Default::default, |it| (whole(it.place[X]), it.strength, it.kind));
+        let Seen { place, strength: damage, kind, .. } = others.see(other).unwrap_or_default();
+        let from = whole(place[X]);
         let owed = self.owed.take().unwrap_or(0);
         self.lose(if damage == 0 { owed } else { damage });
         let left = whole(self.place[X]) as u16 >= from as u16;
-        let falls = how == 1 || self.speed[HEIGHT] != 0;
         if falls {
             let whip = kind == crate::enemy::kind::WHIPPER;
             self.orders.ask(if whip { noise::WHIPPED } else { noise::HURT });
@@ -987,7 +1198,7 @@ impl Fighter {
     }
 
     /// An enemy holds them.
-    fn be_caught(&mut self, rules: &Rules, state: State, others: &mut [Option<Enemy>]) {
+    fn be_caught(&mut self, rules: &Rules, state: State, others: &mut Others) {
         self.drop(others);
         self.change(rules, state);
         (self.held, self.bounces) = (self.other, 0);
@@ -1000,7 +1211,7 @@ impl Fighter {
     }
 
     /// What they have in the hands falls.
-    fn drop(&mut self, others: &mut [Option<Enemy>]) {
+    fn drop(&mut self, others: &mut Others) {
         if core::mem::take(&mut self.armed) != 0
             && let Some(weapon) = self.weapon.take().and_then(|it| others[usize::from(it)].as_mut())
         {
@@ -1017,14 +1228,15 @@ impl Fighter {
         self.energy = (self.energy - i16::from(damage)).clamp(0, ENERGY);
     }
 
-    fn die(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+    fn die(&mut self, rules: &Rules, others: &mut Others) {
         self.hurt = true;
         self.drop(others);
-        if self.held.take().is_some() {
+        if let Some(held) = self.held.take() {
             // The program marks the player, and not the enemy, which finds it by itself.
-            self.struck |= struck::ALONE;
+            let is_mate = others.mate_in(Some(held)).is_some();
+            self.struck |= if is_mate { struck::LET_GO } else { struck::ALONE };
         }
-        let from = self.other.and_then(|other| others[usize::from(other)].as_ref());
+        let from = self.other.and_then(|other| others.see(other));
         if let Some(enemy) = from {
             self.left = whole(self.place[X]) as u16 > whole(enemy.place[X]) as u16;
         }
@@ -1037,7 +1249,7 @@ impl Fighter {
         }
     }
 
-    fn act(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
+    fn act(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut Others) {
         let (contact, before) = (self.contact, self.frame);
         match self.state {
             State::Stand => {
@@ -1155,7 +1367,9 @@ impl Fighter {
                 }
                 self.speed[HEIGHT] += GRAVITY_UP;
             }
-            State::Fall | State::Die | State::Knocked => self.speed[HEIGHT] += GRAVITY_UP,
+            State::Fall | State::Die | State::Knocked | State::Slammed => {
+                self.speed[HEIGHT] += GRAVITY_UP
+            }
             State::Lie => {
                 self.down_steps = self.down_steps.wrapping_sub(1);
                 if self.down_steps == 0 {
@@ -1221,6 +1435,9 @@ impl Fighter {
                 }
             }
             State::Knee3 => {
+                if let Some(mate) = others.mate_in(self.held) {
+                    mate.message = 0xC;
+                }
                 self.advance(rules);
                 if self.frame == if rules.number == BLAZE { 3 } else { 1 } && self.frame != before {
                     self.orders.ask(noise::KNEE[usize::from(rules.number)]);
@@ -1233,7 +1450,7 @@ impl Fighter {
                     self.choose(rules, pad, others);
                 }
             }
-            State::Vault | State::VaultBack => self.vault(rules, around),
+            State::Vault | State::VaultBack => self.vault(rules, around, others),
             State::Caught => self.caught(rules, others),
             State::CaughtBehind => self.caught_behind(rules, pad, others),
             State::Kick => {
@@ -1248,6 +1465,27 @@ impl Fighter {
             }
             State::Thrown => self.be_thrown(rules, others),
             State::Tossed => self.be_tossed(rules, others),
+            State::Suplexed => self.be_suplexed(rules, others),
+            State::Kneed => {
+                self.down_steps = self.down_steps.wrapping_sub(1);
+                if self.down_steps == 0 {
+                    self.change(rules, State::Caught);
+                }
+            }
+            State::Climb => self.climb(rules, others),
+            State::Somersault => {
+                self.speed[HEIGHT] += GRAVITY_CLIMBING;
+                self.advance(rules);
+                if self.frame == 0 && before != 0 {
+                    self.down_steps = self.down_steps.wrapping_sub(1);
+                    if self.down_steps == 0 {
+                        let height = whole(self.place[HEIGHT]) + 16;
+                        set_whole(&mut self.place[HEIGHT], height);
+                        self.change(rules, State::Dive);
+                    }
+                }
+            }
+            State::Dive => self.fall_attacking(),
         }
     }
 
@@ -1259,7 +1497,7 @@ impl Fighter {
     }
 
     /// Using what they have in the hands.
-    fn strike(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+    fn strike(&mut self, rules: &Rules, pad: Pad, others: &mut Others) {
         let before = self.frame;
         self.advance(rules);
         if self.state == State::Swing
@@ -1279,7 +1517,7 @@ impl Fighter {
         }
     }
 
-    fn hit(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+    fn hit(&mut self, rules: &Rules, pad: Pad, others: &mut Others) {
         let before = self.frame;
         self.advance(rules);
         self.swing(before);
@@ -1302,7 +1540,7 @@ impl Fighter {
     }
 
     /// What the buttons say, for one who is free to do anything.
-    fn choose(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+    fn choose(&mut self, rules: &Rules, pad: Pad, others: &mut Others) {
         let has = |byte: u8, bit: u8| byte & bit != 0;
         if self.take_hold(rules, others) {
             return;
@@ -1332,7 +1570,7 @@ impl Fighter {
             // It may not be there any more.
             let weapon = self.weapon.and_then(|it| others[usize::from(it)]);
             let has_it = |weapon: Enemy| {
-                weapon.doing == Doing::Carried && weapon.holder == Some(Who::Player)
+                weapon.doing == Doing::Carried && weapon.holder == Some(Who::Player(others.seat))
             };
             if !weapon.is_some_and(has_it) {
                 (self.armed, self.weapon) = (0, None);
@@ -1382,7 +1620,7 @@ impl Fighter {
     }
 
     /// How they use what they have in the hands.
-    fn choose_strike(&self, others: &[Option<Enemy>]) -> State {
+    fn choose_strike(&self, others: &Others) -> State {
         const ENEMIES: usize = 32;
         /// This kind of object does not count.
         const NOBODY: u8 = 0x16;
@@ -1407,7 +1645,7 @@ impl Fighter {
     }
 
     /// Takes something from the floor. Says whether there was something.
-    fn take(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) -> bool {
+    fn take(&mut self, rules: &Rules, others: &mut Others) -> bool {
         if self.state == State::Take {
             return false;
         }
@@ -1434,20 +1672,21 @@ impl Fighter {
             }
             (self.armed, self.weapon) = (kind, Some(found as Slot));
         }
+        let seat = others.seat;
         if let Some(thing) = &mut others[found] {
-            (thing.holder, thing.second_timer) = (Some(Who::Player), order::TAKEN);
+            (thing.holder, thing.second_timer) = (Some(Who::Player(seat)), order::TAKEN);
         }
         self.change(rules, State::Take);
         true
     }
 
     /// Holds the enemy that is near enough, unless they are back to back. Says whether it does.
-    fn take_hold(&mut self, rules: &Rules, others: &[Option<Enemy>]) -> bool {
+    fn take_hold(&mut self, rules: &Rules, others: &mut Others) -> bool {
         if self.contact != Contact::Touching {
             return false;
         }
         self.passed = false;
-        let Some(enemy) = self.other.and_then(|other| others[usize::from(other)].as_ref()) else {
+        let Some(enemy) = self.other.and_then(|other| others.see(other)) else {
             return false;
         };
         let left = self.animation & 2 != 0;
@@ -1456,6 +1695,9 @@ impl Fighter {
         } else if left == ((whole(enemy.place[X]) as u16) < whole(self.place[X]) as u16) {
             (State::HoldBack, 2)
         } else {
+            if let Some(mate) = others.mate_in(self.other) {
+                mate.message = 5;
+            }
             self.message = 0;
             return false;
         };
@@ -1466,22 +1708,53 @@ impl Fighter {
     }
 
     /// What the buttons do while an enemy is held.
-    fn hold(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+    fn hold(&mut self, rules: &Rules, pad: Pad, others: &mut Others) {
         self.speed[HEIGHT] = 0;
-        let enemy = self.held.and_then(|held| others[usize::from(held)].as_mut());
-        if enemy.is_some_and(|enemy| {
-            let lost = enemy.struck & struck::LET_GO != 0;
-            enemy.struck &= !struck::LET_GO;
-            lost
-        }) {
+        let is_mate = others.mate_in(self.held).is_some();
+        let lost = match self.held {
+            Some(Who::Player(_)) => {
+                let lost = others.mate.struck & struck::LET_GO != 0;
+                others.mate.struck &= !struck::LET_GO;
+                lost
+            }
+            held => others.enemy(held).is_some_and(|enemy| {
+                let lost = enemy.struck & struck::LET_GO != 0;
+                enemy.struck &= !struck::LET_GO;
+                lost
+            }),
+        };
+        // The enemy of the end of the third round goes with only one of them.
+        let seat = others.seat;
+        let with_other = others.enemy(self.held).is_some_and(|enemy| {
+            enemy.kind == strongman::KIND && enemy.doing == Doing::Held && enemy.target != seat
+        });
+        if lost || with_other {
             self.held = None;
             return self.rest(rules, State::Stand);
         }
         let behind = self.state == State::HoldBack;
+        if behind {
+            let thrown = self.struck & struck::THROWN != 0;
+            self.struck &= !struck::THROWN;
+            if thrown {
+                self.thrown_steps = 5;
+                let height = whole(self.place[HEIGHT]) + 16;
+                set_whole(&mut self.place[HEIGHT], height);
+                return self.change(rules, State::Thrown);
+            }
+            if is_mate && others.mate.state == State::Kick {
+                return;
+            }
+        }
         if pad.pressed & button::C != 0 {
             self.orders.ask(noise::JUMP);
             self.passing_back = behind;
-            return self.change(rules, if behind { State::VaultBack } else { State::Vault });
+            self.change(rules, if behind { State::VaultBack } else { State::Vault });
+            if is_mate && !behind {
+                (self.climbs, self.thrown_steps) = (true, 5);
+                self.change(rules, State::Climb);
+            }
+            return;
         }
         let (left, right) = (pad.held & button::LEFT != 0, pad.held & button::RIGHT != 0);
         // The left wins here.
@@ -1489,10 +1762,16 @@ impl Fighter {
         if pad.pressed & button::B != 0 {
             if behind {
                 self.shout(rules);
+                if is_mate {
+                    others.mate.message = 4;
+                }
                 return self.change(rules, State::Suplex);
             }
             if away {
                 self.shout(rules);
+                if is_mate {
+                    others.mate.message = 7;
+                }
                 return if rules.number == BLAZE {
                     self.change(rules, State::ThrowOver);
                 } else {
@@ -1504,6 +1783,9 @@ impl Fighter {
                 State::Knee2 if self.knees => State::Knee3,
                 _ => State::Knee1,
             };
+            if is_mate {
+                others.mate.message = if next == State::Knee3 { 0xC } else { 8 };
+            }
             (self.knee, self.knees) = (next, true);
             return self.change(rules, next);
         }
@@ -1514,6 +1796,9 @@ impl Fighter {
         if away {
             self.hold_steps = self.hold_steps.wrapping_sub(1);
             if self.hold_steps & 0x80 != 0 {
+                if is_mate {
+                    others.mate.message = 5;
+                }
                 (self.message, self.held) = (0, None);
                 self.left = !self.left;
                 self.rest(rules, State::Stand);
@@ -1522,7 +1807,7 @@ impl Fighter {
     }
 
     /// Held by an enemy, who says what comes. The messages that are not here are of other kinds of enemies.
-    fn caught(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+    fn caught(&mut self, rules: &Rules, others: &mut Others) {
         self.speed[HEIGHT] = 0;
         match self.message {
             3 => self.be_caught(rules, State::CaughtBehind, others),
@@ -1531,28 +1816,55 @@ impl Fighter {
                 self.thrown_steps = 5;
                 self.change(rules, State::Thrown);
             }
+            7 => {
+                (self.climbs, self.thrown_steps) = (false, 5);
+                self.change(rules, State::Climb);
+            }
+            8 => {
+                self.take_blow(others);
+                if self.energy == 0 {
+                    return self.die(rules, others);
+                }
+                self.orders.ask(noise::HURT);
+                self.down_steps = 8;
+                self.change(rules, State::Kneed);
+            }
             0xB => self.change(rules, State::Tossed),
+            0xC => {
+                let hits = if others.mate.number == BLAZE { 3 } else { 1 };
+                if others.mate_in(self.held).is_some_and(|mate| mate.frame == hits) {
+                    self.contact = Contact::Hit;
+                    self.be_struck(rules, others, true);
+                }
+            }
             _ => self.wait_free(rules, others),
         }
     }
 
     /// After some steps they are free, if nothing else happens.
-    fn wait_free(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+    fn wait_free(&mut self, rules: &Rules, others: &mut Others) {
         self.left_steps = self.left_steps.wrapping_sub(1);
         if self.left_steps == 0 {
-            if let Some(enemy) = self.held.and_then(|held| others[usize::from(held)].as_mut()) {
-                enemy.struck |= struck::ALONE;
+            if others.mate_in(self.held).is_some() {
+                self.struck |= struck::LET_GO;
+            } else {
+                others.mark(self.held, struck::ALONE);
             }
             self.be_free(rules);
         }
     }
 
-    fn caught_behind(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+    fn caught_behind(&mut self, rules: &Rules, pad: Pad, others: &mut Others) {
         /// Blaze has an animation for this, and its steps, that no state has.
         const BLAZE_THROWS: (u8, u8) = (0x80, 0xF);
         self.speed[HEIGHT] = 0;
         match self.message {
             2 => return self.be_caught(rules, State::Caught, others),
+            4 => {
+                (self.message, self.down_steps) = (0, 2);
+                self.change(rules, State::Suplexed);
+                return self.drop(others);
+            }
             5 => return self.be_free(rules),
             0xB => return self.change(rules, State::Tossed),
             _ => {}
@@ -1560,9 +1872,7 @@ impl Fighter {
         if let Some(steps) = self.chance {
             self.chance = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
             if self.chance.is_some() && pad.pressed & button::B != 0 {
-                if let Some(enemy) = self.held.and_then(|held| others[usize::from(held)].as_mut()) {
-                    enemy.struck |= struck::THROWN;
-                }
+                others.mark(self.held, struck::THROWN);
                 self.change(rules, State::ThrowBack);
                 if rules.number == BLAZE {
                     self.animation = self.animation & 2 | BLAZE_THROWS.0;
@@ -1572,7 +1882,9 @@ impl Fighter {
                 self.chance = None;
             }
         }
-        if pad.pressed & button::C != 0 {
+        let passes = |mate: &mut Self| matches!(mate.state, State::Vault | State::VaultBack);
+        let passed = others.mate_in(self.held).is_some_and(passes);
+        if pad.pressed & button::C != 0 && !passed {
             self.orders.ask(noise::JUMP);
             return self.change(rules, State::Kick);
         }
@@ -1580,19 +1892,19 @@ impl Fighter {
     }
 
     /// What they lose when they reach the floor is known from now on.
-    fn owe(&mut self, others: &[Option<Enemy>]) {
+    fn owe(&mut self, others: &Others) {
         if self.owed.unwrap_or(0) == 0 {
             // The program clears more than it needs to.
             (self.safe, self.passed) = (None, false);
         }
         if self.owed.is_none() {
-            let enemy = self.held.and_then(|held| others[usize::from(held)].as_ref());
-            self.owed = enemy.map(|enemy| enemy.strength).filter(|strength| *strength != 0);
+            let who = self.held.and_then(|held| others.see(held));
+            self.owed = who.map(|who| who.strength).filter(|strength| *strength != 0);
         }
     }
 
     /// An enemy lifts them, and says when they fall.
-    fn be_tossed(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+    fn be_tossed(&mut self, rules: &Rules, others: &Others) {
         self.owe(others);
         if self.message == 5 {
             return self.rest(rules, State::Stand);
@@ -1607,7 +1919,7 @@ impl Fighter {
     }
 
     /// An enemy throws them over it.
-    fn be_thrown(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+    fn be_thrown(&mut self, rules: &Rules, others: &Others) {
         self.owe(others);
         self.thrown_steps = self.thrown_steps.wrapping_sub(1);
         if self.thrown_steps != 0 {
@@ -1627,8 +1939,86 @@ impl Fighter {
         self.speed[X] = if self.speed[X] < 0 { 0x3_8000 } else { -0x3_8000 };
     }
 
-    /// Over the enemy that is held.
-    fn vault(&mut self, rules: &Rules, around: &Around) {
+    /// Loses what the other one takes, or else what they owed.
+    fn take_blow(&mut self, others: &Others) {
+        let damage = self.other.and_then(|other| others.see(other)).map_or(0, |it| it.strength);
+        let owed = self.owed.take().unwrap_or(0);
+        self.lose(if damage == 0 { owed } else { damage });
+    }
+
+    /// Up to the shoulders of the other one, and then a jump.
+    fn climb(&mut self, rules: &Rules, others: &mut Others) {
+        self.thrown_steps = self.thrown_steps.wrapping_sub(1);
+        if self.thrown_steps != 0 {
+            return;
+        }
+        self.thrown_steps = 4;
+        if self.frame != 2 {
+            self.frame += 1;
+            return;
+        }
+        if let Some(mate) = others.mate_in(self.held.take()) {
+            mate.message = 5;
+        }
+        set_whole(&mut self.speed[HEIGHT], -3);
+        let height = whole(self.place[HEIGHT]) - 0x18;
+        set_whole(&mut self.place[HEIGHT], height);
+        self.down_steps = 2;
+        self.change(rules, State::Somersault);
+    }
+
+    /// The other one throws them backwards. They go around with them, and then fly.
+    fn be_suplexed(&mut self, rules: &Rules, others: &mut Others) {
+        const OVER_HEAD: u8 = 0x90;
+        self.owe(others);
+        self.down_steps = self.down_steps.wrapping_sub(1);
+        if self.down_steps != 0 {
+            return;
+        }
+        self.bounces += 1;
+        self.down_steps = 4;
+        let mut shift = |along: i16, up: i16| {
+            for (i, by) in [(X, along), (HEIGHT, up)] {
+                let to = whole(self.place[i]) + by;
+                set_whole(&mut self.place[i], to);
+            }
+        };
+        let ahead = if self.left { 1 } else { -1 };
+        match self.bounces {
+            1 => {
+                let along = if self.animation & 2 != 0 { 16 } else { -16 };
+                shift(if others.mate_in(self.held).is_some() { 0 } else { along }, -8);
+            }
+            2 => {
+                shift(0, -0x28);
+                self.animation = self.animation & 2 | OVER_HEAD;
+                self.held = None;
+                self.set_speed(rules);
+            }
+            3 => shift(16 * ahead, 16),
+            4 => {
+                shift(32 * ahead, 32);
+                self.frame = 1;
+            }
+            _ => {
+                let speed = whole(self.speed[X]) + 2 * ahead;
+                set_whole(&mut self.speed[X], speed);
+                self.bounces = 0;
+                self.speed[HEIGHT] = -4 * ONE;
+                // The program changes only the number of the state.
+                self.state = State::Slammed;
+                self.shakes = true;
+                let owed = self.owed.take().unwrap_or(0);
+                self.lose(owed);
+                if self.energy == 0 {
+                    self.die(rules, others);
+                }
+            }
+        }
+    }
+
+    /// Over the one that is held.
+    fn vault(&mut self, rules: &Rules, around: &Around, others: &mut Others) {
         const LAST: u8 = 6;
         /// The floor of the lift is at another height around it.
         const LIFT: u16 = 96;
@@ -1651,9 +2041,18 @@ impl Fighter {
             // It is let go after passing twice.
             self.left = !self.left;
             self.rest(rules, State::Land);
-            self.message = 0;
+            if let Some(mate) = others.mate_in(self.held) {
+                mate.message = 5;
+                let x = whole(self.place[X]) + if self.left { 16 } else { -16 };
+                set_whole(&mut self.place[X], x);
+            } else {
+                self.message = 0;
+            }
         } else {
             let state = if self.state == State::Vault { State::HoldBack } else { State::Hold };
+            if let Some(mate) = others.mate_in(self.held) {
+                mate.message = if state == State::HoldBack { 3 } else { 2 };
+            }
             self.begin(rules, state, !self.left);
         }
         self.orders.ask(noise::LAND);
@@ -1673,9 +2072,12 @@ impl Fighter {
         })
     }
 
-    /// The enemy that is held says where the player is during some animations.
-    fn follow_held(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
-        let Some(enemy) = self.held.and_then(|held| others[usize::from(held)].as_ref()) else {
+    /// Whom they hold says where they are during some animations.
+    fn follow_held(&mut self, rules: &Rules, others: &mut Others, before: (u8, u8)) {
+        if others.mate_in(self.held).is_some() {
+            return self.follow_mate(rules, others.mate, before);
+        }
+        let Some(enemy) = self.held.and_then(|held| others.see(held)) else {
             return;
         };
         let path = match (self.animation & !3, self.passing_back) {
@@ -1696,6 +2098,37 @@ impl Fighter {
         set_whole(&mut self.place[X], whole(enemy.place[X]) + x);
         set_whole(&mut self.place[HEIGHT], whole(enemy.place[HEIGHT]) + up);
         set_whole(&mut self.place[DEPTH], whole(enemy.place[DEPTH]));
+    }
+
+    /// The same with the other player. In some animations it is the other one who is moved.
+    fn follow_mate(&mut self, rules: &Rules, mate: &mut Self, before: (u8, u8)) {
+        const SUPLEXED: u8 = 0xA0;
+        /// In these the depth is the same too.
+        const FACE_TO_FACE: u8 = 0x78;
+        let place = match self.animation & !3 {
+            _ if self.state == State::Suplexed => SUPLEXED,
+            0..OVER_FROM => return,
+            _ if (self.animation, self.frame) == before => return,
+            CLIMBING if self.climbs => 0xA8,
+            OVER_ENEMY if !self.passing_back => 0xA4,
+            place => place,
+        };
+        let list = rules.over_mate.get(usize::from((place - OVER_FROM) / 4));
+        let Some(Some((moves_other, all))) = list else { return };
+        let path = &all[usize::from(mate.number).min(2)];
+        let [x, up] = path.get(usize::from(self.frame)).copied().unwrap_or_default().map(i16::from);
+        let x = whole(mate.place[X]) + if self.left { -x } else { x };
+        if *moves_other {
+            let far = x - whole(self.place[X]);
+            let to = whole(mate.place[X]) - far;
+            set_whole(&mut mate.place[X], to);
+        } else {
+            set_whole(&mut self.place[X], x);
+        }
+        set_whole(&mut self.place[HEIGHT], whole(mate.place[HEIGHT]) + up);
+        if self.animation < FACE_TO_FACE {
+            set_whole(&mut self.place[DEPTH], whole(mate.place[DEPTH]));
+        }
     }
 
     /// A hit goes through the air when its second frame begins.
@@ -1881,7 +2314,7 @@ impl Fighter {
         rules: &Rules,
         pad: Pad,
         ground: &Ground,
-        others: &mut [Option<Enemy>],
+        others: &mut Others,
     ) -> bool {
         const TALL: i16 = 64;
         let [x, depth, height] = self.place.map(whole);
@@ -1894,7 +2327,9 @@ impl Fighter {
             }
             return false;
         }
-        let (floor, level) = ground.at(x, depth, height);
+        // Those who dive with a kick have their feet lower.
+        let foot = if self.state == State::Dive { 0x18 } else { 0 };
+        let (floor, level) = ground.at(x, depth, height + foot);
         match floor {
             Floor::Air => {
                 self.try_to_land(pad);
@@ -1906,11 +2341,16 @@ impl Fighter {
                         | State::VaultBack
                         | State::Thrown
                         | State::Tossed
+                        | State::Slammed
+                        | State::Suplexed
+                        | State::Climb
+                        | State::Somersault
+                        | State::Dive
                 );
                 if falls && self.speed[HEIGHT] == 0 {
-                    if let Some(enemy) =
-                        self.held.and_then(|held| others[usize::from(held)].as_mut())
-                    {
+                    if let Some(mate) = others.mate_in(self.held) {
+                        mate.rest(rules, State::Stand);
+                    } else if let Some(enemy) = others.enemy(self.held) {
                         self.message = 0;
                         self.struck |= struck::LET_GO;
                         enemy.struck |= struck::ALONE;
@@ -1942,8 +2382,14 @@ impl Fighter {
         }
         let dies = self.state == State::Die;
         if !dies {
-            self.hurt &= self.state != State::Knocked;
-            if self.state != State::Knocked || core::mem::take(&mut self.on_feet) {
+            let falls = matches!(self.state, State::Knocked | State::Slammed);
+            self.hurt &= !falls;
+            if !falls || core::mem::take(&mut self.on_feet) {
+                if self.state == State::Dive {
+                    let ahead = if rules.number == BLAZE { 16 } else { -16 };
+                    let x = whole(self.place[X]) + if self.left { -ahead } else { ahead };
+                    set_whole(&mut self.place[X], x);
+                }
                 self.orders.ask(noise::LAND);
                 (self.owed, self.speed[HEIGHT]) = (None, 0);
                 self.rest(rules, State::Land);
@@ -2028,6 +2474,7 @@ pub(crate) mod tests {
         speeds[State::WalkUpAcross as usize / 2] = [2 * ONE, -2 * ONE];
         Rules {
             number,
+            over_mate: Vec::new(),
             actions: vec![Some(action); usize::from(PLACES) / 2],
             // As many places as they need to tell the side.
             places: (0..STATES).map(|state| state % 2 * 2).collect(),
@@ -2065,8 +2512,21 @@ pub(crate) mod tests {
         rules
     }
 
+    /// The same, and whatever the players do they can touch each other.
+    pub(crate) fn rules_for_two() -> Rules {
+        let mut rules = armed_rules();
+        rules.edges.fill(1);
+        rules
+    }
+
     pub(crate) fn fighter() -> Fighter {
         Fighter {
+            here: true,
+            counted: true,
+            gone: false,
+            number: 0,
+            climbs: false,
+            shakes: false,
             state: State::Stand,
             left: false,
             place: [100 * ONE, 60 * ONE, 160 * ONE],
@@ -2250,13 +2710,14 @@ pub(crate) mod tests {
         assert_eq!(State::from_code(0x07), Some((State::Walk, true)));
         assert_eq!(State::from_code(0x81), Some((State::VaultBack, true)));
         assert_eq!(State::from_code(0x78), Some((State::Caught, false)));
-        assert_eq!(State::from_code(0x84), None);
+        assert_eq!(State::from_code(0x84), Some((State::Suplexed, false)));
+        assert_eq!(State::from_code(0x86), None);
     }
 
     #[test]
     fn comes_in_from_above_with_the_same_points() {
         let mut lost = Fighter { score: 1200, lives: 2, energy: 0, armed: 8, ..fighter() };
-        lost.come_in(&rules(0), 500);
+        lost.come_in(&rules(0), 500, 0);
         assert_eq!((lost.score, lost.lives, lost.energy, lost.armed), (1200, 2, ENERGY, 0));
         assert_eq!(lost.place.map(whole), [500, 64, 0]);
         assert_eq!((lost.state, lost.returning, lost.safe), (State::Fall, true, Some(48)));
@@ -2270,11 +2731,17 @@ pub(crate) mod tests {
 
     /// The spark that a first hit leaves on somebody at this place.
     fn spark(left: bool, x: i32) -> Option<[i16; 3]> {
-        let hitting =
-            Fighter { left, animation: 0x10 + 2 * u8::from(left), other: Some(0), ..fighter() };
+        let hitting = Fighter {
+            left,
+            animation: 0x10 + 2 * u8::from(left),
+            other: Some(Who::Other(0)),
+            ..fighter()
+        };
         let mut others = [None; crate::world::OBJECTS];
         others[0] = Some(crate::enemy::tests::enemy(x));
-        hitting.spark(&armed_rules(), &mut others);
+        let mut nobody = Fighter::absent();
+        let mut all = Others { all: &mut others, mate: &mut nobody, seat: 0 };
+        hitting.spark(&armed_rules(), &mut all);
         let mut found = others.iter().flatten().filter(|other| other.kind == thing::kind::SPARK);
         found.next().map(|spark| spark.place.map(whole))
     }
@@ -2302,5 +2769,17 @@ pub(crate) mod tests {
             [false, true, true, false, true]
         );
         assert!(!in_round(6, true));
+    }
+
+    #[test]
+    fn who_loses_the_last_life_is_out_in_the_next_step() {
+        let lost = Fighter { state: State::Dead, down_steps: 1, ..fighter() };
+        assert!(Fighter { lives: 0, ..lost }.is_out());
+        assert!(!Fighter { lives: 1, ..lost }.is_out());
+        assert!(!Fighter { lives: 0, ..fighter() }.is_out());
+        // A fall takes one that is still counted.
+        let fallen = Fighter { place: [0, 0, 448 * ONE], energy: 5, ..fighter() };
+        assert!(Fighter { lives: 1, ..fallen }.is_out());
+        assert!(!Fighter { lives: 2, ..fallen }.is_out());
     }
 }

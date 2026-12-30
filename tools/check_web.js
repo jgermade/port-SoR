@@ -1,5 +1,5 @@
 // Plays dist/index.html in Chromium, on a computer and on a phone, with the ROM in roms/sor1.zip. Makes sure that the
-// player walks, that it is heard, that it goes fast enough, and that the other rounds begin too. Needs Playwright.
+// player walks, that it is heard, that it goes fast enough, and that the other rounds and a game for two begin too. Needs Playwright.
 // Usage: tools/build_web.sh && node tools/check_web.js [DIRECTORY for the pictures]
 const { chromium, devices } = require('playwright');
 const path = require('path');
@@ -68,6 +68,24 @@ async function check(browser, name, options) {
     if (seen.includes(now) || !await page.isVisible('#game')) wrong.push(`round ${round} does not begin`);
     seen.push(now);
   }
+  // With two players the second one has other keys.
+  await page.reload();
+  await page.setInputFiles('#file', path.join(root, 'roms/sor1.zip'));
+  await page.waitForFunction(() => !document.getElementById('begin').disabled);
+  await page.locator('input[name=second][value="1"] + span').click();
+  await page.locator('input[name=character][value="1"] + span').click();
+  if (await page.locator('input[name=second]:checked').inputValue() !== '255') wrong.push('both can be the same');
+  await page.locator('input[name=second][value="2"] + span').click();
+  await page.click('#begin');
+  // They come one after another, and all is still when nobody does anything.
+  await page.waitForTimeout(4000);
+  await page.keyboard.down('KeyS');
+  await page.waitForTimeout(1000);
+  await page.keyboard.up('KeyS');
+  await page.keyboard.down('KeyD');
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: path.join(pictures, `web-${name}-two.png`) });
+  if (seen.includes(await look()) || !await page.isVisible('#game')) wrong.push('two do not begin');
   if (loud < 0.01) wrong.push('it is not heard');
   if (speed < 60) wrong.push('it is slow');
   console.log(`${name}: ${speed} steps in a second, where 30 are needed; ${wrong.join('; ') || 'all right'}`);

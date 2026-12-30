@@ -36,6 +36,7 @@ pub(super) fn close(enemy: &Enemy, scene: &mut Scene) {
         }
         set_whole(&mut shutter.place[super::DEPTH], whole(enemy.place[super::DEPTH]) + 1);
         shutter.toucher = Some(Who::Other(scene.index));
+        shutter.target = enemy.target;
         scene.others[place] = Some(shutter);
     }
 }
@@ -153,7 +154,7 @@ mod tests {
         let step = |world: &mut World| {
             let (players, around) = (rules(0), around(&ground));
             world.move_player(&players, Pad { held: 0, pressed: 0 }, &around);
-            world.move_enemies(&players, &crate::enemy::tests::rules(), &around);
+            world.move_enemies(&crate::enemy::tests::rules(), &around);
         };
         let pieces = |world: &World| {
             let all = world.others.iter().flatten();

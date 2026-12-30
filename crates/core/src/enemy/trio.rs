@@ -96,6 +96,7 @@ impl Enemy {
                 distance: self.distance,
                 behavior: mate,
                 in_front: scene.around.ground.round == FIFTH,
+                target: self.target,
                 ..Self::new(kind::TRIO, Doing::Charge)
             };
             self.distances -= mate;
@@ -182,6 +183,7 @@ impl Enemy {
     /// Goes to its place, with the others.
     fn take_place(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
+            self.choose_target(scene);
             self.animated = true;
             self.begin_to_player(rules, STAND, scene.player);
             self.frame = 1;

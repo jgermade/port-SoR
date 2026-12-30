@@ -5,10 +5,10 @@
 
 use super::{
     DEPTH, Doing, Enemy, HEIGHT, Rules, Scene, Touch, X,
-    boss::{LOOKS, PLACES},
+    boss::{LOOKS, PLACES, Seen},
     noise, whole,
 };
-use crate::player::{ONE, Slot, set_whole};
+use crate::player::{Fighter, ONE, Slot, set_whole};
 
 /// The enemy.
 pub const KIND: u8 = 0x55;
@@ -22,6 +22,9 @@ pub(super) const ANIMATIONS: u32 = 0x2_E44A;
 const STRIKE: u8 = 4;
 const CLAWS_AHEAD: u8 = 0x24;
 const CLAWS_BACK: u8 = 0x28;
+const HALF: i32 = ONE / 2;
+/// After how many steps without hitting it goes to the player.
+const PATIENCE: u8 = 0x78;
 
 /// The parts of what it does alone.
 mod plan {
@@ -55,17 +58,15 @@ impl Enemy {
     }
 
     pub(super) fn plan_with_claws(&mut self, rules: &Rules, scene: &mut Scene) {
-        const PATIENCE: u8 = 0x78;
-        let player = &scene.player;
-        let speed = [X, DEPTH].map(|i| player.speed[i]);
-        let depth = whole(player.place[DEPTH]);
-        let looks_left = player.animation & 2 != 0;
+        let (seat, jumps) = self.choose_for_claws(scene);
+        scene.turn_to(seat);
         self.struck &= super::struck::DOWN;
         self.see_whether_barred(scene);
         self.see_player(scene);
-        if self.suffer_as_boss(rules, scene).is_none() {
-            return;
-        }
+        let Some(touch) = self.suffer_as_boss(rules, scene) else { return };
+        // Whoever touches it is the one that matters in this step.
+        let Seen { place, speed, left: looks_left, .. } = self.seen(scene, touch);
+        let (speed, depth) = ([X, DEPTH].map(|i| speed[i]), whole(place[DEPTH]));
         self.boss.wait = self.boss.wait.wrapping_add(1);
         // Here it is how long it has not hit.
         self.boss.falling = self.boss.falling.wrapping_add(1);
@@ -74,7 +75,7 @@ impl Enemy {
             self.begin(rules, self.animation + STRIKE, self.left());
             return self.show_claws(rules, scene);
         }
-        if self.dodge(rules, scene) {
+        if self.dodge(rules, scene, jumps) {
             return;
         }
         if self.boss.wait >= 10 {
@@ -97,9 +98,11 @@ impl Enemy {
                 }
                 let seen = self.screen[0] as i16;
                 if !(0x80..0x1C0).contains(&seen) {
+                    let fast = self.fast();
                     self.speed[X] = if seen < 0x120 { 4 * ONE } else { -4 * ONE };
-                    self.speed[DEPTH] = if (depth as u16) < 0x38 { 4 * ONE } else { -4 * ONE };
-                    (self.boss.coming, self.boss.plan) = (0x28, plan::COME_IN);
+                    self.speed[DEPTH] = if (depth as u16) < 0x38 { fast } else { -fast };
+                    let steps = if self.boss.pair == 2 { 0x22 } else { 0x28 };
+                    (self.boss.coming, self.boss.plan) = (steps, plan::COME_IN);
                     return self.slide_on();
                 }
                 // It only goes to those who do not look at it.
@@ -107,16 +110,16 @@ impl Enemy {
                     return self.keep_distance(speed);
                 }
                 let near = along < 0x48 && across < 0x20;
-                self.go_beside_player(if near { 0 } else { 4 * ONE });
+                self.go_beside_player(if near { 0 } else { self.fast() });
             }
             plan::GO => {
-                if self.dodge(rules, scene) {
+                if self.dodge(rules, scene, jumps) {
                     return;
                 }
                 if (depth as u16) < 0x14 || along < 0x19 {
                     self.boss.plan = plan::WANDER;
                 }
-                self.go_beside_player(4 * ONE);
+                self.go_beside_player(self.fast());
             }
             _ => {
                 self.boss.coming = self.boss.coming.wrapping_sub(1);
@@ -126,6 +129,55 @@ impl Enemy {
                 self.slide_on();
             }
         }
+    }
+
+    /// The second one of two goes a bit faster.
+    fn fast(&self) -> i32 {
+        4 * ONE + if self.boss.pair == 2 { HALF } else { 0 }
+    }
+
+    /// Which player it looks for, and whether that one jumps to it.
+    pub(super) fn choose_for_claws(&mut self, scene: &Scene) -> (u8, bool) {
+        const SAFE: [i16; 2] = [0x68, 0x78];
+        const BESIDE: i16 = 0x12;
+        if self.boss.hold != 0 {
+            return (self.target, false);
+        }
+        let players = [0, 1].map(|seat| scene.see_fighter(seat));
+        let chosen = if !(players[0].counted && players[1].counted) {
+            players[1].counted
+        } else if let Some(seat) = players.iter().position(|player| jumps(player)) {
+            seat == 1
+        } else {
+            let far =
+                |i: usize| players.map(|it| whole(it.place[i]).wrapping_sub(whole(self.place[i])));
+            let (along, across) = (far(X), far(DEPTH).map(i16::wrapping_abs));
+            let faces = [0, 1].map(|i| (along[i] >= 0) == (players[i].animation & 2 != 0));
+            let along = along.map(i16::wrapping_abs);
+            let away = [0, 1].map(|i| along[i] as u16 >= SAFE[i] as u16);
+            // One of them is far, and the other one is beside it.
+            let beside = match away {
+                [true, false] if across[1] < BESIDE => Some(true),
+                [false, true] if across[0] < BESIDE => Some(false),
+                _ => None,
+            };
+            if beside.is_some() {
+                self.boss.falling = PATIENCE;
+            }
+            match (beside, self.boss.pair, faces) {
+                (Some(second), ..) => second,
+                (_, 1, _) => false,
+                (_, 2.., _) => true,
+                (.., [false, true]) => false,
+                (.., [true, false]) => true,
+                _ if self.boss.wait != 0 => self.boss.chosen == 1,
+                (.., [false, false]) => along[1] < along[0],
+                // It prefers the one that is further, if both look at it.
+                _ => along[1] >= along[0],
+            }
+        };
+        self.boss.chosen = chosen.into();
+        (self.boss.chosen, jumps(players[usize::from(chosen)]))
     }
 
     fn go_beside_player(&mut self, speed: i32) {
@@ -138,14 +190,21 @@ impl Enemy {
     fn keep_distance(&mut self, player: [i32; 2]) {
         let along = self.boss.far[X];
         let left = self.boss.side[X];
-        if along <= 0x78 {
+        let second = self.boss.pair == 2;
+        let [near, far] = if second { [0x88, 0x98] } else { [0x78, 0x90] };
+        if along <= near {
             self.speed[X] = if left { ONE } else { -ONE };
-        } else if along >= 0x90 {
+        } else if along >= far {
             self.speed[X] = if left { -ONE } else { ONE };
         }
         let goes = whole(player[X]) != 0;
         self.speed[DEPTH] = match player[DEPTH] {
             0 if goes => -ONE,
+            speed if second => {
+                // The program adds only to the fraction.
+                let speed = -speed;
+                speed & !0xFFFF | speed.wrapping_add(HALF) & 0xFFFF
+            }
             speed => -speed,
         };
         self.slide_on();
@@ -164,9 +223,9 @@ impl Enemy {
     }
 
     /// If somebody jumps to it, it goes out of their way. Says whether it does.
-    fn dodge(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+    fn dodge(&mut self, rules: &Rules, scene: &mut Scene, jumps: bool) -> bool {
         let [along, across] = self.boss.far;
-        if !jumps(scene) || across >= 0x12 || along >= 0x78 {
+        if !jumps || across >= 0x12 || along >= 0x78 {
             return false;
         }
         self.speed[DEPTH] = if self.boss.side[DEPTH] { -4 * ONE } else { 4 * ONE };
@@ -183,6 +242,7 @@ impl Enemy {
     pub(super) fn strike_with_claws(&mut self, rules: &Rules, scene: &mut Scene) {
         const LAST_FRAME: u8 = 0x13;
         self.struck &= super::struck::DOWN;
+        scene.turn_to(self.boss.chosen);
         self.see_whether_barred(scene);
         for i in [X, DEPTH] {
             self.see(i, whole(scene.player.place[i]));
@@ -192,10 +252,13 @@ impl Enemy {
             // This knocks down.
             scene.player.message = 1;
         }
+        let seen = self.seen(scene, touch);
         let [along, across] = self.boss.far;
         match self.boss.plan {
             part::STAND => {
-                if !self.dodge(rules, scene) && self.frame == LAST_FRAME {
+                let jump = [&*scene.player, &*scene.mate].map(|it| it.counted && jumps(it));
+                let jumps = jump != [false; 2];
+                if !self.dodge(rules, scene, jumps) && self.frame == LAST_FRAME {
                     let x = whole(self.place[X]) + if self.left() { -8 } else { 8 };
                     set_whole(&mut self.place[X], x);
                     self.be_alone(rules);
@@ -203,7 +266,7 @@ impl Enemy {
             }
             part::DODGE => {
                 self.boss.dodges = true;
-                if !jumps(scene) || across >= 0x1A {
+                if !seen.jumps || across >= 0x1A {
                     self.boss.plan = part::SLIDE;
                 }
                 self.leave_echo(rules, scene);
@@ -217,7 +280,7 @@ impl Enemy {
                     self.animated = true;
                     return self.stand_still();
                 }
-                let beside = whole(scene.player.place[X]) + 0x18;
+                let beside = whole(seen.place[X]) + 0x18;
                 let left = beside < whole(self.place[X]);
                 self.speed[X] = if left { -8 * ONE } else { 8 * ONE };
                 self.avoid();
@@ -265,11 +328,16 @@ impl Enemy {
     }
 
     fn leave_echo(&self, rules: &Rules, scene: &mut Scene) {
-        const STEPS: u8 = 5;
         let Some(slot) = free(scene) else { return };
+        // There are fewer of them when there are more people.
+        let steps = match self.boss.pair {
+            0 if scene.player.counted && scene.mate.counted => 4,
+            0 => 5,
+            _ => 3,
+        };
         let mut echo = Self::new(ECHO, Doing::Carried);
         echo.begin(rules, self.animation, self.left());
-        (echo.attributes, echo.frame, echo.boss.wait) = (LOOKS, self.frame, STEPS);
+        (echo.attributes, echo.frame, echo.boss.wait) = (LOOKS, self.frame, steps);
         for (its, mine) in echo.place.iter_mut().zip(self.place) {
             set_whole(its, whole(mine));
         }
@@ -288,9 +356,9 @@ fn free(scene: &Scene) -> Option<usize> {
     (usize::from(scene.index) + 1..PLACES).find(|slot| scene.others[*slot].is_none())
 }
 
-/// Whether the player hits from the air.
-fn jumps(scene: &Scene) -> bool {
-    matches!(scene.player.state as u8, 0x16 | 0x17 | 0x42 | 0x43)
+/// Whether a player hits from the air.
+pub(super) fn jumps(player: &Fighter) -> bool {
+    matches!(player.state as u8, 0x16 | 0x17 | 0x42 | 0x43)
 }
 
 #[cfg(test)]
@@ -361,7 +429,7 @@ mod tests {
         let energy = street.world.others[0].unwrap().energy;
         let struck = |street: &mut Street, damage| {
             let boss = &mut street.world.others[0].as_mut().unwrap().boss;
-            (boss.damage, boss.attacker) = (damage, Some(super::super::Who::Player));
+            (boss.damage, boss.attacker) = (damage, Some(super::super::Who::Player(0)));
             street.step(NOTHING);
             assert_eq!(street.doing(0), Some(Doing::Hurt));
         };
