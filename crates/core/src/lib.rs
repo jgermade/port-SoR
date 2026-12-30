@@ -14,6 +14,7 @@ pub mod enemy;
 pub mod game;
 pub mod ground;
 pub mod inflate;
+pub mod orders;
 pub mod pack;
 pub mod palette;
 pub mod player;

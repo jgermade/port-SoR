@@ -10,7 +10,8 @@ use super::{
 use crate::{
     DataError,
     ground::Floor,
-    player::{Around, ENERGY, Fighter, Slot, one_more},
+    orders::noise,
+    player::{ENERGY, Fighter, Slot, one_more},
     rom::Rom,
 };
 use core::ops::Range;
@@ -330,7 +331,8 @@ impl Enemy {
     }
 
     /// The arrow, which blinks until the picture moves.
-    fn point(&mut self, rules: &Rules, around: &Around) -> bool {
+    fn point(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        let around = scene.around;
         const TIMES: u8 = 4;
         const DEPTH_IN_PICTURE: i16 = 113;
         let last = around.ground.round == LAST;
@@ -345,6 +347,7 @@ impl Enemy {
         }
         if self.doing == Doing::Show {
             self.timer = TIMES;
+            scene.orders.ask(noise::ARROW);
             (self.doing, self.left_steps, self.visible) = (Doing::Shown, 12, true);
             return true;
         }
@@ -358,6 +361,7 @@ impl Enemy {
             }
             Doing::Hidden if self.timer != 0 => {
                 self.timer -= 1;
+                scene.orders.ask(noise::ARROW);
                 (self.doing, self.left_steps, self.visible) = (Doing::Shown, 12, true);
             }
             Doing::Hidden => {
@@ -389,7 +393,7 @@ impl Enemy {
             BARREL => self.barrel(rules, scene),
             SHADOW => return self.be_a_shadow(rules, scene),
             SPARK => return self.shine(rules),
-            ARROW => return self.point(rules, scene.around),
+            ARROW => return self.point(rules, scene),
             SHARD => {
                 if self.doing == Doing::Appear {
                     self.appear(rules, Doing::Drop, 4)
@@ -403,6 +407,11 @@ impl Enemy {
                 let stays = self.prize(rules, scene);
                 if self.second_timer != 0 {
                     self.give(rules, scene.player);
+                    scene.orders.ask(match self.kind {
+                        BEEF | APPLE => noise::FOOD,
+                        LIFE => noise::LIFE,
+                        _ => noise::PRIZE,
+                    });
                     return false;
                 }
                 stays
@@ -833,6 +842,7 @@ impl Enemy {
 
     fn be_broken(&mut self, rules: &Rules, scene: &mut Scene) {
         self.solid = false;
+        scene.orders.ask(noise::BREAK);
         self.leave(scene);
         (self.blinks.1, self.doing, self.animated) = (10, Doing::Break, true);
         let mut place = self.place;
@@ -958,6 +968,7 @@ pub(super) mod tests {
         boxes::{Range, Volume},
         enemy::{self, tests::enemy},
         ground::Ground,
+        orders::Orders,
         player::{
             self, Around, ONE, Pad, State, button,
             tests::{around, fighter},
@@ -1041,6 +1052,46 @@ pub(super) mod tests {
         pub fn count(&self, kind: u8) -> usize {
             self.world.others.iter().flatten().filter(|other| other.kind == kind).count()
         }
+    }
+
+    /// What is heard with these buttons, and then with none, for some steps.
+    fn heard(street: &mut Street, pad: Pad, steps: usize) -> alloc::vec::Vec<u8> {
+        street.world.orders = Orders::default();
+        for step in 0..steps {
+            street.step(if step == 0 { pad } else { NOTHING });
+        }
+        street.world.orders.iter().collect()
+    }
+
+    #[test]
+    fn what_happens_is_heard() {
+        let mut street = Street::new();
+        assert_eq!(heard(&mut street, NOTHING, 5), []);
+        assert_eq!(heard(&mut street, HIT, 40), [noise::SWING]);
+        let jump = Pad { held: button::C, pressed: button::C };
+        assert_eq!(heard(&mut street, jump, 100), [noise::JUMP, noise::LAND]);
+        for (kind, noise) in [(APPLE, noise::FOOD), (LIFE, noise::LIFE), (GOLD, noise::PRIZE)] {
+            street = Street::new();
+            street.put(40, kind, 210);
+            heard(&mut street, NOTHING, 2);
+            assert_eq!(heard(&mut street, HIT, 2), [noise]);
+        }
+        // An enemy that dies cries once, and falls twice.
+        street.world.others[0] = Some(enemy(260));
+        let enemy = street.world.others[0].as_mut().unwrap();
+        (enemy.doing, enemy.energy) = (Doing::Down, -1);
+        let cries = [noise::HIT, noise::CRY[0], noise::CRASH];
+        assert_eq!(heard(&mut street, NOTHING, 100), cries);
+        // The player lands badly, and does not get up.
+        street.world.player.energy = 0;
+        assert_eq!(heard(&mut street, NOTHING, 60), [noise::DIE[0], noise::CRASH]);
+    }
+
+    #[test]
+    fn weapons_are_heard() {
+        assert_eq!(heard(&mut Street::armed(PEPPER), HIT, 8)[0], noise::THROW);
+        let long = [noise::SWING_LONG, noise::SWING];
+        assert_eq!(heard(&mut Street::armed(PIPE), HIT, 8), long);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::{
     DEPTH, Doing, Enemy, FALLING, HEIGHT, HITTING, Rules, STAND, Scene, Who, X, set_whole, shutter,
     whole,
 };
-use crate::{ground::Floor, player::State};
+use crate::{ground::Floor, orders::noise, player::State};
 
 /// The box from which it tries to hit.
 const TRIES: u8 = 0x22;
@@ -42,6 +42,7 @@ impl Enemy {
             if self.energy < 0 {
                 return self.go(Doing::Down);
             }
+            scene.orders.ask(noise::WHIPPER);
             self.begin_to_player(rules, FALLING, scene.player);
             (self.frame, self.animated, self.timer) = (3, false, 0x80);
         }

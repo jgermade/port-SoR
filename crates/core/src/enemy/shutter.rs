@@ -4,7 +4,7 @@
 //! first object. [`Enemy::behavior`] is the number of the piece, and the last one is 0.
 
 use super::{Doing, Enemy, HEIGHT, Rules, STAND, Scene, Who, X, set_whole, thing, whole};
-use crate::player::Slot;
+use crate::{orders::noise, player::Slot};
 
 /// The kind of these objects.
 pub const KIND: u8 = 0x54;
@@ -108,6 +108,7 @@ impl Enemy {
                 return true;
             }
             self.done |= 1 << BEGUN;
+            scene.orders.ask(noise::SHUTTER);
             set_whole(&mut self.speed[HEIGHT], -1);
         }
         self.timer = self.timer.wrapping_sub(1);

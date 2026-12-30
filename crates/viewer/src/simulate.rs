@@ -7,6 +7,7 @@ use crate::{
 use port_sor_core::{
     enemy::{self, Doing, Enemy, Who, kind, thing},
     ground::Ground,
+    orders::Orders,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
     police::{self, Police},
     rom::Rom,
@@ -139,6 +140,7 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         shadow: has(1, 5),
         lives: ram[LIVES],
         score: score(ram),
+        orders: Orders::default(),
     })
 }
 
@@ -216,6 +218,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         no_shadow: object[1] & 0x40 != 0,
         armed: armed && object[0x48] & 8 != 0,
         weapon: if armed { slot(word(object, 0x6A)) } else { None },
+        cried: enemy && object[0x48] & 16 != 0,
         holder: if thing && !arrow { who(0x52) } else { None },
         contact: only(thing, 0x7C),
         broken: object[0] == thing::kind::BOTTLE && object[0x54] != 0,

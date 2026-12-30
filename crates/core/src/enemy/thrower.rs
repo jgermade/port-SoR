@@ -4,7 +4,10 @@ use super::{
     DEPTH, Doing, Enemy, HEIGHT, LIFT, Rules, STAND, Scene, X, negate_whole, set_whole, struck,
     whole,
 };
-use crate::player::{Contact, ONE, State};
+use crate::{
+    orders::noise,
+    player::{Contact, ONE, State},
+};
 
 /// The animations that only this kind has.
 const THROWING: u8 = 0x14;
@@ -194,6 +197,7 @@ impl Enemy {
                     return;
                 }
                 self.animated = false;
+                scene.orders.ask(noise::SLIDE);
                 self.speed[X] = if self.left() { -7 * ONE } else { 7 * ONE };
                 self.speed[DEPTH] = 0;
             }

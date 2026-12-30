@@ -2,6 +2,7 @@
 //! `$22`.
 
 use super::{DEPTH, Doing, Enemy, Rules, Scene, X, kind, thing, whole};
+use crate::orders::noise;
 
 /// The animations that only these kinds have.
 const WALKING_WITH_KNIFE: u8 = 0x1C;
@@ -160,8 +161,10 @@ impl Enemy {
         if self.first(0) {
             (self.animated, self.pace) = (true, 0x300);
         }
-        if self.is_touched(rules, scene).is_none() {
-            return;
+        match self.is_touched(rules, scene) {
+            None => return,
+            Some(true) => scene.orders.ask(noise::STABBED),
+            Some(false) => {}
         }
         let reach =
             |this: &Self, player: &_| this.reaches(rules, STAB + u8::from(this.left()), player);
@@ -204,6 +207,7 @@ impl Enemy {
             self.done |= 1 << 1;
             self.tell_weapon(scene, thing::order::THROWN);
             self.armed = false;
+            scene.orders.ask(noise::THROW);
         }
         if self.frame == 2 {
             self.go(Doing::Decide);
@@ -245,9 +249,8 @@ impl Enemy {
         if self.is_touched(rules, scene).is_none() {
             return;
         }
-        if self.frame == 1 {
-            // It is heard now.
-            self.done |= 1 << 1;
+        if self.frame == 1 && self.first(1) {
+            scene.orders.ask(noise::SWING_LONG);
         }
         if self.frame == END {
             self.go(Doing::Decide);

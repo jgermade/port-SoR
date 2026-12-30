@@ -10,6 +10,7 @@ use crate::{
         thing::{kind::ARROW, show_sign},
     },
     ground::Ground,
+    orders::{Orders, noise},
     player::{Around, Fighter, Obstacle, Pad, Rules, State, whole},
     rom::Rom,
     round::Round,
@@ -95,6 +96,8 @@ pub struct Game {
     /// The points that are seen: those that there were after the part of the player.
     score: u32,
     screen: Screen,
+    /// What the last step has asked the sound for.
+    pub orders: Orders,
 }
 
 /// Those that cannot be walked through.
@@ -165,10 +168,13 @@ impl Game {
             score: 0,
             seen_time: time_for(number, 0),
             screen,
+            orders: Orders::default(),
             rom,
         };
         // The objects act once before the picture comes.
         game.objects(true, &[])?;
+        game.orders = core::mem::take(&mut game.world.orders);
+        game.orders.ask(game.music());
         game.show(game.moment)?;
         Ok(game)
     }
@@ -176,6 +182,21 @@ impl Game {
     /// A step of the game, with the buttons.
     pub fn step(&mut self, pad: Pad) -> Result<(), DataError> {
         let before = self.moment;
+        self.orders = Orders::default();
+        self.advance(pad)?;
+        self.orders.add(core::mem::take(&mut self.world.orders));
+        if self.moment == Moment::Over {
+            return Ok(());
+        }
+        self.show(before)
+    }
+
+    /// The number of the music of the round.
+    fn music(&self) -> u8 {
+        noise::MUSIC[usize::from(self.ground.round) % noise::MUSIC.len()]
+    }
+
+    fn advance(&mut self, pad: Pad) -> Result<(), DataError> {
         match self.moment {
             Moment::Over => return Ok(()),
             Moment::Coming(left) => {
@@ -188,11 +209,15 @@ impl Game {
             Moment::Late(left) => {
                 self.steps = self.steps.wrapping_add(1);
                 self.unpack()?;
+                if left == LATE {
+                    self.orders.ask(noise::TIME_OVER);
+                }
                 self.moment = Moment::Late(left - 1);
                 if left == 1 {
                     self.moment = Moment::Playing;
                     self.time.0 = TIME_AFTER;
                     self.world.player.energy = 0;
+                    self.orders.ask(self.music());
                 }
             }
             Moment::Playing => {
@@ -214,7 +239,7 @@ impl Game {
                 }
             }
         }
-        self.show(before)
+        Ok(())
     }
 
     /// The colors of the picture, by rows.
@@ -239,6 +264,9 @@ impl Game {
         if *left == 0 {
             (*time, *left) = (less(*time), TIME_STEPS);
             self.seen_time = *time;
+            if *time == 0 {
+                self.orders.ask(noise::FAREWELL);
+            }
         }
     }
 
@@ -269,13 +297,18 @@ impl Game {
         };
         let player = &mut self.world.player;
         if player.has_fallen() || player.is_lost() {
-            if player.has_fallen() && player.energy != 0 {
-                player.lose_life();
+            if player.has_fallen() {
+                if player.energy != 0 {
+                    player.lose_life();
+                }
+                player.cry(&self.players);
             }
             if player.lives == 0 {
                 self.moment = Moment::Over;
+                self.orders.ask(noise::FAREWELL);
                 return Ok(());
             }
+            self.world.take_orders();
             self.world.knock_all();
             let player = &mut self.world.player;
             player.come_in(&self.players, around.camera[0]);
@@ -291,6 +324,7 @@ impl Game {
         if self.extra < EXTRA_LIVES && player.score >= first + more * u32::from(self.extra) {
             self.extra += 1;
             player.gain_life();
+            self.orders.ask(noise::LIFE);
         }
         self.score = player.score;
         Ok(())

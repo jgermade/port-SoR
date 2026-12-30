@@ -12,6 +12,7 @@ use crate::{
         thing::{self, kind, order},
     },
     ground::{Floor, Ground},
+    orders::{Orders, noise},
     police::{self, Police},
     rom::Rom,
     sprite::Animation,
@@ -611,6 +612,8 @@ pub struct Fighter {
     pub lives: u8,
     /// Points.
     pub score: u32,
+    /// What this step asks the sound for. [`crate::world::World`] takes it, so it is empty between steps.
+    pub orders: Orders,
 }
 
 /// Number of an object that is not a player.
@@ -724,6 +727,7 @@ impl Fighter {
             shadow: false,
             lives,
             score: 0,
+            orders: Orders::default(),
         }
     }
 
@@ -731,7 +735,7 @@ impl Fighter {
     pub(crate) fn come_in(&mut self, rules: &Rules, camera: i16) {
         const SAFE: u8 = 48;
         const DEPTH_IN: i16 = 64;
-        *self = Self { score: self.score, ..Self::new(self.lives) };
+        *self = Self { score: self.score, orders: self.orders, ..Self::new(self.lives) };
         (self.safe, self.returning) = (Some(SAFE), true);
         self.place = [camera, DEPTH_IN, 0].map(|at| i32::from(at) << 16);
         self.speed[HEIGHT] = 3 * ONE / 2;
@@ -939,6 +943,8 @@ impl Fighter {
         let left = whole(self.place[X]) as u16 >= from as u16;
         let falls = how == 1 || self.speed[HEIGHT] != 0;
         if falls {
+            let whip = enemy.kind == crate::enemy::kind::WHIPPER;
+            self.orders.ask(if whip { noise::WHIPPED } else { noise::HURT });
             self.left = left;
         }
         if self.energy == 0 {
@@ -950,6 +956,7 @@ impl Fighter {
             self.change(rules, State::Knocked);
             self.speed[HEIGHT] = -5 * ONE;
         } else {
+            self.orders.ask(noise::HURT);
             self.begin(rules, State::Stunned, left);
             self.down_steps = 10;
         }
@@ -1001,13 +1008,14 @@ impl Fighter {
         self.bounces = 0;
         self.change(rules, State::Die);
         self.speed[HEIGHT] = -9 * ONE;
+        self.cry(rules);
         if self.lives != 0 {
             self.lives = one_less(self.lives);
         }
     }
 
     fn act(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
-        let contact = self.contact;
+        let (contact, before) = (self.contact, self.frame);
         match self.state {
             State::Stand => {
                 self.speed[HEIGHT] = 0;
@@ -1073,6 +1081,7 @@ impl Fighter {
                 if pad.pressed & button::B != 0 {
                     self.keep_speed = true;
                     self.follow(rules, State::JumpAttack);
+                    self.shout(rules);
                 }
             }
             State::Land | State::ArmedLand => {
@@ -1096,6 +1105,7 @@ impl Fighter {
             State::Hit1 | State::Hit2 | State::Hit3 => self.hit(rules, pad, others),
             State::Hit4 => {
                 self.advance(rules);
+                self.swing(before);
                 if rules.number == BLAZE && self.frame >= 3 {
                     self.leap_back();
                 } else if self.frame == 4 {
@@ -1104,6 +1114,7 @@ impl Fighter {
             }
             State::BackAttack | State::ArmedBackAttack => {
                 self.advance(rules);
+                self.swing(before);
                 if self.frame == 3 {
                     self.choose(rules, pad, others);
                 }
@@ -1188,6 +1199,9 @@ impl Fighter {
             }
             State::Knee3 => {
                 self.advance(rules);
+                if self.frame == if rules.number == BLAZE { 3 } else { 1 } && self.frame != before {
+                    self.orders.ask(noise::KNEE[usize::from(rules.number)]);
+                }
                 if rules.number == BLAZE && self.frame >= 3 {
                     self.held = None;
                     self.leap_back();
@@ -1222,6 +1236,7 @@ impl Fighter {
 
     /// Using what they have in the hands.
     fn strike(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+        let before = self.frame;
         self.advance(rules);
         if self.state == State::Swing
             && self.frame == 1
@@ -1231,6 +1246,9 @@ impl Fighter {
         {
             weapon.second_timer = order::THROWN;
             self.armed = 0;
+            self.orders.ask(noise::THROW);
+        } else {
+            self.swing(before);
         }
         if self.frame == if self.state == State::Strike { 3 } else { 2 } {
             self.choose(rules, pad, others);
@@ -1238,7 +1256,9 @@ impl Fighter {
     }
 
     fn hit(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+        let before = self.frame;
         self.advance(rules);
+        self.swing(before);
         if self.contact == Contact::Landed {
             (self.landed, self.series_steps) = (true, 10);
         }
@@ -1271,12 +1291,16 @@ impl Fighter {
             return self.rest(rules, state);
         }
         if has(pad.pressed, button::C) {
+            self.orders.ask(noise::JUMP);
             return self.rest(rules, State::JumpStart);
         }
         if armed {
             if has(pad.pressed, button::B) {
                 if !self.take(rules, others) {
                     let state = self.choose_strike(others);
+                    if state == State::Strike {
+                        self.orders.ask(noise::SWING_LONG);
+                    }
                     self.change(rules, state);
                 }
                 return;
@@ -1431,6 +1455,7 @@ impl Fighter {
         }
         let behind = self.state == State::HoldBack;
         if pad.pressed & button::C != 0 {
+            self.orders.ask(noise::JUMP);
             self.passing_back = behind;
             return self.change(rules, if behind { State::VaultBack } else { State::Vault });
         }
@@ -1439,9 +1464,11 @@ impl Fighter {
         let away = if left { !self.left } else { right && self.left };
         if pad.pressed & button::B != 0 {
             if behind {
+                self.shout(rules);
                 return self.change(rules, State::Suplex);
             }
             if away {
+                self.shout(rules);
                 return if rules.number == BLAZE {
                     self.change(rules, State::ThrowOver);
                 } else {
@@ -1520,6 +1547,7 @@ impl Fighter {
             }
         }
         if pad.pressed & button::C != 0 {
+            self.orders.ask(noise::JUMP);
             return self.change(rules, State::Kick);
         }
         self.wait_free(rules, others);
@@ -1582,6 +1610,7 @@ impl Fighter {
             let state = if self.state == State::Vault { State::HoldBack } else { State::Hold };
             self.begin(rules, state, !self.left);
         }
+        self.orders.ask(noise::LAND);
     }
 
     /// Whether there is something where they would come down.
@@ -1613,6 +1642,22 @@ impl Fighter {
         set_whole(&mut self.place[X], whole(enemy.place[X]) + x);
         set_whole(&mut self.place[HEIGHT], whole(enemy.place[HEIGHT]) + up);
         set_whole(&mut self.place[DEPTH], whole(enemy.place[DEPTH]));
+    }
+
+    /// A hit goes through the air when its second frame begins.
+    fn swing(&mut self, before: u8) {
+        if self.frame == 1 && before != 1 {
+            self.orders.ask(noise::SWING);
+        }
+    }
+
+    fn shout(&mut self, rules: &Rules) {
+        self.orders.ask(noise::SHOUT[usize::from(rules.number)]);
+    }
+
+    /// What is heard when a life is lost.
+    pub(crate) fn cry(&mut self, rules: &Rules) {
+        self.orders.ask(noise::DIE[usize::from(rules.number)]);
     }
 
     /// Looks to a side, without beginning the animation again.
@@ -1840,6 +1885,7 @@ impl Fighter {
         if !dies {
             self.hurt &= self.state != State::Knocked;
             if self.state != State::Knocked || core::mem::take(&mut self.on_feet) {
+                self.orders.ask(noise::LAND);
                 (self.owed, self.speed[HEIGHT]) = (None, 0);
                 self.rest(rules, State::Land);
                 return false;
@@ -1857,6 +1903,7 @@ impl Fighter {
                 return false;
             }
         }
+        self.orders.ask(noise::CRASH);
         if self.bounces < 2 {
             const BOUNCING: u8 = 0x54;
             self.animation = BOUNCING | u8::from(self.left) << 1;
@@ -2010,6 +2057,7 @@ pub(crate) mod tests {
             shadow: false,
             lives: 3,
             score: 0,
+            orders: Orders::default(),
         }
     }
 

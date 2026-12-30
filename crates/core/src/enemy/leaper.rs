@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     ground::Floor,
+    orders::noise,
     player::{Contact, ONE},
 };
 
@@ -74,6 +75,7 @@ impl Enemy {
         if floor != Floor::Air {
             set_whole(&mut self.place[HEIGHT], level as i16);
             (self.behavior, self.speed[HEIGHT]) = (0, 0);
+            scene.orders.ask(noise::LAND);
             self.go(Doing::Follow);
         }
     }
@@ -94,6 +96,7 @@ impl Enemy {
     /// Turns in the air, and lands on its feet.
     pub(super) fn flip(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
+            scene.orders.ask(noise::HIT);
             set_whole(&mut self.speed[X], 5);
             set_whole(&mut self.speed[HEIGHT], -10);
             self.animated = true;
@@ -246,6 +249,7 @@ impl Enemy {
                 return;
             }
             self.animated = false;
+            scene.orders.ask(noise::JUMP);
             self.begin_to_player(rules, PUNCHING, scene.player);
             self.speed[X] = if self.left() { -7 * ONE } else { 7 * ONE };
             self.speed[HEIGHT] = -3 * ONE;
@@ -263,6 +267,7 @@ impl Enemy {
             if !self.fall(scene) {
                 return;
             }
+            scene.orders.ask(noise::LAND);
             self.done |= 1 << 1;
             self.animated = true;
         }
@@ -286,6 +291,7 @@ impl Enemy {
     pub(super) fn kick(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.animated = true;
+            scene.orders.ask(noise::JUMP);
             self.begin_to_player(rules, KICKING, scene.player);
             self.speed[HEIGHT] = -10 * ONE;
             self.speed[X] = if self.left() { -10 * ONE } else { 10 * ONE };
@@ -305,6 +311,7 @@ impl Enemy {
         }
         self.fly_ahead(scene.around);
         if self.fall(scene) {
+            scene.orders.ask(noise::LAND);
             self.go(Doing::Decide);
         }
     }
@@ -314,6 +321,7 @@ impl Enemy {
         const LAST: u8 = 5;
         if self.first(0) {
             self.animated = true;
+            scene.orders.ask(noise::JUMP);
             self.begin_to_player(rules, LEAPING, scene.player);
             let after_hit = self.has_done(2);
             let (up, along) = if after_hit { (-14 * ONE, -3 * ONE) } else { (-16 * ONE, 5 * ONE) };
@@ -326,6 +334,7 @@ impl Enemy {
         self.fly_ahead(scene.around);
         if self.fall(scene) {
             self.speed[HEIGHT] = 0;
+            scene.orders.ask(noise::LAND);
             self.go(Doing::Follow);
         }
     }

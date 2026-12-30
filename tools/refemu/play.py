@@ -14,6 +14,8 @@ those bits in what says how they behave, for what they seldom do.
 THINGS=STEPS changes the RAM so that something appears near the player every so many steps: weapons, what gives
 energy and the like, and barrels with one of them inside.
 
+LOG_ORDERS=1 changes the ROM so that the sounds that the game asks for are in the RAM as well (see `with_order_log`).
+
 BOT=SEED has the first player go to the enemies and hit them, so that rounds end; the buttons of the script count until
 the game begins. They have nine lives.
 
@@ -46,6 +48,7 @@ PLAYER = 0xB800
 THING_PLACES = range(0xD080, 0xCC80, -SIZE)
 BARREL, THINGS = 0x11, (0x08, 0x09, 0x0A, 0x0C, 0x11, 0x0B, 0x47, 0x11, 0x08, 0x4B, 0x0C, 0x4C, 0x11, 0x4F, 0x09, 0x3F, 0x40)
 SOUND_ORDERS = 0xF00A  # Three bytes.
+LOG_CODE = 0x7FF10  # Free in the ROM.
 ASK = 0x1069E  # The routine that puts something there.
 CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
@@ -111,10 +114,28 @@ def without_own_orders(rom):
         for size, order in (4, b"\x11\xfc"), (4, b"\x11\xfb"), (2, b"\x11\xc7"):
             if rom[at - size:at - size + 2] == order:
                 rom[at - size:at + 2] = b"\x4e\x71" * (size // 2 + 1)  # nop
-    # The game stops if the sum of its words is not that of the header.
+    return with_sum(rom)
+
+
+def with_sum(rom):
+    """The game stops if the sum of its words is not that of the header."""
     total = sum(rom[0x200::2]) * 256 + sum(rom[0x201::2])
     rom[0x18E:0x190] = (total & 0xFFFF).to_bytes(2)
     return bytes(rom)
+
+
+def with_order_log(rom):
+    """The ROM of the first game, but its routine for asking for a sound writes down the orders, in RAM that the game
+    does not use: how many at $FFFD00, and at $FFFD10 the last 16. Each one has the order, the object in A0 as a word at
+    2, and where it comes from as a long at 4."""
+    rom = bytearray(rom)
+    # This is ours: MOVEM.L D6/A6,-(A7); the place of the entry in A6; the entry; one more; and on with the routine.
+    code = bytes.fromhex("48E70202 7C0F CC78FD00 E74E 4DF8FD10 DCC6 1CC7 421E 3CC8 2CAF0008 5278FD00 7C02")
+    code += b"\x4e\xf9" + (ASK + 6).to_bytes(4)
+    assert set(rom[LOG_CODE:LOG_CODE + len(code)]) <= {0, 0xFF}, "that place is not free"
+    rom[LOG_CODE:LOG_CODE + len(code)] = code
+    rom[ASK:ASK + 6] = b"\x4e\xf9" + LOG_CODE.to_bytes(4)
+    return with_sum(rom)
 
 
 def main():
@@ -136,6 +157,8 @@ def main():
         rom = archive.read(archive.namelist()[0])
     if orders is not None:
         rom = without_own_orders(rom)
+    elif "LOG_ORDERS" in os.environ:
+        rom = with_order_log(rom)
     section = reads = steps = 0
     memory = picture = None
     frame = 0

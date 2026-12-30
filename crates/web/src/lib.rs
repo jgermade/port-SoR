@@ -11,11 +11,6 @@ use port_sor_core::{
 
 pub mod exports;
 
-/// The music of each round, by its number from 0 on.
-const MUSIC: [u8; 8] = [0x81, 0x8B, 0x84, 0x8C, 0x85, 0x89, 0x86, 0x88];
-/// The music goes away.
-const FAREWELL: u8 = 0xE1;
-
 /// Everything that the page sees.
 #[derive(Default)]
 pub struct Player {
@@ -53,13 +48,12 @@ impl Player {
     /// Begins a round.
     pub fn start(&mut self, setup: Setup) -> bool {
         let Some(rom) = self.rom else { return false };
-        let round = usize::from(setup.round);
         self.held = 0;
         let game = Game::new(rom.clone(), setup).and_then(|game| Ok((game, Sound::new(rom)?)));
         match game {
-            Ok((game, mut sound)) => {
-                sound.order(MUSIC[round % MUSIC.len()]);
+            Ok((game, sound)) => {
                 (self.game, self.sound) = (Some(game), Some(sound));
+                self.ask();
                 self.draw()
             }
             Err(error) => self.fail(error.to_string()),
@@ -83,15 +77,18 @@ impl Player {
         let pictures = match game.moment {
             Moment::Playing => 2,
             Moment::Coming(_) | Moment::Late(_) => 1,
-            Moment::Over => {
-                if let Some(sound) = &mut self.sound {
-                    sound.order(FAREWELL);
-                }
-                0
-            }
+            Moment::Over => 0,
         };
+        self.ask();
         self.draw();
         pictures
+    }
+
+    /// Gives the sound what the game asks for.
+    fn ask(&mut self) {
+        if let (Some(game), Some(sound)) = (&self.game, &mut self.sound) {
+            game.orders.iter().for_each(|number| sound.order(number));
+        }
     }
 
     /// The sound of the next picture. It goes on when the game waits.

@@ -4,6 +4,7 @@
 
 use crate::{
     enemy::{self, Doing, Enemy, Scene, Who, thing},
+    orders::Orders,
     player::{Around, Fighter, Pad, Rules, Slot},
     stage::Stage,
 };
@@ -31,6 +32,8 @@ pub struct World {
     pub(crate) frames: [Option<(u8, bool)>; OBJECTS],
     /// Whether the player is behind.
     pub(crate) player_behind: bool,
+    /// What this step has asked the sound for. Who counts the steps takes it.
+    pub orders: Orders,
 }
 
 impl World {
@@ -45,13 +48,20 @@ impl World {
             listed: [false; OBJECTS],
             frames: [None; OBJECTS],
             player_behind: false,
+            orders: Orders::default(),
         }
     }
 
     /// The first part.
     pub fn move_player(&mut self, rules: &Rules, pad: Pad, around: &Around) {
         self.player.step(rules, pad, around, &mut self.others);
+        self.take_orders();
         self.cast_player_shadow();
+    }
+
+    /// Those of the player.
+    pub(crate) fn take_orders(&mut self) {
+        self.orders.add(core::mem::take(&mut self.player.orders));
     }
 
     pub(crate) fn cast_player_shadow(&mut self) {
@@ -79,6 +89,7 @@ impl World {
             thrown: &mut self.thrown,
             random: &mut self.random,
             stage: &mut self.stage,
+            orders: &mut self.orders,
         };
         if enemy.act(rules, &mut scene) {
             self.listed[index] = enemy.visible;

@@ -7,6 +7,7 @@ use crate::{
 use port_sor_core::{
     enemy::Doing,
     game::{Game, Setup},
+    orders::{Orders, noise},
     palette::rgb,
     player::Pad,
     rom::Rom,
@@ -31,6 +32,12 @@ const TIME: [usize; 2] = [0xFB01, 0xFB59];
 const PAD: usize = PLAYER + 0x54;
 /// The value of [`DONE`] when the players have acted, but not the other objects.
 const PLAYERS_DONE: u8 = 2;
+/// Sounds that `play.py` has noted, if it was asked to: how many, and the last ones, with the number, who asked and from
+/// where.
+const ORDERS: usize = 0xFD00;
+const NOTES: usize = 0xFD10;
+/// Those of the streets of other rounds, which we do not have.
+const OF_STREETS: [u8; 2] = [0xC3, 0xCC];
 /// How many differences are told.
 const TOLD: u32 = 12;
 
@@ -103,6 +110,31 @@ fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<
         }
         tell(format!("object {index}"), format!("{ours:x?}"), format!("{theirs:x?}"));
     }
+    all
+}
+
+/// The sounds that the original has asked for since it had asked for `before`, without those of what we do not have.
+fn orders(ram: &[u8], before: u16) -> Orders {
+    const KEPT: u16 = 16;
+    const FIRST: usize = 0xB900;
+    let mut all = Orders::default();
+    let count = word(ram, ORDERS);
+    for number in before..count {
+        let note = &ram[NOTES + usize::from(number % KEPT) * 8..][..8];
+        let index = usize::from(word(note, 2)).checked_sub(FIRST).map(|at| at / 0x80);
+        let who = index.filter(|index| *index < OBJECTS).and_then(|index| read_other(ram, index));
+        if who.is_none_or(|who| who.doing != Doing::Foreign) && !OF_STREETS.contains(&note[0]) {
+            all.ask(note[0]);
+        }
+    }
+    all
+}
+
+/// Ours, without those that the original does not note: it writes the music and the end of the time by itself.
+fn noted(ours: &Orders) -> Orders {
+    let mut all = Orders::default();
+    let written = |number: &u8| (0x81..0xA0).contains(number) || *number == noise::TIME_OVER;
+    ours.iter().filter(|number| !written(number)).for_each(|number| all.ask(number));
     all
 }
 
@@ -180,6 +212,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
     let mut pad = Pad::default();
     let mut missing = BTreeMap::new();
     let (mut same, mut told, mut last) = (0, 0, None);
+    let (mut asked, mut sounds) = (0, 0);
     while file.read_exact(&mut ram).is_ok() {
         if ram[MODE] != PLAYING {
             game = None;
@@ -196,13 +229,25 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         last = Some(count);
         let Some(ours) = &mut game else {
             game = Some(begin(&rom, &ram)?);
+            asked = word(&ram, ORDERS);
             continue;
         };
+        let mut heard = Orders::default();
         while ours.steps != count {
             ours.step(pad)?;
+            noted(&ours.orders).iter().for_each(|number| heard.ask(number));
         }
         pictures.compare(ours)?;
-        let all = differences(ours, &ram, &mut missing);
+        let mut all = differences(ours, &ram, &mut missing);
+        // Without notes there is nothing to compare.
+        if word(&ram, ORDERS) != 0 {
+            let theirs = orders(&ram, asked);
+            asked = word(&ram, ORDERS);
+            sounds += theirs.iter().count();
+            if heard != theirs {
+                all.push(format!("the sounds: {heard:x?} | {theirs:x?}"));
+            }
+        }
         if all.is_empty() {
             same += 1;
             continue;
@@ -221,6 +266,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         println!("steps with objects that we do not have, by kind: {missing:x?}");
     }
     println!("{same} steps the same with only the buttons");
+    println!("{sounds} sounds");
     println!("{} pictures; {} differ", pictures.seen, pictures.different);
     if told == 0 && same > 0 && missing.is_empty() && pictures.different == 0 {
         Ok(())

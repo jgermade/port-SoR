@@ -15,6 +15,7 @@ use crate::{
     DataError,
     boxes::{BoxNumber, Owner, Volume},
     ground::Floor,
+    orders::{Orders, noise},
     player::{Around, Contact, Fighter, ONE, Placed, Slot, set_whole, whole},
     police,
     rom::Rom,
@@ -589,6 +590,8 @@ pub struct Enemy {
     pub armed: bool,
     /// The weapon that it had the last time.
     pub weapon: Option<Slot>,
+    /// It has cried because it dies.
+    pub cried: bool,
     /// Who has this weapon, or had it.
     pub holder: Option<Who>,
     /// What touched this thing since it acted, as the program has it. See [`thing`].
@@ -629,6 +632,7 @@ pub(crate) struct Scene<'a> {
     pub thrown: &'a mut [Option<Slot>; 5],
     pub random: &'a mut u32,
     pub stage: &'a mut Stage,
+    pub orders: &'a mut Orders,
 }
 
 const X: usize = 0;
@@ -706,6 +710,7 @@ impl Enemy {
             no_shadow: false,
             armed: false,
             weapon: None,
+            cried: false,
             holder: None,
             contact: 0,
             broken: false,
@@ -1370,6 +1375,9 @@ impl Enemy {
         };
         if struck {
             again = !self.first(5);
+            if !again {
+                scene.orders.ask(noise::HIT);
+            }
         }
         if again {
             match self.toucher {
@@ -1441,6 +1449,10 @@ impl Enemy {
     fn down(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.part = 0;
+            scene.orders.ask(noise::HIT);
+            if self.energy < 0 {
+                self.cry(scene);
+            }
             set_whole(&mut self.speed[X], if self.energy < 0 { 10 } else { 7 });
             set_whole(&mut self.speed[HEIGHT], -9);
             self.animated = true;
@@ -1463,6 +1475,7 @@ impl Enemy {
                     if !self.fall(scene) {
                         return;
                     }
+                    scene.orders.ask(noise::CRASH);
                 }
                 self.begin_to_player(rules, FALLING, scene.player);
                 self.animation ^= 2;
@@ -1472,6 +1485,7 @@ impl Enemy {
             _ => {
                 if self.first(1) {
                     self.animated = false;
+                    scene.orders.ask(noise::HIT);
                     self.be_thrown(scene);
                     self.begin_to_toucher(rules, FALLING, scene);
                     (self.frame, self.timer) = (1, 10);
@@ -1505,13 +1519,20 @@ impl Enemy {
             let fallen = whole(self.speed[HEIGHT]);
             let first = self.first(3);
             if first {
+                if self.energy < 0 {
+                    self.cry(scene);
+                }
                 (self.animated, self.frame) = (false, 2);
                 // It comes up less than it went down.
                 if !(0..6).contains(&fallen) {
                     set_whole(&mut self.speed[HEIGHT], 6);
+                    scene.orders.ask(noise::CRASH);
                 }
             }
             if first || self.first(4) {
+                if !first {
+                    scene.orders.ask(noise::CRASH);
+                }
                 let up = whole(self.speed[HEIGHT]);
                 let up = (up & !0xFF | i16::from((up as u8).wrapping_sub(1))).wrapping_neg();
                 set_whole(&mut self.speed[HEIGHT], up);
@@ -1569,6 +1590,7 @@ impl Enemy {
             3 => {
                 if self.grip != message {
                     self.grip = message;
+                    scene.orders.ask(noise::HIT);
                     if self.lose(scene.player.damage) {
                         return;
                     }
@@ -1592,6 +1614,7 @@ impl Enemy {
                 if scene.player.frame != 1 {
                     return;
                 }
+                scene.orders.ask(noise::HIT);
                 self.energy = self.energy.wrapping_sub(i16::from(scene.player.damage));
                 self.let_fall(0);
                 set_whole(&mut self.speed[X], 3);
@@ -1636,6 +1659,7 @@ impl Enemy {
                     }
                     self.done |= 1 << 4;
                     scene.stage.shaken = true;
+                    scene.orders.ask(noise::CRASH);
                 }
                 self.timer = self.timer.wrapping_sub(1);
                 if self.timer != 0 {
@@ -2141,10 +2165,22 @@ impl Enemy {
             height > BOTTOM || level == 0
         };
         if lost {
+            self.cry(scene);
             self.stop_being_thrown(scene);
             self.go(Doing::Die);
         }
         false
+    }
+
+    /// What is heard when it dies.
+    fn cry(&mut self, scene: &mut Scene) {
+        if !core::mem::replace(&mut self.cried, true) {
+            scene.orders.ask(if self.kind == kind::WHIPPER {
+                noise::WHIPPER
+            } else {
+                noise::CRY[usize::from(whole(self.place[X]) as u16 & 1)]
+            });
+        }
     }
 
     /// Now it hits the others.
