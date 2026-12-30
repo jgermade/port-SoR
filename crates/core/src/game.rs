@@ -12,6 +12,7 @@ use crate::{
     ground::Ground,
     orders::{Orders, noise},
     player::{Around, Fighter, Obstacle, Pad, Rules, State, whole},
+    police::{Police, Way},
     rom::Rom,
     round::Round,
     screen::Screen,
@@ -54,6 +55,8 @@ pub struct Setup {
     pub steps: u16,
     /// The points of the rounds before.
     pub score: u32,
+    /// Times that the player can call the police.
+    pub calls: u8,
 }
 
 /// What a game is waiting for.
@@ -163,6 +166,7 @@ impl Game {
         let mut fighter = Fighter::new(setup.lives);
         fighter.score = setup.score;
         fighter.come_in(&players, start[0]);
+        fighter.calls = setup.calls;
         let screen = Screen::new(&rom, number, map, &stage)?;
         let mut world = World::new(fighter);
         (world.others, world.stage, world.random) = (others, stage, setup.random);
@@ -250,11 +254,14 @@ impl Game {
             }
             Moment::Playing => {
                 self.steps = self.steps.wrapping_add(1);
-                if !self.world.stage.beaten {
+                let alone = self.world.police.is_none();
+                if alone && !self.world.stage.beaten {
                     self.pass_time();
                 }
                 self.watch_boss();
-                self.screen.call_second();
+                if alone {
+                    self.screen.call_second();
+                }
                 self.screen.cycle();
                 let obstacles = obstacles(&self.world.others);
                 self.players_part(pad, &obstacles)?;
@@ -263,7 +270,16 @@ impl Game {
                 }
                 self.objects(false, &obstacles)?;
                 self.unpack()?;
+                if let Some(police) = &mut self.world.police
+                    && let Some(colors) = police.colors.take()
+                {
+                    self.screen.police_colors(&self.rom, colors)?;
+                }
+                self.world.stage.loader.take_wanted(&self.round);
                 self.world.stage.loader.begin();
+                if self.world.police.is_some() {
+                    return Ok(());
+                }
                 self.program(false)?;
                 if self.world.stage.ends {
                     self.moment = Moment::Leaving(FADE);
@@ -341,20 +357,46 @@ impl Game {
     /// The first part of the objects: the picture and the player.
     fn players_part(&mut self, pad: Pad, obstacles: &[Obstacle]) -> Result<(), DataError> {
         self.unpack()?;
-        if self.camera.follow(&self.stops, &mut self.world.stage, self.seen) {
-            show_sign(&mut self.world.others, Enemy::new(ARROW, Doing::Appear));
-            self.set_time(self.world.stage.segment);
-        }
-        let around = Around {
+        let from = self.camera.place[0];
+        let mut around = Around {
             ground: &self.ground,
             obstacles,
             camera: self.camera.pixels(),
             steps: self.steps,
             easy: self.level == 0,
             police: None,
-            // The scene of the police is not here yet.
-            alone: true,
+            alone: false,
         };
+        let stage = &mut self.world.stage;
+        let mut calls = false;
+        if let Some(police) = &mut self.world.police {
+            police.view = whole(from);
+            around.police = Some(*police);
+        } else {
+            calls = self.world.player.can_call(pad, &around);
+        }
+        if calls {
+            // The picture does not shake any more.
+            (self.camera.shakes, self.camera.place[1]) = (0, 0);
+        }
+        match &mut self.world.police {
+            Some(police) if police.way != Way::Here => {
+                police.move_picture(
+                    self.ground.round,
+                    &mut self.camera,
+                    stage,
+                    &mut self.world.others,
+                );
+            }
+            _ => {
+                if self.camera.look(&self.stops, stage, self.seen, calls) {
+                    show_sign(&mut self.world.others, Enemy::new(ARROW, Doing::Appear));
+                    self.seen_time = time_for(self.ground.round, self.world.stage.segment);
+                    self.time = (self.seen_time, TIME_STEPS);
+                }
+            }
+        }
+        around.camera = self.camera.pixels();
         let player = &mut self.world.player;
         if player.has_fallen() || player.is_lost() {
             if player.has_fallen() {
@@ -379,6 +421,10 @@ impl Game {
             return Ok(());
         }
         self.world.move_player(&self.players, pad, &around);
+        if calls {
+            self.world.police = Some(Police::called(from));
+            self.screen.keep_colors();
+        }
         let player = &mut self.world.player;
         if self.extra < EXTRA_LIVES && player.score >= life_points(self.extra) {
             self.extra += 1;
@@ -397,7 +443,7 @@ impl Game {
             camera: self.camera.pixels(),
             steps: self.steps,
             easy: self.level == 0,
-            police: None,
+            police: self.world.police,
             alone: start,
         };
         self.world.move_enemies(&self.players, &self.enemies, &around);

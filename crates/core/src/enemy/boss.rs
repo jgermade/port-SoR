@@ -164,8 +164,10 @@ pub struct Memory {
     pub partner: Option<Slot>,
     /// Steps that the boomerang falls after being hit.
     pub falling: u8,
-    /// A player comes back, and it falls.
-    pub knocked: bool,
+    /// It has already stood still for the police that is here.
+    pub warned: bool,
+    /// Steps until the fire of the police hurts it, and until it is on the floor.
+    pub still: [u16; 2],
 }
 
 /// What the values of the program are for each kind.
@@ -183,6 +185,7 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
             (7, Lifted),
             (8, Rolled),
             (9, Choke),
+            (0xA, Stop),
         ],
         BOOMERANG => &[(0, Carried), (1, Fly), (2, ComeBack), (3, Bounce)],
         _ => &[],
@@ -202,10 +205,13 @@ const GOES: Goes = true;
 impl Enemy {
     pub(super) fn act_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
         self.animated = true;
-        if core::mem::take(&mut self.boss.knocked)
-            && matches!(self.doing, Doing::Decide | Doing::Hit)
+        if self.stops_for_police(scene) {
+            return true;
+        }
+        if core::mem::take(&mut scene.stage.knocked)
+            && matches!(self.doing, Doing::Decide | Doing::Hit | Doing::Stop)
         {
-            self.be_knocked(rules, scene);
+            self.fall_over(rules, scene.around.ground.round != LAST, 3);
             return true;
         }
         match self.doing {
@@ -219,9 +225,54 @@ impl Enemy {
             Doing::Lifted => self.be_lifted(rules, scene),
             Doing::Rolled => self.be_rolled(rules, scene),
             Doing::Choke => self.choke(rules, scene),
+            Doing::Stop => self.wait_for_fire(rules, scene),
             _ => {}
         }
         true
+    }
+
+    /// Whether the police has just come, and it stands still where it is.
+    fn stops_for_police(&mut self, scene: &Scene) -> bool {
+        const STEPS: u16 = 300;
+        const IN_THE_AIR: u16 = 20;
+        if scene.around.police.is_none() {
+            self.boss.warned = false;
+            return false;
+        }
+        if self.doing == Doing::Arrive
+            || core::mem::replace(&mut self.boss.warned, true)
+            || self.doing == Doing::Stop
+            || self.energy <= 0
+        {
+            return false;
+        }
+        self.boss.attacker = Some(Who::Player);
+        self.boss.still = [STEPS, IN_THE_AIR];
+        (self.boss.hold, self.boss.plan, self.boss.near) = (0, plan::START, false);
+        (self.doing, self.animated) = (Doing::Stop, false);
+        true
+    }
+
+    /// The fire hurts it wherever it is.
+    fn wait_for_fire(&mut self, rules: &Rules, scene: &mut Scene) {
+        const DAMAGE: i16 = 10;
+        let [steps, in_the_air] = &mut self.boss.still;
+        if *steps > 0 {
+            *steps -= 1;
+            if *in_the_air > 0 {
+                *in_the_air -= 1;
+                if *in_the_air == 0 {
+                    self.place[HEIGHT] = self.boss.floor;
+                    self.begin(rules, STAND, self.left());
+                }
+            }
+            return;
+        }
+        self.energy -= DAMAGE;
+        if self.energy <= 0 {
+            self.cry_as_boss(scene);
+        }
+        self.fall_over(rules, self.left(), if self.energy <= 0 { 4 } else { 3 });
     }
 
     fn begin_as_boss(&mut self, rules: &Rules, scene: &Scene) {
@@ -254,13 +305,12 @@ impl Enemy {
         self.begin(rules, STAND, false);
     }
 
-    /// Falls because a player comes back.
-    fn be_knocked(&mut self, rules: &Rules, scene: &Scene) {
-        let fixed = scene.around.ground.round != LAST;
-        self.speed = [if fixed { 3 } else { -3 } * ONE, 0, -5 * ONE];
+    /// Falls because a player comes back, or because of the fire of the police.
+    fn fall_over(&mut self, rules: &Rules, left: bool, speed: i32) {
+        self.speed = [if left { speed } else { -speed } * ONE, 0, -5 * ONE];
         (self.boss.bounces, self.timer, self.boss.plan) = (2, 0x1E, plan::START);
-        self.doing = Doing::Hurt;
-        self.begin(rules, HURT, fixed || self.boss.side[X]);
+        (self.doing, self.animated, self.boss.still) = (Doing::Hurt, true, [0; 2]);
+        self.begin(rules, HURT, left || self.boss.side[X]);
         self.slide_on();
     }
 
@@ -1155,7 +1205,10 @@ impl Enemy {
 #[cfg(test)]
 pub(super) mod tests {
     use super::{super::thing::tests::Street, *};
-    use crate::player::{Pad, State};
+    use crate::{
+        player::{Pad, State},
+        police,
+    };
 
     const NOTHING: Pad = Pad { held: 0, pressed: 0 };
     /// Where the boomerang goes when there is nothing else.
@@ -1202,6 +1255,29 @@ pub(super) mod tests {
 
     fn boss(street: &mut Street) -> &mut Enemy {
         street.world.others[0].as_mut().unwrap()
+    }
+
+    #[test]
+    fn it_waits_for_the_police_and_the_fire_hurts_it() {
+        let mut street = street(260);
+        let floor = boss(&mut street).boss.floor;
+        boss(&mut street).place[HEIGHT] = floor - 30 * ONE;
+        street.world.police = Some(police::Police::default());
+        street.step(NOTHING);
+        assert_eq!(street.doing(0), Some(Doing::Stop));
+        let place = boss(&mut street).place;
+        (0..19).for_each(|_| street.step(NOTHING));
+        assert_eq!(boss(&mut street).place, place);
+        street.step(NOTHING);
+        assert_eq!(boss(&mut street).place[HEIGHT], floor);
+        (0..280).for_each(|_| street.step(NOTHING));
+        assert_eq!((street.doing(0), boss(&mut street).energy), (Some(Doing::Stop), 10));
+        street.step(NOTHING);
+        assert_eq!((street.doing(0), boss(&mut street).energy), (Some(Doing::Hurt), 0));
+        assert!(street.world.stage.beaten);
+        // It does not wait again for the same police.
+        (0..60).for_each(|_| street.step(NOTHING));
+        assert_ne!(street.doing(0), Some(Doing::Stop));
     }
 
     #[test]

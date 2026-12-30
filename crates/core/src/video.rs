@@ -174,7 +174,10 @@ impl Video {
                 something |= left != 0;
                 let cell_y =
                     if attributes & 0x1000 != 0 { down - 1 - inside / 8 } else { inside / 8 };
-                for x in 0..8 * across {
+                let mirrored = attributes & 0x800 != 0;
+                for step in 0..8 * across {
+                    // The cells of a mirrored one go from right to left, and that says which ones have no room.
+                    let x = if mirrored { 8 * (across - 1 - step / 8) + step % 8 } else { step };
                     if room == 0 {
                         full_before = true;
                         break;
@@ -183,7 +186,7 @@ impl Video {
                     let Some(place) = (left + x).checked_sub(128).filter(|x| *x < WIDTH) else {
                         continue;
                     };
-                    let cell_x = if attributes & 0x800 != 0 { across - 1 - x / 8 } else { x / 8 };
+                    let cell_x = if mirrored { across - 1 - x / 8 } else { x / 8 };
                     let number = attributes.wrapping_add((cell_x * down + cell_y) as u16) & 0x7FF;
                     if row[place].is_none() {
                         row[place] = self.pixel(attributes & 0xF800 | number, x & 7, inside & 7);

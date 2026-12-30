@@ -22,6 +22,8 @@ use std::{
     io::{BufReader, Read},
 };
 
+/// The value of [`DONE`] when the players have acted, but not the other objects.
+const PLAYERS_DONE: u8 = 2;
 const COUNT: usize = 0xFB08;
 const RANDOM: usize = 0xFF40;
 const LEVEL: usize = 0xFFC6;
@@ -30,8 +32,6 @@ const CAMERA: [usize; 2] = [0xE002, 0xE00E];
 const TIME: [usize; 2] = [0xFB01, 0xFB59];
 /// Where the buttons of this step are.
 const PAD: usize = PLAYER + 0x54;
-/// The value of [`DONE`] when the players have acted, but not the other objects.
-const PLAYERS_DONE: u8 = 2;
 /// Sounds that `play.py` has noted, if it was asked to: how many, and the last ones, with the number, who asked and from
 /// where.
 const ORDERS: usize = 0xFD00;
@@ -50,6 +50,7 @@ fn begin(rom: &Rom, ram: &[u8]) -> Result<Game, Box<dyn Error>> {
         random: u32::from(word(ram, RANDOM)) << 16 | u32::from(word(ram, RANDOM + 2)),
         steps: word(ram, COUNT),
         score: score(ram),
+        calls: ram[LIVES + 1],
     };
     println!("{setup:x?}");
     Ok(Game::new(rom.clone(), setup)?)
@@ -216,6 +217,8 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
     let mut ram = vec![0; RAM];
     let mut game: Option<Game> = None;
     let mut pad = Pad::default();
+    // The step in which the players have acted.
+    let mut acted = None;
     let mut played = 0;
     let mut missing = BTreeMap::new();
     let (mut same, mut told, mut last) = (0, 0, None);
@@ -226,11 +229,17 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
             continue;
         }
         let count = word(&ram, COUNT);
-        if ram[DONE] == PLAYERS_DONE {
-            pad = Pad { held: ram[PAD], pressed: ram[PAD + 1] };
+        if ram[DONE] != 1 {
+            // Sometimes the recording has a step before the players act, and not after that.
+            if acted != Some(count) {
+                pad = Pad { held: ram[PAD], pressed: ram[PAD + 1] };
+            }
+            if ram[DONE] == PLAYERS_DONE {
+                acted = Some(count);
+            }
             continue;
         }
-        if last == Some(count) || ram[DONE] != 1 {
+        if last == Some(count) {
             continue;
         }
         last = Some(count);

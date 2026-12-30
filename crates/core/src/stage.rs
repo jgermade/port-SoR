@@ -221,6 +221,17 @@ pub mod flag {
     pub const LAST: u8 = 1 << 6;
 }
 
+/// Some cells that are ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unpacked {
+    /// The number of the list.
+    pub list: u8,
+    /// The number of the piece in it.
+    pub piece: u8,
+    /// How many cells of the piece were left before, and are left now.
+    pub left: [u16; 2],
+}
+
 /// Cells that have to be unpacked.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Loader {
@@ -228,6 +239,8 @@ pub struct Loader {
     pub queue: Vec<(u8, u8, u16)>,
     /// The first one has begun.
     pub begun: bool,
+    /// Lists that the objects ask for. They go to the queue when the step ends.
+    wanted: Vec<u8>,
 }
 
 impl Loader {
@@ -236,22 +249,39 @@ impl Loader {
         self.queue.extend((0..).zip(pieces).map(|(piece, cells)| (list, piece, *cells)));
     }
 
+    /// Asks for a list without knowing what it has.
+    pub(crate) fn want(&mut self, list: u8) {
+        self.wanted.push(list);
+    }
+
+    /// Whether there is something to unpack.
+    pub(crate) fn is_busy(&self) -> bool {
+        !(self.queue.is_empty() && self.wanted.is_empty())
+    }
+
+    /// Puts in the queue what the objects have asked for.
+    pub(crate) fn take_wanted(&mut self, rules: &Rules) {
+        for list in core::mem::take(&mut self.wanted) {
+            self.ask(rules, list);
+        }
+    }
+
     /// What a step does.
     pub fn begin(&mut self) {
         self.begun |= !self.queue.is_empty();
     }
 
-    /// What is done in each picture. Says which piece has ended.
-    pub fn unpack(&mut self) -> Option<(u8, u8)> {
+    /// What is done in each picture. Says which cells are ready.
+    pub fn unpack(&mut self) -> Option<Unpacked> {
         let (list, piece, left) = self.queue.first_mut().filter(|_| self.begun)?;
-        *left = left.saturating_sub(SPEED);
-        if *left > 0 {
-            return None;
+        let before = *left;
+        *left = before.saturating_sub(SPEED);
+        let ready = Unpacked { list: *list, piece: *piece, left: [before, *left] };
+        if *left == 0 {
+            self.queue.remove(0);
+            self.begun = false;
         }
-        let ended = (*list, *piece);
-        self.queue.remove(0);
-        self.begun = false;
-        Some(ended)
+        Some(ready)
     }
 }
 
@@ -296,6 +326,8 @@ pub struct Stage {
     pub shaken: bool,
     /// The one of the end of the round has no energy, and the time does not count.
     pub beaten: bool,
+    /// A player has come back, and the one of the end of the round falls when it finds it.
+    pub knocked: bool,
     /// The round has ended.
     pub ends: bool,
     /// A player has come back, and the program looks whether somebody is left.

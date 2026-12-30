@@ -74,6 +74,17 @@ impl Camera {
     /// Follows the player, who was drawn at some place of the screen, plus 128. Says whether the picture can begin to
     /// go on, which is when the arrow appears.
     pub fn follow(&mut self, stops: &Stops, stage: &mut Stage, seen: u16) -> bool {
+        self.look(stops, stage, seen, false)
+    }
+
+    /// The same. If the player calls the police in this step, the picture can already go back.
+    pub(crate) fn look(
+        &mut self,
+        stops: &Stops,
+        stage: &mut Stage,
+        seen: u16,
+        calls: bool,
+    ) -> bool {
         let goes_on = core::mem::take(&mut stage.goes_on);
         if goes_on {
             stage.segment += 1;
@@ -81,6 +92,7 @@ impl Camera {
         }
         // It never goes back.
         self.limits[0] = self.place[0];
+        let least = if calls { 0 } else { self.limits[0] };
         self.shake();
         let seen = i32::from(seen) << 16;
         let far = match seen {
@@ -89,7 +101,7 @@ impl Camera {
             _ => 0,
         };
         let moved = self.place[0] + far.clamp(-FASTEST, FASTEST);
-        self.place[0] = moved.min(self.limits[1]).max(self.limits[0]);
+        self.place[0] = moved.min(self.limits[1]).max(least);
         goes_on
     }
 }

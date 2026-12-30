@@ -249,6 +249,10 @@ pub enum Doing {
     ComeBack,
     /// Not an enemy: what waits for the fire. See [`crate::police`].
     Police,
+    /// The car of the police, and what comes out of it.
+    Drive,
+    /// The fire of the police.
+    Burn,
     /// Something that is not here. Others touch it, but it does not act.
     Foreign,
 }
@@ -364,6 +368,7 @@ pub struct Rules {
     actions: Vec<Vec<Option<Action>>>,
     things: thing::Things,
     boss: boss::Tables,
+    pub(crate) police: police::Tables,
     pub(crate) looks: Looks,
     energies: [[[u8; 3]; 2]; ALL_KINDS],
     given: [[u8; 3]; ALL_KINDS],
@@ -460,6 +465,7 @@ impl Rules {
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             things: thing::Things::read(rom)?,
             boss: boss::Tables::read(rom)?,
+            police: police::Tables::read(rom)?,
             looks: Looks::read(rom)?,
             energies: {
                 let mut all = [[[0; 3]; 2]; ALL_KINDS];
@@ -650,6 +656,8 @@ pub(crate) struct Scene<'a> {
     pub thrown: &'a mut [Option<Slot>; 5],
     pub random: &'a mut u32,
     pub stage: &'a mut Stage,
+    /// The scene of the police, for those who are in it.
+    pub police: &'a mut Option<police::Police>,
     pub orders: &'a mut Orders,
 }
 
@@ -769,8 +777,6 @@ impl Enemy {
     /// Falls because a player comes back.
     pub(crate) fn fall_back(&mut self) {
         const THROWN: u8 = 3;
-        // Those of the end of a round find it when they act.
-        self.boss.knocked = self.kind == boss::KIND;
         if !self.can_be_felled() {
             return;
         }
@@ -830,7 +836,7 @@ impl Enemy {
         if self.broken { thing::BROKEN } else { self.kind }
     }
 
-    fn begin(&mut self, rules: &Rules, animation: u8, left: bool) {
+    pub(crate) fn begin(&mut self, rules: &Rules, animation: u8, left: bool) {
         self.animation = animation & !2 | u8::from(left) << 1;
         self.frame = 0;
         if let Some((steps, boxes)) = rules.action(self.look(), self.animation) {
@@ -938,6 +944,8 @@ impl Enemy {
                 }
             }
             Doing::Police => return police::act(self, scene.around.police, scene.others),
+            Doing::Drive => return police::drive(self, rules, scene),
+            Doing::Burn => return police::burn(self, rules, scene),
             Doing::Lurk => self.lurk(rules, scene),
             Doing::Sneak => self.sneak(rules, scene),
             Doing::Grip => self.grip(rules, scene),
@@ -2242,7 +2250,8 @@ impl Enemy {
         let y = (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(camera[1]);
         let near = (-0x380..0x500).contains(&x) && (16..512).contains(&y);
         // The picture moves on its own while the police come.
-        if !near && !self.stays && around.police.is_none() {
+        let near = near && (self.kind != police::CAR || x >= -0x80);
+        if !near && !self.stays && (around.police.is_none() || self.kind == police::CAR) {
             return false;
         }
         self.screen = [x as u16, y as u16];
@@ -2323,6 +2332,7 @@ pub(crate) mod tests {
             things: thing::Things::default(),
             looks: Looks::default(),
             boss: boss::tests::tables(),
+            police: police::Tables::default(),
             energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],
             given: [[0; 3]; ALL_KINDS],
             distances: [32; 16],

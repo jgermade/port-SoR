@@ -1,12 +1,20 @@
 //! The police car of the first game, which burns all the enemies.
 //!
-//! The car, its fire and what the picture does are a scene of the program, and depend on how fast it loads its
-//! pictures. Here is what they do to the others: whoever calls, the enemies that stand and wait, and the fire that
-//! knocks them down.
+//! The picture goes back along the street to where the car comes (`$018D46`), the car stops and somebody shoots
+//! (`$00597C`), and the picture returns (`$018E20`) to see the fire fall and go from near to far (`$00654E`). The enemies
+//! stand and wait meanwhile, and the fire knocks them down (`$0100B6`).
+//!
+//! [`Enemy::done`] is the state of the pieces of the car and of the fire, as the program has it.
 
 use crate::{
-    enemy::{Doing, Enemy, Who},
-    player::whole,
+    DataError,
+    camera::Camera,
+    enemy::{Doing, Enemy, Rules, Scene, Who, thing},
+    ground::Floor,
+    orders::noise,
+    player::{ONE, Slot, set_whole, whole},
+    rom::Rom,
+    stage::{Stage, flag},
 };
 
 /// The object that waits for the fire.
@@ -18,6 +26,77 @@ const LAST: usize = 56;
 const FALLING: u8 = 4;
 const LYING: u8 = 3;
 
+/// The kinds of the car, with whoever is in it, and of the fire, and their animations.
+pub const CAR: u8 = 0x05;
+/// See [`CAR`].
+pub const FIRE: u8 = 0x0E;
+pub(crate) const ANIMATIONS: [(u8, u32); 2] = [(CAR, 0x7_0A78), (FIRE, 0x1_E78C)];
+const ATTRIBUTES: [u16; 2] = [0x25C, 6];
+/// The colors of the car.
+pub(crate) const COLORS: u32 = 0x5A78;
+/// The lists of cells of the car, and of the shot and the fire.
+const CELLS: [u8; 2] = [0, 9];
+/// The first list of the cells of the enemies that were where the car goes. There are three for each kind.
+const ENEMY_CELLS: u8 = 12;
+/// The places of the objects of the scene.
+const PLACES: core::ops::Range<usize> = 48..66;
+/// Pixels that the picture moves in a step.
+const FAST: i32 = 16 * ONE;
+/// How far back the picture can go, how far it is when the car is made, where the car is then, and how far it is when
+/// its cells are no longer needed.
+const BACK: i32 = 0x300 * ONE;
+const MADE: u16 = 0x200;
+const CAR_AT: i16 = 0x140;
+const GONE: u16 = 0x220;
+/// Heights and depths of the car. In the round of the bridge it is somewhere else.
+const CAR_PLACE: [i16; 2] = [0x40, 0xA8];
+const CAR_ON_BRIDGE: i16 = 0x20;
+const BRIDGE: u16 = 3;
+/// Rounds, a bit for each, in which the scene goes in front of the street.
+const IN_FRONT: u8 = 0b0011_1010;
+/// Flames that there are to each side of the first one, and the one that burns whoever is left.
+const FLAMES: u8 = 15;
+const LAST_ROW: u8 = 11;
+/// The animation of a flame when it burns.
+const BURNS: u8 = 0xC;
+/// Where each flame is from the one before, and its animations.
+const PATH: [u32; 2] = [0x66B4, 0x66A5];
+const FLAME: u32 = 0x6720;
+
+/// What the picture does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Way {
+    /// It is where it was.
+    #[default]
+    Here,
+    /// It goes to see the car, and waits there.
+    Away,
+    /// It comes back.
+    Back,
+}
+
+/// What the ROM says about the fire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Tables {
+    /// Along and across the street, by the number of the flame.
+    path: [[i8; 2]; FLAMES as usize + 1],
+    /// The last one is negative.
+    flame: [u8; 12],
+}
+
+impl Tables {
+    pub(crate) fn read(rom: &Rom) -> Result<Self, DataError> {
+        let [along, across] = PATH.map(|address| {
+            rom.array::<{ FLAMES as usize + 1 }>(address).ok_or(DataError { address })
+        });
+        let (along, across) = (along?, across?);
+        Ok(Self {
+            path: core::array::from_fn(|i| [along[i] as i8, across[i] as i8]),
+            flame: rom.array(FLAME).ok_or(DataError { address: FLAME })?,
+        })
+    }
+}
+
 /// How the scene goes, while there is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Police {
@@ -27,6 +106,328 @@ pub struct Police {
     pub ends: bool,
     /// The left side of the picture when the step begins. It goes to look at the car, and comes back.
     pub view: i16,
+    /// What the picture does.
+    pub way: Way,
+    /// Where it was, along the street.
+    pub from: i32,
+    /// The car has been made, and its cells are still there.
+    pub car: bool,
+    /// The fire has been heard.
+    pub heard: bool,
+    /// In this step the car has its colors, or the street has its own again.
+    pub colors: Option<Colors>,
+}
+
+/// Colors that change in the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colors {
+    /// Those of the car.
+    Car,
+    /// Those that there were before.
+    Street,
+}
+
+fn put(others: &mut [Option<Enemy>], place: Option<usize>, new: Enemy) -> Option<Slot> {
+    let place = place?;
+    others[place] = Some(new);
+    Some(place as Slot)
+}
+
+impl Police {
+    /// The players have called when the left side of the picture was at some place.
+    pub(crate) fn called(from: i32) -> Self {
+        Self { way: Way::Away, view: whole(from), from, ..Self::default() }
+    }
+
+    /// Moves the picture in a step, if it does not follow the player.
+    pub(crate) fn move_picture(
+        &mut self,
+        round: u16,
+        camera: &mut Camera,
+        stage: &mut Stage,
+        others: &mut [Option<Enemy>],
+    ) {
+        let speed = match self.way {
+            Way::Here => return,
+            Way::Away => -FAST,
+            Way::Back => FAST,
+        };
+        let least = (self.from - BACK).max(0);
+        camera.place[0] = (camera.place[0] + speed).min(camera.limits[1]).max(least);
+        // The program compares words without a sign.
+        let (from, now) = (whole(self.from) as u16, camera.pixels()[0] as u16);
+        if self.way == Way::Away {
+            let near = from.wrapping_sub(MADE);
+            if !self.car && now <= near {
+                let mut car = Enemy::new(CAR, Doing::Drive);
+                let [depth, height] = CAR_PLACE;
+                let depth = if round == BRIDGE { CAR_ON_BRIDGE } else { depth };
+                car.place =
+                    [near as i16 - CAR_AT, depth, height].map(|place| i32::from(place) << 16);
+                put(others, thing::free(others, None, PLACES), car);
+                self.car = true;
+            }
+            return;
+        }
+        if self.car && !stage.loader.is_busy() && now >= from.wrapping_sub(GONE) {
+            self.car = false;
+            self.colors = Some(Colors::Street);
+            // The cells of the enemies that were there.
+            const COMMON: usize = 1;
+            const LAST: usize = 3;
+            let (common, last) = (stage.sets[COMMON], stage.sets[LAST]);
+            if last != 0 || stage.flags & flag::LAST != 0 {
+                stage.loader.want(last);
+            } else if common != 0 {
+                stage.loader.want((common - 1) * 3 + ENEMY_CELLS);
+            }
+        }
+        if now >= from {
+            self.way = Way::Here;
+            let mut fire = Enemy::new(FIRE, Doing::Burn);
+            set_whole(&mut fire.place[0], camera.pixels()[0]);
+            put(others, thing::free(others, None, PLACES), fire);
+        }
+    }
+}
+
+/// The pieces of the scene when they begin.
+fn begins(this: &mut Enemy, rules: &Rules, animation: u8, attributes: u16, round: u16) {
+    this.begin(rules, animation, animation & 2 != 0);
+    this.attributes = attributes;
+    this.in_front |= IN_FRONT >> round & 1 != 0;
+}
+
+fn advance(this: &mut Enemy) {
+    for (place, speed) in this.place.iter_mut().zip(this.speed) {
+        *place = place.wrapping_add(speed);
+    }
+}
+
+/// Counts down. Says whether it has just ended.
+fn ends(timer: &mut u8) -> bool {
+    *timer = timer.wrapping_sub(1);
+    *timer == 0
+}
+
+/// What the car, its wheels, whoever shoots, the flash and the smoke do. Says whether they are still there.
+pub(crate) fn drive(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool {
+    const WHEELS: u8 = 1;
+    const GUNNER: u8 = 2;
+    const FLASH: u8 = 3;
+    const SMOKE: u8 = 4;
+    let round = scene.around.ground.round;
+    let camera = scene.around.camera[0];
+    // One more of them, where this one is.
+    let more = |this: &Enemy, part, timer| Enemy {
+        part,
+        timer,
+        place: this.place.map(|place| i32::from(whole(place)) << 16),
+        animated: true,
+        ..Enemy::new(CAR, Doing::Drive)
+    };
+    let first = |others: &[_], index| thing::free(others, Some(index), PLACES);
+    match this.done {
+        0 if scene.stage.loader.is_busy() => this.visible = false,
+        0 => {
+            let (state, animation) = match this.part {
+                WHEELS => (5, 4),
+                GUNNER => (6, 8),
+                FLASH => (9, 16),
+                SMOKE => (10, 20),
+                _ => (1, 0),
+            };
+            begins(this, rules, animation, ATTRIBUTES[0], round);
+            this.done = state;
+            if state == 1 {
+                this.visible = false;
+                CELLS.into_iter().for_each(|list| scene.stage.loader.want(list));
+            }
+        }
+        1 if scene.stage.loader.is_busy() => {}
+        1 => {
+            const SPEED: i16 = 0x18;
+            scene.orders.ask(noise::CAR);
+            if let Some(police) = scene.police {
+                police.colors = Some(Colors::Car);
+            }
+            (this.done, this.visible) = (2, true);
+            set_whole(&mut this.speed[0], SPEED);
+            let mut wheels =
+                Enemy { holder: Some(Who::Other(scene.index)), ..more(this, WHEELS, 0) };
+            wheels.place[1] += 4 * ONE;
+            let last = thing::free(scene.others, Some(scene.index), PLACES.rev());
+            this.holder = put(scene.others, last, wheels).map(Who::Other);
+        }
+        2 => {
+            const SLOWER: i32 = 0x1_6000;
+            const STOP: i16 = 0x80;
+            this.speed[0] -= SLOWER;
+            advance(this);
+            if camera + STOP < whole(this.place[0]) {
+                scene.orders.ask(noise::CAR_STOPS);
+                (this.done, this.timer) = (3, 20);
+                if let Some(Who::Other(slot)) = this.holder
+                    && let Some(wheels) = &mut scene.others[usize::from(slot)]
+                {
+                    wheels.animated = false;
+                }
+            }
+        }
+        3 => {
+            if ends(&mut this.timer) {
+                this.done = 4;
+                let mut gunner = Enemy { animated: false, ..more(this, GUNNER, 0) };
+                gunner.place[2] -= 0x10 * ONE;
+                gunner.goal[0] = whole(this.place[2]) - 0x20;
+                gunner.place[1] -= 4 * ONE;
+                gunner.speed[2] = -3 * ONE;
+                put(scene.others, first(scene.others, scene.index), gunner);
+            }
+        }
+        5 => {
+            if let Some(Who::Other(slot)) = this.holder
+                && let Some(car) = &scene.others[usize::from(slot)]
+            {
+                set_whole(&mut this.place[0], whole(car.place[0]));
+            }
+        }
+        6 => {
+            advance(this);
+            if this.goal[0] as u16 >= whole(this.place[2]) as u16 {
+                (this.done, this.timer) = (7, 12);
+            }
+        }
+        7 => {
+            if ends(&mut this.timer) {
+                (this.done, this.animated) = (8, true);
+                put(scene.others, first(scene.others, scene.index), more(this, FLASH, 6));
+                scene.orders.ask(noise::SHOT);
+            }
+        }
+        8 => this.animated &= this.frame < 2,
+        9 => {
+            if ends(&mut this.timer) {
+                put(scene.others, first(scene.others, scene.index), more(this, SMOKE, 0x40));
+            }
+            return this.frame < 3;
+        }
+        10 if this.frame >= 3 => {
+            if let Some(police) = scene.police {
+                police.way = Way::Back;
+            }
+            return false;
+        }
+        _ => {}
+    }
+    true
+}
+
+/// What the shot and the flames do. Says whether they are still there.
+pub(crate) fn burn(this: &mut Enemy, rules: &Rules, scene: &mut Scene) -> bool {
+    const FALLS: u8 = 4;
+    let round = scene.around.ground.round;
+    let Some(police) = scene.police else {
+        // The two last ones end in the same step, and the first of them has ended the scene.
+        return !ends(&mut this.timer);
+    };
+    // They stay where they are in the picture.
+    let x = whole(this.place[0]) + scene.around.camera[0] - police.view;
+    set_whole(&mut this.place[0], x);
+    match this.done {
+        0 => {
+            this.animated = true;
+            if this.part != 0 {
+                begins(this, rules, FALLS, ATTRIBUTES[1], round);
+                (this.done, this.timer) = (3, 2);
+                return true;
+            }
+            begins(this, rules, 0, ATTRIBUTES[1], round);
+            (this.done, this.timer, this.visible) = (1, 40, false);
+            for (place, value) in this.place.iter_mut().zip([x + 0x80, 0x60, 0]) {
+                set_whole(place, value);
+            }
+            scene.orders.ask(noise::SHOT_FALLS);
+        }
+        1 => {
+            if ends(&mut this.timer) {
+                (this.done, this.visible) = (2, true);
+                this.speed = [3 * ONE, 0, 0x10 * ONE];
+            }
+        }
+        2 => {
+            advance(this);
+            let [x, depth, height] = this.place.map(whole);
+            const HOLE: u16 = 0x1000;
+            match scene.around.ground.at(x, depth, height) {
+                (Floor::Air, HOLE) if round == BRIDGE => set_whole(&mut this.place[1], 0x40),
+                (Floor::Air, _) => {}
+                (_, level) => {
+                    set_whole(&mut this.place[2], level as i16);
+                    (this.done, this.timer) = (3, 3);
+                    this.begin(rules, FALLS, false);
+                }
+            }
+        }
+        3 => {
+            if !ends(&mut this.timer) {
+                return true;
+            }
+            if !core::mem::replace(&mut police.heard, true) {
+                scene.orders.ask(noise::FIRE);
+            }
+            (this.done, this.second_timer, this.points) = (4, 1, 0);
+            if this.puffs < FLAMES {
+                let sides: &[u8] = match this.part {
+                    0 => &[1, 0xFF],
+                    1 => &[1],
+                    _ => &[0xFF],
+                };
+                sides.iter().for_each(|side| spread(this, *side, rules, scene));
+            }
+        }
+        4 => {
+            if !ends(&mut this.second_timer) {
+                return true;
+            }
+            this.second_timer = 2;
+            let flames = &rules.police.flame;
+            this.animation = flames[usize::from(this.points).min(flames.len() - 1)];
+            if this.animation & 0x80 != 0 {
+                (this.visible, this.done, this.timer) = (false, 5, 24);
+                return this.puffs >= FLAMES;
+            }
+            if this.animation == BURNS {
+                police.line = whole(this.place[1]) - 12;
+                police.ends |= this.puffs == LAST_ROW;
+            }
+            this.points += 1;
+        }
+        _ => {
+            if ends(&mut this.timer) {
+                *scene.police = None;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Another flame to a side. If there is no place, it tries again in the next step.
+fn spread(this: &mut Enemy, side: u8, rules: &Rules, scene: &mut Scene) {
+    let Some(place) = thing::free(scene.others, Some(scene.index), PLACES) else {
+        this.done -= 1;
+        this.timer = 1;
+        return;
+    };
+    let number = this.puffs + 1;
+    let [along, across] = rules.police.path[usize::from(number)].map(i16::from);
+    let mut flame = Enemy::new(FIRE, Doing::Burn);
+    (flame.part, flame.puffs) = (side, number);
+    let [x, depth, height] = this.place.map(whole);
+    let along = if side == 1 { along } else { -along };
+    flame.place = [x + along, depth + across, height].map(|place| i32::from(place) << 16);
+    scene.others[place] = Some(flame);
 }
 
 /// A player calls: the enemies stop, and lose all their energy.
@@ -63,4 +464,122 @@ pub(crate) fn act(this: &mut Enemy, police: Option<Police>, others: &mut [Option
         }
     }
     !police.ends
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        enemy::tests::{enemy, rules as enemy_rules},
+        ground::Ground,
+        player::{
+            Around,
+            tests::{around, fighter, rules as player_rules},
+        },
+        stage::Loader,
+        world::World,
+    };
+    use alloc::vec::Vec;
+
+    /// The left side of the picture when the player calls.
+    const FROM: i16 = 0x500;
+
+    struct Street {
+        world: World,
+        camera: Camera,
+        rules: Rules,
+        /// What has been heard, and how many flames there have been at once.
+        heard: Vec<u8>,
+        most: usize,
+    }
+
+    /// Somebody has just called.
+    fn called(others: &[Enemy]) -> Street {
+        let from = i32::from(FROM) << 16;
+        let camera = Camera { place: [from, 0], limits: [0, i32::from(FROM) << 17], shakes: 0 };
+        let mut rules = enemy_rules();
+        rules.police.flame = [0xFF; 12];
+        rules.police.flame[..3].copy_from_slice(&[4, 8, BURNS]);
+        let mut world = World::new(fighter());
+        world.player.place[0] = from + (100 << 16);
+        for (place, other) in world.others.iter_mut().zip(others) {
+            *place = Some(*other);
+        }
+        call(&mut world.others);
+        world.police = Some(Police::called(from));
+        Street { world, camera, rules, heard: Vec::new(), most: 0 }
+    }
+
+    impl Street {
+        fn step(&mut self) {
+            let ground = Ground::flat(Floor::Still, 160);
+            let World { police, stage, others, .. } = &mut self.world;
+            if let Some(police) = police {
+                police.view = self.camera.pixels()[0];
+                police.colors = None;
+                police.move_picture(0, &mut self.camera, stage, others);
+            }
+            let around =
+                Around { camera: self.camera.pixels(), police: *police, ..around(&ground) };
+            self.world.move_enemies(&player_rules(0), &self.rules, &around);
+            // The cells are ready when the picture gets there. The car would be too far before that.
+            if self.world.police.is_none_or(|police| police.view == self.camera.pixels()[0]) {
+                self.world.stage.loader = Loader::default();
+            }
+            self.heard.extend(core::mem::take(&mut self.world.orders).iter());
+            let flames = self.world.others.iter().flatten().filter(|other| other.kind == FIRE);
+            self.most = self.most.max(flames.count());
+        }
+
+        /// Steps until something happens.
+        fn until(&mut self, happens: impl Fn(&Self) -> bool) -> u32 {
+            for steps in 1..1000 {
+                self.step();
+                if happens(self) {
+                    return steps;
+                }
+            }
+            panic!("it does not happen");
+        }
+
+        fn way(&self) -> Option<Way> {
+            self.world.police.map(|police| police.way)
+        }
+    }
+
+    #[test]
+    fn the_picture_goes_to_see_the_car_and_comes_back() {
+        let mut street = called(&[]);
+        street.until(|street| street.world.others.iter().flatten().any(|other| other.kind == CAR));
+        assert_eq!(street.camera.pixels()[0], FROM - MADE as i16);
+        street.until(|street| street.way() == Some(Way::Back));
+        assert_eq!(street.camera.pixels()[0], FROM - 0x300);
+        assert_eq!(street.heard, [noise::CAR, noise::CAR_STOPS, noise::SHOT]);
+        street.until(|street| street.way() == Some(Way::Here));
+        assert_eq!(street.camera.pixels()[0], FROM);
+        assert!(street.world.others.iter().flatten().all(|other| other.kind != CAR));
+    }
+
+    #[test]
+    fn the_flames_go_to_both_sides_and_the_scene_ends() {
+        let mut street = called(&[]);
+        street.until(|street| street.world.police.is_none());
+        // The first one, and one more to each side each time, while those before burn.
+        assert!(street.most > 2 && street.most.is_multiple_of(2), "{}", street.most);
+        assert_eq!(street.heard[3..], [noise::SHOT_FALLS, noise::FIRE]);
+        street.step();
+        assert_eq!(street.world.others.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn the_fire_knocks_down_those_that_stand() {
+        let mut other = enemy(i32::from(FROM) + 150);
+        other.visible = true;
+        let mut street = called(&[other]);
+        let doing = |street: &Street| street.world.others[0].map(|other| other.doing);
+        assert_eq!(doing(&street), Some(Doing::Stop));
+        street.until(|street| doing(street) == Some(Doing::Down));
+        assert!(street.world.police.is_some_and(|police| police.line != 0));
+        assert!(street.world.others[0].is_some_and(|other| other.energy < 0));
+    }
 }

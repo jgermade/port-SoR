@@ -2,14 +2,14 @@
 
 use crate::{
     compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, word},
-    progress::Progress,
+    progress::{PIECES, Progress},
 };
 use port_sor_core::{
     enemy::{self, Doing, Enemy, Who, boss, kind, thing},
     ground::Ground,
     orders::Orders,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
-    police::{self, Police},
+    police::{self, Police, Way},
     rom::Rom,
     stage::Phase,
     world::{OBJECTS, World},
@@ -49,6 +49,11 @@ const OTHERS: usize = 0xB900;
 const SCENES: [usize; 2] = [0xFA73, 0xFA56];
 /// The scene of the police: whether there is one, the depth of the fire, and whether it has ended.
 const POLICE: [usize; 3] = [0xFA1A, 0xFB40, 0xFA41];
+/// What the picture does, where it was, whether the car has been made, and whether the fire has been heard.
+const CAMERA_STATE: usize = 0xE000;
+const CAMERA_BEFORE: usize = 0xE08C;
+const CAR_MADE: usize = 0xFA1D;
+const HEARD: usize = 0xFA51;
 /// They do not come if one of these is not 0. The last ones are only for the lift.
 const ALONE: [usize; 4] = [0xFA1F, 0xFA0D, 0xFA14, 0xFA15];
 /// Times that the first player can call them.
@@ -159,6 +164,15 @@ fn read_police(ram: &[u8]) -> Option<Police> {
         line: word(ram, line) as i16,
         ends: ram[ends] != 0,
         view: word(ram, CAMERA[0]) as i16,
+        way: match word(ram, CAMERA_STATE) {
+            5..=7 => Way::Away,
+            8..=10 => Way::Back,
+            _ => Way::Here,
+        },
+        from: long(ram, CAMERA_BEFORE),
+        car: ram[CAR_MADE] != 0,
+        heard: ram[HEARD] & 2 != 0,
+        colors: None,
     })
 }
 
@@ -241,11 +255,44 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         },
         boss: boss::Memory::default(),
     });
-    if is_boss { all.map(|common| read_boss(ram, object, common)) } else { all }
+    match object[0] {
+        police::CAR | police::FIRE => all.map(|common| read_police_object(object, common)),
+        _ if is_boss => all.map(|common| read_boss(object, common)),
+        _ => all,
+    }
+}
+
+/// The car of the police and its fire use the bytes of the others for other things too.
+fn read_police_object(object: &[u8], common: Enemy) -> Enemy {
+    let is_car = object[0] == police::CAR;
+    let Enemy { visible, animated, animation, frame, steps, left_steps, .. } = common;
+    Enemy {
+        done: object[0x30],
+        part: object[0x0B],
+        timer: object[if is_car { 0x53 } else { 0x51 }],
+        second_timer: if is_car { 0 } else { object[0x53] },
+        points: if is_car { 0 } else { object[0x55] },
+        puffs: if is_car { 0 } else { object[0x57] },
+        goal: [if is_car { word(object, 0x60) as i16 } else { 0 }, 0],
+        holder: slot(word(object, 0x50)).filter(|_| is_car).map(Who::Other),
+        attributes: word(object, 0x0E),
+        in_front: common.in_front,
+        boxes: common.boxes,
+        place: common.place,
+        speed: common.speed,
+        screen: common.screen,
+        visible,
+        animated,
+        animation,
+        frame,
+        steps,
+        left_steps,
+        ..Enemy::new(object[0], if is_car { Doing::Drive } else { Doing::Burn })
+    }
 }
 
 /// Those of the end of a round use the bytes of the others for other things.
-fn read_boss(ram: &[u8], object: &[u8], common: Enemy) -> Enemy {
+fn read_boss(object: &[u8], common: Enemy) -> Enemy {
     let own = object[0] == boss::KIND;
     let kept = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| match word(object, at) {
@@ -270,7 +317,12 @@ fn read_boss(ram: &[u8], object: &[u8], common: Enemy) -> Enemy {
             attacker: who(0x70),
             partner: slot(word(object, 0x6E)),
             falling: object[0x7B],
-            knocked: own && ram[KNOCKED] != 0,
+            warned: own && object[0x56] & 1 != 0,
+            still: if own && object[0x30] == 0xA {
+                [word(object, 0x54), object[0x76].into()]
+            } else {
+                [0; 2]
+            },
         },
         timer: object[0x62],
         animation: common.animation,
@@ -462,8 +514,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         // Each step waits twice for the picture: when the players have acted, and when the other objects have.
         if ram[DONE] == PLAYERS_DONE && last != Some((count, PLAYERS_DONE)) {
             let follows = last == Some((count.wrapping_sub(1), 1));
-            // Sometimes the second part ends just when the picture does, and is not recorded.
-            let half = last == Some((count.wrapping_sub(1), PLAYERS_DONE));
+            // Sometimes a part ends just when the picture does, and is not recorded.
+            let half = last.is_some() && !follows;
             last = Some((count, PLAYERS_DONE));
             let object = &ram[PLAYER..PLAYER + 0x80];
             if let Some(progress) = &mut progress {
@@ -560,10 +612,17 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     *other = now;
                 }
             }
+            ours.police = read_police(&before);
             ours.stage = match &progress {
                 Some(progress) => progress.stage.clone(),
                 None => Progress::stage_of(&before),
             };
+            ours.stage.knocked = before[KNOCKED] != 0;
+            if ours.police.is_some() {
+                // The car waits for its cells, whichever they are.
+                let waits = long(&before, PIECES) != 0;
+                ours.stage.loader.queue = if waits { vec![(0, 0, 1)] } else { Vec::new() };
+            }
             let obstacles = obstacles(&before);
             let around = around(ground, &obstacles, &before);
             let acting: Vec<bool> = ours.others.iter().map(is_ours).collect();
@@ -680,7 +739,13 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 let now = now.filter(|now| {
                     ours.others[index].is_some() || now.doing != Doing::Foreign || put[index]
                 });
-                if others_chose && ours.others[index] != now {
+                // The car and the fire of the police.
+                let of_scene = |other: &Option<Enemy>| {
+                    other.is_some_and(|other| matches!(other.doing, Doing::Drive | Doing::Burn))
+                };
+                if of_scene(&ours.others[index]) || of_scene(&now) {
+                    enemies.wait("the scene of the police, which only `game` compares");
+                } else if others_chose && ours.others[index] != now {
                     enemies.wait("another object chose first");
                 } else if progress.is_none()
                     && index < ENEMIES

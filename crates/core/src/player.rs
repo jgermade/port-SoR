@@ -795,6 +795,12 @@ impl Fighter {
         self.state == State::Dead && self.down_steps <= 1
     }
 
+    /// Whether they call the police in this step.
+    pub(crate) fn can_call(&self, pad: Pad, around: &Around) -> bool {
+        let asks = pad.pressed & button::A != 0 && !self.returning;
+        asks && self.energy != 0 && self.calls != 0 && around.police.is_none() && !around.alone
+    }
+
     /// One step of the game. Two moments of the program are here: what the player does, and the edges of the picture.
     pub fn step(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
         let before = self.place;
@@ -809,9 +815,7 @@ impl Fighter {
             self.contact = Contact::None;
             return;
         }
-        let calls = pad.pressed & button::A != 0 && self.energy != 0 && self.calls != 0;
-        let calls = calls && !self.returning;
-        let calls = calls && around.police.is_none() && !around.alone;
+        let calls = self.can_call(pad, around);
         if calls {
             self.calls -= 1;
             police::call(others);

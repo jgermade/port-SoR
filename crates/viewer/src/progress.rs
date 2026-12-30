@@ -24,7 +24,9 @@ const LEVEL: usize = 0xFFC6;
 const LISTS: u16 = 0x6800;
 /// The cells that are left of a piece, and the pieces: an address and a place for each.
 const CELLS_LEFT: usize = 0xDD28;
-const PIECES: usize = 0xDCD0;
+/// The set of cells that is being prepared.
+const PREPARING: usize = 0xFA4E;
+pub const PIECES: usize = 0xDCD0;
 /// The police, the fade out, the end of the time and the pause: then the round does not go on.
 const POLICE: usize = 0xFA1A;
 const OTHERS: [usize; 3] = [0xFA71, 0xFA49, 0xFA46];
@@ -136,6 +138,8 @@ pub struct Progress {
     /// How many were not the same.
     pub wrong: u32,
     left_out: u32,
+    /// The police has come, and other cells are being unpacked.
+    adrift: bool,
 }
 
 impl Progress {
@@ -155,6 +159,7 @@ impl Progress {
             steps: 0,
             wrong: 0,
             left_out: 0,
+            adrift: false,
         };
         // Some things have already gone to another height.
         let known = |other: &Option<Enemy>| {
@@ -216,15 +221,25 @@ impl Progress {
         others: &mut [Option<Enemy>],
         ground: &Ground,
     ) -> bool {
+        if ram[POLICE] != 0 {
+            // The round waits, and the cells of the scene are loaded.
+            self.pass(ram);
+            self.adrift = true;
+            return false;
+        }
+        // Those that the scene has left to unpack are not known here.
+        self.adrift &= self.stage.loader.queue.len() != Seen::theirs(ram).pieces;
+        if self.adrift {
+            self.pass(ram);
+            self.left_out += 1;
+            return false;
+        }
         self.stage.loader.unpack();
         let mut stops = false;
         if OTHERS.iter().all(|at| ram[*at] == 0) {
             self.stage.loader.begin();
-            if ram[POLICE] == 0 {
-                let camera = word(ram, CAMERA + 2) as i16;
-                let ahead = self.camera.ahead();
-                stops = self.stage.step(&self.rules, others, ground, camera, ahead);
-            }
+            let camera = word(ram, CAMERA + 2) as i16;
+            stops = self.stage.step(&self.rules, others, ground, camera, self.camera.ahead());
         }
         self.compare(&format!("step {count}"), ram);
         stops
@@ -252,6 +267,7 @@ impl Progress {
         self.stage.loader.unpack();
         self.stage.loader.begin();
         Seen::theirs(ram).give(&mut self.stage);
+        self.stage.preparing = ram[PREPARING] as i8;
         self.camera = read_camera(ram);
     }
 

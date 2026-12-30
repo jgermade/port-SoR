@@ -13,6 +13,7 @@ use crate::{
     ground::Floor,
     orders::noise,
     player::{ENERGY, Fighter, Slot, one_more},
+    police,
     rom::Rom,
 };
 use core::ops::Range;
@@ -191,7 +192,7 @@ impl Things {
 
 /// The animations of the shadows go with the others.
 pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
-    ANIMATIONS.into_iter().chain([
+    ANIMATIONS.into_iter().chain(police::ANIMATIONS).chain([
         (SHADOW, SHADOWS),
         (shutter::KIND, shutter::ANIMATIONS),
         (boss::KIND, boss::ANIMATIONS),
@@ -204,6 +205,7 @@ pub fn is_thing(kind: u8) -> bool {
     !boss::is_here(kind)
         && kind != BROKEN
         && kind != shutter::KIND
+        && !police::ANIMATIONS.iter().any(|(of, _)| *of == kind)
         && tables().any(|(of, _)| of == kind)
 }
 
@@ -1029,7 +1031,8 @@ pub(super) mod tests {
         }
 
         pub fn step(&mut self, pad: Pad) {
-            let around = Around { camera: [128, 0], ..around(&self.ground) };
+            let police = self.world.police;
+            let around = Around { camera: [128, 0], police, ..around(&self.ground) };
             let players = &self.players;
             self.world.move_player(players, pad, &around);
             self.world.move_enemies(players, &self.rules, &around);

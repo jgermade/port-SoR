@@ -5,12 +5,32 @@
 use crate::{
     enemy::{self, Doing, Enemy, Scene, Who, thing},
     orders::Orders,
-    player::{Around, Fighter, Pad, Rules, Slot},
+    player::{Around, Fighter, Pad, Rules, Slot, whole},
+    police::Police,
     stage::Stage,
 };
 
 /// How many objects there are, without the players.
 pub const OBJECTS: usize = 66;
+
+/// Objects that are drawn in each strip of 4 pixels of depth, with the player, and how many strips there are. The frames
+/// of the others wait.
+pub(crate) const IN_ROW: usize = 15;
+pub(crate) const ROWS: usize = 64;
+
+/// The strip of a depth.
+pub(crate) fn row_of(depth: i16) -> usize {
+    depth.clamp(0, 0xF0) as usize / 4
+}
+
+/// What is drawn of an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub frame: u8,
+    pub behind: bool,
+    /// The strip.
+    pub row: usize,
+}
 
 /// All that acts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,11 +45,15 @@ pub struct World {
     pub random: u32,
     /// How the round goes.
     pub stage: Stage,
-    /// Which ones are drawn in this step. The program notes it when each one ends, and what others do to it later, or
-    /// what is put in a place that has already passed, waits for the next step.
-    listed: [bool; OBJECTS],
-    /// The frame that is drawn of each one, which advances just after that, and whether it is behind.
-    pub(crate) frames: [Option<(u8, bool)>; OBJECTS],
+    /// The scene of the police, if it goes on here.
+    pub police: Option<Police>,
+    /// Which ones are drawn in this step, and in which strip. The program notes it when each one ends, and what others do
+    /// to it later, or what is put in a place that has already passed, waits for the next step.
+    listed: [Option<usize>; OBJECTS],
+    /// The strip of the player, who can be moved later too.
+    pub(crate) player_row: usize,
+    /// What is drawn of each one, which advances just after that.
+    pub(crate) frames: [Option<Shown>; OBJECTS],
     /// Whether the player is behind.
     pub(crate) player_behind: bool,
     /// What this step has asked the sound for. Who counts the steps takes it.
@@ -45,7 +69,9 @@ impl World {
             thrown: [None; 5],
             random: 0,
             stage: Stage::default(),
-            listed: [false; OBJECTS],
+            police: None,
+            listed: [None; OBJECTS],
+            player_row: 0,
             frames: [None; OBJECTS],
             player_behind: false,
             orders: Orders::default(),
@@ -65,20 +91,25 @@ impl World {
     }
 
     pub(crate) fn cast_player_shadow(&mut self) {
+        self.player_row = row_of(whole(self.player.place[1]));
         thing::cast_shadow(&mut self.others, &mut self.player, Who::Player);
     }
 
     /// The second part: all the enemies.
     pub fn move_enemies(&mut self, players: &Rules, rules: &enemy::Rules, around: &Around) {
+        let (ours, mut around) = (self.police.is_some(), *around);
         for index in 0..OBJECTS {
-            self.act(index, players, rules, around);
+            self.act(index, players, rules, &around);
+            if ours {
+                around.police = self.police;
+            }
         }
-        self.draw(rules, around);
+        self.draw(rules, &around);
     }
 
     /// What an object does in the second part.
     pub fn act(&mut self, index: usize, players: &Rules, rules: &enemy::Rules, around: &Around) {
-        self.listed[index] = false;
+        self.listed[index] = None;
         let Some(mut enemy) = self.others[index].take() else { return };
         let mut scene = Scene {
             around,
@@ -89,10 +120,11 @@ impl World {
             thrown: &mut self.thrown,
             random: &mut self.random,
             stage: &mut self.stage,
+            police: &mut self.police,
             orders: &mut self.orders,
         };
         if enemy.act(rules, &mut scene) {
-            self.listed[index] = enemy.visible;
+            self.listed[index] = enemy.visible.then(|| row_of(whole(enemy.place[1])));
             self.others[index] = Some(enemy);
         }
         self.cast_shadow(index);
@@ -121,6 +153,7 @@ impl World {
     pub(crate) fn knock_all(&mut self) {
         const ENEMIES: usize = 32;
         self.stage.checks = true;
+        self.stage.knocked = true;
         let held = self.player.held.map(usize::from);
         let enemies = self.others.iter_mut().enumerate().take(ENEMIES);
         for (_, enemy) in enemies.filter(|(index, _)| Some(*index) != held) {
@@ -133,14 +166,23 @@ impl World {
     /// The end of the second part: the frames of the enemies advance when they are drawn.
     pub fn draw(&mut self, rules: &enemy::Rules, around: &Around) {
         self.player_behind = core::mem::take(&mut self.player.behind);
+        let mut rows = [0; ROWS];
+        rows[self.player_row] = 1;
+        for (other, listed) in self.others.iter().zip(&mut self.listed) {
+            if let (Some(_), Some(row)) = (other, *listed) {
+                rows[row] += 1;
+                *listed = listed.filter(|_| rows[row] <= IN_ROW);
+            }
+        }
         let frames = self.listed.into_iter().zip(&mut self.frames);
         for (slot, (listed, shown)) in self.others.iter_mut().zip(frames) {
             *shown = None;
             *slot = slot.take().and_then(|mut enemy| {
-                let frame = (enemy.frame, enemy.behind);
-                let stays = !listed || enemy.doing == Doing::Foreign || enemy.draw(rules, around);
-                enemy.behind &= !listed;
-                *shown = (listed && stays).then_some(frame);
+                let (frame, behind) = (enemy.frame, enemy.behind);
+                let stays =
+                    listed.is_none() || enemy.doing == Doing::Foreign || enemy.draw(rules, around);
+                enemy.behind &= listed.is_none();
+                *shown = listed.filter(|_| stays).map(|row| Shown { frame, behind, row });
                 stays.then_some(enemy)
             });
         }
@@ -157,7 +199,6 @@ mod tests {
             Contact, ENERGY, ONE, State, button,
             tests::{around, fighter, rules},
         },
-        police::Police,
     };
 
     const NOTHING: Pad = Pad { held: 0, pressed: 0 };
@@ -411,7 +452,7 @@ mod tests {
     fn those_out_of_the_picture_go_unless_the_police_come() {
         let ground = Ground::flat(Floor::Still, 160);
         let calm = Around { camera: [0, 400], ..around(&ground) };
-        let police = Some(Police { line: 0, ends: false, view: 0 });
+        let police = Some(Police::default());
         for (around, stays) in [(Around { police, ..calm }, true), (calm, false)] {
             let mut world = world(&[100]);
             world.move_enemies(&rules(0), &enemy::tests::rules(), &around);
@@ -577,14 +618,14 @@ mod tests {
     #[test]
     fn being_behind_lasts_until_it_is_drawn() {
         let mut world = world(&[300]);
-        until(&mut world, |world| world.listed[0]);
+        until(&mut world, |world| world.listed[0].is_some());
         world.others[0].as_mut().unwrap().behind = true;
         world.player.behind = true;
         step(&mut world, NOTHING);
         assert!(world.player_behind && !world.player.behind);
-        assert_eq!(world.frames[0].map(|(_, behind)| behind), Some(true));
+        assert_eq!(world.frames[0].map(|shown| shown.behind), Some(true));
         step(&mut world, NOTHING);
         assert!(!world.player_behind);
-        assert_eq!(world.frames[0].map(|(_, behind)| behind), Some(false));
+        assert_eq!(world.frames[0].map(|shown| shown.behind), Some(false));
     }
 }

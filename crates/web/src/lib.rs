@@ -129,7 +129,7 @@ mod tests {
     use super::*;
 
     const SETUP: Setup =
-        Setup { round: 0, player: 0, level: 1, lives: 3, random: 0, steps: 0, score: 0 };
+        Setup { round: 0, player: 0, level: 1, lives: 3, random: 0, steps: 0, score: 0, calls: 1 };
 
     #[test]
     fn says_what_is_wrong_with_a_file() {

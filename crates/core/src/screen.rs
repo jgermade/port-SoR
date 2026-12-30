@@ -9,12 +9,13 @@ use crate::{
     pack,
     palette::{self, COLORS},
     player::{Fighter, whole},
+    police,
     rom::Rom,
     round::{BLOCK, Plane, Round},
     sprite::Animation,
-    stage::{self, Stage},
+    stage::{self, Stage, Unpacked},
     video::{HEIGHT, Unsupported, Video, WIDTH},
-    world::World,
+    world::{IN_ROW, ROWS, Shown, World},
 };
 use alloc::{
     collections::btree_map::{BTreeMap, Entry},
@@ -89,9 +90,6 @@ const SPRITES: usize = 0xB800;
 const SCROLL: usize = 0xBC00;
 /// Sprites that the program puts at most, without the two that hide.
 const MOST: usize = 0x4F - 2;
-/// Objects in each strip of 4 pixels of depth.
-const IN_ROW: usize = 15;
-const ROWS: usize = 64;
 
 type Colors = [u16; COLORS];
 
@@ -127,6 +125,10 @@ pub struct Screen {
     cycles: Vec<Cycle>,
     /// The colors of the enemies that are there.
     enemies: [u8; 3],
+    /// Those that there were before the police.
+    kept: Colors,
+    /// The list and the piece that are being unpacked, and its cells.
+    unpacking: Option<((u8, u8), Vec<u8>)>,
     /// Steps until the call to the second player changes, and whether it is seen.
     calling: (u8, bool),
     /// Animations by table and place, as they are needed.
@@ -176,6 +178,8 @@ impl Screen {
             round: number,
             cycles: cycles(rom, number)?,
             enemies: [NO_COLORS, NO_COLORS, 0],
+            kept: [0; COLORS],
+            unpacking: None,
             calling: (CALL_STEPS, false),
             animations: BTreeMap::new(),
             covers: [cover(COVER)?, cover(COVER + 8)?],
@@ -259,12 +263,20 @@ impl Screen {
         Ok(())
     }
 
-    /// A piece of cells that has been unpacked.
-    pub fn unpacked(&mut self, rom: &Rom, (list, piece): (u8, u8)) -> Result<(), DataError> {
+    /// Puts some cells that are ready.
+    pub fn unpacked(&mut self, rom: &Rom, ready: Unpacked) -> Result<(), DataError> {
+        let Unpacked { list, piece, left } = ready;
         let at = LATER + u32::from(word_at(rom, LATER + 2 * u32::from(list))?);
         let entry = at + 2 + 6 * u32::from(piece);
-        let cells = pack::tiles(rom, long_at(rom, entry)?)?;
-        self.put(word_at(rom, entry + 4)?.into(), &cells);
+        let cells = match self.unpacking.take() {
+            Some((which, cells)) if which == (list, piece) => cells,
+            _ => pack::tiles(rom, long_at(rom, entry)?)?,
+        };
+        let [from, to] = left.map(|left| cells.len().saturating_sub(32 * usize::from(left)));
+        self.put(usize::from(word_at(rom, entry + 4)?) + from, &cells[from..to]);
+        if to < cells.len() {
+            self.unpacking = Some(((list, piece), cells));
+        }
         Ok(())
     }
 
@@ -311,6 +323,22 @@ impl Screen {
         for color in &mut self.video.colors {
             if *color >> shift & 0xF >= 2 {
                 *color -= 2 << shift;
+            }
+        }
+    }
+
+    /// The police come, and the car will have other colors.
+    pub fn keep_colors(&mut self) {
+        self.kept = self.video.colors;
+    }
+
+    /// Changes the colors in the scene of the police.
+    pub fn police_colors(&mut self, rom: &Rom, colors: police::Colors) -> Result<(), DataError> {
+        match colors {
+            police::Colors::Car => palette::load(rom, police::COLORS, &mut self.video.colors),
+            police::Colors::Street => {
+                self.video.colors = self.kept;
+                Ok(())
             }
         }
     }
@@ -458,14 +486,14 @@ impl Screen {
         number: u8,
         camera: &Camera,
     ) -> Result<(), DataError> {
-        let World { player, others, frames, player_behind, .. } = world;
+        let World { player, others, frames, player_behind, player_row, .. } = world;
         let mut rows = vec![Vec::new(); ROWS];
         let depth = whole(player.place[1]).clamp(0, 0xF0);
-        rows[depth as usize / 4].push(Drawn { depth, behind: *player_behind, index: 0 });
+        rows[*player_row].push(Drawn { depth, behind: *player_behind, index: 0 });
         for (i, (other, frame)) in (1..).zip(others.iter().zip(frames)) {
-            let (Some(other), Some((_, behind))) = (other, *frame) else { continue };
+            let (Some(other), Some(Shown { behind, row, .. })) = (other, *frame) else { continue };
             let depth = whole(other.place[1]).clamp(0, 0xF0);
-            let row = &mut rows[depth as usize / 4];
+            let row = &mut rows[row];
             if row.len() < IN_ROW {
                 row.push(Drawn { depth, behind, index: i });
             }
@@ -479,7 +507,8 @@ impl Screen {
                     self.player(rom, player, number, camera)?
                 } else {
                     let index = drawn.index - 1;
-                    let (Some(other), Some((frame, _))) = (&others[index], frames[index]) else {
+                    let (Some(other), Some(Shown { frame, .. })) = (&others[index], frames[index])
+                    else {
                         continue;
                     };
                     self.other(rom, rules, other, frame)?
