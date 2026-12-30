@@ -2,11 +2,11 @@
 
 use crate::{
     compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, Scene, word},
-    simulate::{read, read_other, score},
+    simulate::{decimal, read, read_other, score},
 };
 use port_sor_core::{
     enemy::Doing,
-    game::{Game, Setup},
+    game::{Game, Moment, Setup},
     orders::{Orders, noise},
     palette::rgb,
     player::Pad,
@@ -28,6 +28,8 @@ const COUNT: usize = 0xFB08;
 const RANDOM: usize = 0xFF40;
 const LEVEL: usize = 0xFFC6;
 const LIVES: usize = 0xFF20;
+/// Extra lives that the points have given.
+const EXTRA: usize = 0xFF26;
 const CAMERA: [usize; 2] = [0xE002, 0xE00E];
 const TIME: [usize; 2] = [0xFB01, 0xFB59];
 /// Where the buttons of this step are.
@@ -38,6 +40,13 @@ const ORDERS: usize = 0xFD00;
 const NOTES: usize = 0xFD10;
 /// Those of the streets of other rounds, which we do not have.
 const OF_STREETS: [u8; 2] = [0xC3, 0xCC];
+/// The scene that counts the points of a round, and the pictures that are black before it.
+const COUNTING: u8 = 0x1A;
+const BLACK: u8 = 0x18;
+/// The buttons that are down in any scene.
+const HELD: usize = 0xFC04;
+/// The points that the round gives.
+const POINTS: usize = 0xFC3C;
 /// How many differences are told.
 const TOLD: u32 = 12;
 
@@ -51,6 +60,7 @@ fn begin(rom: &Rom, ram: &[u8]) -> Result<Game, Box<dyn Error>> {
         steps: word(ram, COUNT),
         score: score(ram),
         calls: ram[LIVES + 1],
+        extra: ram[EXTRA],
     };
     println!("{setup:x?}");
     Ok(Game::new(rom.clone(), setup)?)
@@ -136,7 +146,8 @@ fn orders(ram: &[u8], before: u16) -> Orders {
 fn noted(ours: &Orders) -> Orders {
     let mut all = Orders::default();
     let written = |number: &u8| {
-        (0x81..0xA0).contains(number) || [noise::TIME_OVER, noise::HUSH].contains(number)
+        (0x81..0xA0).contains(number) && *number != noise::COUNT_MUSIC
+            || [noise::TIME_OVER, noise::HUSH].contains(number)
     };
     ours.iter().filter(|number| !written(number)).for_each(|number| all.ask(number));
     all
@@ -156,7 +167,7 @@ impl Pictures {
         if let Some(path) = path {
             let mut file = BufReader::new(File::open(path)?);
             while let Some(scene) = Scene::read(&mut file)? {
-                if scene.ram[MODE] == PLAYING {
+                if [PLAYING, COUNTING].contains(&scene.ram[MODE]) {
                     // What a step leaves is seen just after it.
                     let shown = word(&scene.ram, COUNT).wrapping_sub(1);
                     played += usize::from(shown < last);
@@ -209,6 +220,47 @@ impl Pictures {
     }
 }
 
+/// Goes on in the scene that counts the points, where each step is a picture, and tells what is not the same.
+fn follow_count(
+    ours: &mut Game,
+    ram: &[u8],
+    asked: u16,
+    told: &mut u32,
+) -> Result<(), Box<dyn Error>> {
+    let count = word(ram, COUNT);
+    let mut heard = Orders::default();
+    for _ in 0..200 {
+        if ours.steps == count && !matches!(ours.moment, Moment::Counting(all) if all.is_black()) {
+            break;
+        }
+        ours.step(Pad { held: ram[HELD], pressed: 0 })?;
+        noted(&ours.orders).iter().for_each(|number| heard.ask(number));
+    }
+    let left = match ours.moment {
+        Moment::Counting(count) => count.left,
+        _ => [0; 3],
+    };
+    let mine = (ours.world.player.score, ours.time.0, left);
+    let theirs = (
+        score(ram),
+        ram[TIME[0]],
+        std::array::from_fn(|i| decimal(&ram[POINTS + 4 * i..POINTS + 4 * i + 4])),
+    );
+    if (count, mine) != (ours.steps, theirs) {
+        *told += 1;
+        if *told <= TOLD {
+            println!("count, step {count}: {:?} {mine:x?} | {theirs:x?}", ours.moment);
+        }
+    }
+    if word(ram, ORDERS) != 0 && heard != orders(ram, asked) {
+        *told += 1;
+        if *told <= TOLD {
+            println!("count, step {count}, the sounds: {heard:x?} | {:x?}", orders(ram, asked));
+        }
+    }
+    Ok(())
+}
+
 /// Follows a recording from the start of each round. It never takes anything else from it. With scenes of the same
 /// game, the pictures are compared too.
 pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn Error>> {
@@ -222,13 +274,30 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
     let mut played = 0;
     let mut missing = BTreeMap::new();
     let (mut same, mut told, mut last) = (0, 0, None);
+    let mut counted = 0;
     let (mut asked, mut sounds) = (0, 0);
     while file.read_exact(&mut ram).is_ok() {
+        let count = word(&ram, COUNT);
+        if ram[MODE] == COUNTING
+            && let Some(ours) = &mut game
+        {
+            if last != Some(count) {
+                last = Some(count);
+                let told_before = told;
+                follow_count(ours, &ram, asked, &mut told)?;
+                asked = word(&ram, ORDERS);
+                counted += u32::from(told == told_before);
+                pictures.compare(played - 1, ours)?;
+            }
+            continue;
+        }
+        if ram[MODE] == BLACK {
+            continue;
+        }
         if ram[MODE] != PLAYING {
             game = None;
             continue;
         }
-        let count = word(&ram, COUNT);
         if ram[DONE] != 1 {
             // Sometimes the recording has a step before the players act, and not after that.
             if acted != Some(count) {
@@ -283,6 +352,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         println!("steps with objects that we do not have, by kind: {missing:x?}");
     }
     println!("{same} steps the same with only the buttons");
+    println!("{counted} pictures of the count of points the same");
     println!("{sounds} sounds");
     println!("{} pictures; {} differ", pictures.seen, pictures.different);
     if told == 0 && same > 0 && missing.is_empty() && pictures.different == 0 {

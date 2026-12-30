@@ -5,13 +5,14 @@
 use crate::{
     DataError,
     camera::{Camera, Stops},
+    count::Count,
     enemy::{
         self, Doing, Enemy, boss,
         thing::{kind::ARROW, show_sign},
     },
     ground::Ground,
     orders::{Orders, noise},
-    player::{Around, Fighter, Obstacle, Pad, Rules, State, whole},
+    player::{Around, Fighter, Obstacle, Pad, Rules, State, button, whole},
     police::{Police, Way},
     rom::Rom,
     round::Round,
@@ -57,6 +58,8 @@ pub struct Setup {
     pub score: u32,
     /// Times that the player can call the police.
     pub calls: u8,
+    /// Extra lives that the points have already given.
+    pub extra: u8,
 }
 
 /// What a game is waiting for.
@@ -70,7 +73,9 @@ pub enum Moment {
     Late(u16),
     /// The round has ended, and the picture goes to black with these steps left.
     Leaving(u16),
-    /// The picture is black: the next thing is the points of the round.
+    /// The points that the round gives are counted.
+    Counting(Count),
+    /// The points have been counted, and the next thing is another round: see [`Game::next`].
     Finished,
     /// There are no lives left.
     Over,
@@ -183,8 +188,7 @@ impl Game {
             time: (time_for(number, 0), TIME_STEPS),
             steps: setup.steps,
             seen: 0,
-            extra: (0..EXTRA_LIVES).take_while(|extra| setup.score >= life_points(*extra)).count()
-                as u8,
+            extra: setup.extra,
             score: setup.score,
             seen_time: time_for(number, 0),
             boss: None,
@@ -207,10 +211,11 @@ impl Game {
         self.advance(pad)?;
         self.orders.add(core::mem::take(&mut self.world.orders));
         self.orders.add(core::mem::take(&mut self.world.stage.orders));
-        if self.moment == Moment::Over {
-            return Ok(());
+        match before {
+            _ if self.moment == Moment::Over => Ok(()),
+            Moment::Counting(_) | Moment::Finished => Ok(()),
+            _ => self.show(before),
         }
-        self.show(before)
     }
 
     /// The number of the music of the round.
@@ -221,6 +226,7 @@ impl Game {
     fn advance(&mut self, pad: Pad) -> Result<(), DataError> {
         match self.moment {
             Moment::Over | Moment::Finished => return Ok(()),
+            Moment::Counting(count) => self.count(count, pad)?,
             Moment::Leaving(left) => {
                 self.steps = self.steps.wrapping_add(1);
                 self.screen.darken(left);
@@ -228,7 +234,12 @@ impl Game {
                 self.moment = Moment::Leaving(left - 1);
                 if left == 1 {
                     self.orders.ask(noise::FAREWELL);
-                    self.moment = Moment::Finished;
+                    self.boss = None;
+                    self.moment = Moment::Counting(Count::new(
+                        self.world.player.calls,
+                        (self.time.0 >> 4) * 10 + (self.time.0 & 0xF),
+                        self.level,
+                    ));
                 }
             }
             Moment::Coming(left) => {
@@ -301,16 +312,51 @@ impl Game {
         &self.screen
     }
 
-    /// The points that the round gives when it has ended: for ending it with calls left, for the time that is left, and
-    /// for the level. The program adds them at `$018240`, in a scene that is not here.
-    pub fn bonuses(&self) -> Option<[u32; 3]> {
-        const EACH: u32 = 10_000;
-        const TIME: u32 = 100;
-        (self.moment == Moment::Finished).then(|| {
-            let calls = u32::from(self.world.player.calls);
-            let time = u32::from(self.time.0 >> 4) * 10 + u32::from(self.time.0 & 0xF);
-            [(calls + 1) * EACH, time * TIME, u32::from(self.level) * EACH]
-        })
+    /// A picture of the scene that counts the points of the round.
+    fn count(&mut self, mut count: Count, pad: Pad) -> Result<(), DataError> {
+        let Self { rom, screen, orders, .. } = self;
+        // The program does not count those that it needs to prepare it.
+        self.steps = self.steps.wrapping_add(u16::from(count.begins() || !count.is_black()));
+        if count.begins() {
+            Count::prepare(rom, screen)?;
+            orders.ask(noise::COUNT_MUSIC);
+        }
+        let skips = pad.held & button::START != 0;
+        let given = count.step(rom, self.ground.round, skips, screen, orders)?;
+        self.score += given.points;
+        self.world.player.score = self.score;
+        for _ in 0..given.time {
+            self.time.0 = less(self.time.0);
+            self.seen_time = self.time.0;
+        }
+        if given.skipped {
+            self.seen_time = 0;
+        }
+        screen.write_bar(rom, &self.world.player, self.score, self.seen_time);
+        self.moment = if given.ends { Moment::Finished } else { Moment::Counting(count) };
+        Ok(())
+    }
+
+    /// Begins the round after this one, if this one has finished and there are more.
+    pub fn next(self) -> Result<Option<Self>, DataError> {
+        const LAST: u16 = 7;
+        let round = self.ground.round + 1;
+        if self.moment != Moment::Finished || round > LAST {
+            return Ok(None);
+        }
+        let player = &self.world.player;
+        let setup = Setup {
+            round,
+            player: self.players.number(),
+            level: self.level,
+            lives: player.lives,
+            random: self.world.random,
+            steps: 0,
+            score: self.score,
+            calls: 1,
+            extra: self.extra,
+        };
+        Self::new(self.rom, setup).map(Some)
     }
 
     /// The time that there is for a part of the round.

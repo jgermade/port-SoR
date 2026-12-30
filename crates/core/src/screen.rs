@@ -43,6 +43,8 @@ const SOLID: [(usize, [u8; 4]); 4] =
 /// The lines of a cell of lost energy.
 const EMPTY: [u8; 4] = [0x11; 4];
 const BAR_COLORS: u32 = 0x6_F2F0;
+/// Those of the bar in a black picture.
+const BLACK_COLORS: u32 = 0x1_15AC;
 const PLAYER_COLORS: u32 = 0x1_15AC;
 /// Digits: small ones, and tall ones that have two cells.
 const DIGITS: u16 = 0x7DB;
@@ -142,6 +144,16 @@ fn word_at(rom: &Rom, address: u32) -> Result<u16, DataError> {
     rom.u16(address).ok_or(DataError { address })
 }
 
+/// The place where an order for the chip has it write.
+fn place_of(order: u32) -> usize {
+    (order >> 16 & 0x3FFF | (order & 3) << 14) as usize
+}
+
+/// The colors of the texts of the points: those of the one that is counted are others.
+fn palette_of(counted: bool) -> u16 {
+    if counted { 0x4000 } else { 0x2000 }
+}
+
 fn long_at(rom: &Rom, address: u32) -> Result<u32, DataError> {
     rom.u32(address).ok_or(DataError { address })
 }
@@ -191,11 +203,7 @@ impl Screen {
         let other = if number == 0 { 0 } else { OTHER_ROUNDS };
         for list in ALWAYS.into_iter().chain([other, OF_ROUND + u32::from(number)]) {
             if list != 0 {
-                let entry = PACKED + 8 * (list - 1);
-                // An order for the chip to write from an address on.
-                let order = long_at(rom, entry)?;
-                let place = (order >> 16 & 0x3FFF | (order & 3) << 14) as usize;
-                screen.put(place, &pack::tiles(rom, long_at(rom, entry + 4)?)?);
+                screen.put_list(rom, list)?;
             }
         }
         screen.put_font(rom)?;
@@ -207,6 +215,101 @@ impl Screen {
         }
         screen.enemy_colors(rom, stage, true)?;
         Ok(screen)
+    }
+
+    /// Puts one of the lists of cells that are always unpacked at once.
+    fn put_list(&mut self, rom: &Rom, list: u32) -> Result<(), DataError> {
+        let entry = PACKED + 8 * (list - 1);
+        self.put(place_of(long_at(rom, entry)?), &pack::tiles(rom, long_at(rom, entry + 4)?)?);
+        Ok(())
+    }
+
+    /// The picture without the street and all that is in it, but with the bar, and with other cells and colors.
+    pub(crate) fn clear_street(
+        &mut self,
+        rom: &Rom,
+        cells: u32,
+        colors: u32,
+    ) -> Result<(), DataError> {
+        const PLANE: usize = 0x1000;
+        for plane in PLANES {
+            self.video.memory[plane..plane + PLANE].fill(0);
+        }
+        self.video.memory[SPRITES..SPRITES + 8 * (MOST + 2)].fill(0);
+        self.video.memory[SCROLL..SCROLL + 4 * HEIGHT].fill(0);
+        self.video.columns = [0; 40];
+        self.video.registers[BAR_LINES] = REGISTERS[BAR_LINES];
+        self.put_list(rom, cells)?;
+        self.put_bar(rom)?;
+        (self.goal, self.video.colors) = ([0; COLORS], [0; COLORS]);
+        for list in [BLACK_COLORS, colors] {
+            palette::load(rom, list, &mut self.goal)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the name of a round, in big letters.
+    pub(crate) fn write_title(
+        &mut self,
+        rom: &Rom,
+        text: u32,
+        length: usize,
+        round: u16,
+    ) -> Result<(), DataError> {
+        const CELLS: u32 = 0x6_EE4E;
+        const FIRST: u16 = 0x2100;
+        const NUMBER: u16 = 0x26C2;
+        const PLACE: usize = 0xC38E;
+        const NUMBER_AT: usize = 13;
+        for i in 0..length {
+            let address = text + i as u32;
+            let [letter] = rom.array(address).ok_or(DataError { address })?;
+            if letter == 0 {
+                continue;
+            }
+            let address = CELLS + 4 * u32::from(letter);
+            // Up and down, from left to right.
+            let cells: [u8; 4] = rom.array(address).ok_or(DataError { address })?;
+            for (cell, at) in cells.into_iter().zip([0, 128, 2, 130]) {
+                self.put_word(PLACE + 4 * i + at, FIRST | u16::from(cell));
+            }
+        }
+        for down in 0..2 {
+            let at = PLACE + 2 * NUMBER_AT + 128 * usize::from(down);
+            self.put_word(at, NUMBER + 2 * round + down);
+        }
+        Ok(())
+    }
+
+    /// Writes one of the texts of the points: an order with its place, and letters until `$FF`.
+    pub(crate) fn write_line(
+        &mut self,
+        rom: &Rom,
+        address: u32,
+        counted: bool,
+    ) -> Result<(), DataError> {
+        let place = place_of(long_at(rom, address)?);
+        for i in 0..64 {
+            let address = address + 4 + i;
+            let [letter] = rom.array(address).ok_or(DataError { address })?;
+            if letter == 0xFF {
+                break;
+            }
+            let cell = LETTERS + u16::from(letter);
+            self.put_word(place + 2 * i as usize, cell | palette_of(counted));
+        }
+        Ok(())
+    }
+
+    /// Writes the points of one of those texts.
+    pub(crate) fn write_points(&mut self, line: usize, mut points: u32, counted: bool) {
+        const PLACE: usize = 0xC62A;
+        const DIGIT: u16 = LETTERS + 0x1B;
+        for i in (0..6).rev() {
+            let cell = DIGIT + (points % 10) as u16;
+            self.put_word(PLACE + 256 * line + 2 * i, cell | palette_of(counted));
+            points /= 10;
+        }
     }
 
     fn put(&mut self, place: usize, data: &[u8]) {

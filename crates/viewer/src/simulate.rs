@@ -153,9 +153,12 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
 
 /// Six digits.
 pub fn score(ram: &[u8]) -> u32 {
-    ram[SCORE..][..3]
-        .iter()
-        .fold(0, |sum, two| sum * 100 + u32::from(two >> 4) * 10 + u32::from(two & 15))
+    decimal(&ram[SCORE..][..3])
+}
+
+/// A number with two digits in each byte.
+pub fn decimal(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |sum, two| sum * 100 + u32::from(two >> 4) * 10 + u32::from(two & 15))
 }
 
 fn read_police(ram: &[u8]) -> Option<Police> {

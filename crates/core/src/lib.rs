@@ -10,6 +10,7 @@ pub mod boxes;
 pub mod camera;
 pub mod cast;
 pub mod checksum;
+pub mod count;
 pub mod enemy;
 pub mod game;
 pub mod ground;

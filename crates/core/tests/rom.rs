@@ -75,6 +75,7 @@ fn the_first_round_is_played() {
             steps: 0,
             score: 0,
             calls: 1,
+            extra: 0,
         };
         let mut game = game::Game::new(rom.clone(), setup).unwrap();
         let mut sum = 0xCBF2_9CE4_8422_2325_u64;

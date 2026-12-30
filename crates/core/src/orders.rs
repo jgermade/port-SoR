@@ -71,6 +71,10 @@ pub mod noise {
     pub const HUSH: u8 = 0xE0;
     /// See [`HUSH`].
     pub const BOSS_MUSIC: u8 = 0x87;
+    /// The points of a round are counted, and the music that there is then.
+    pub const COUNT: u8 = 0xBC;
+    /// See [`COUNT`].
+    pub const COUNT_MUSIC: u8 = 0x8E;
     /// The music goes away.
     pub const FAREWELL: u8 = 0xE1;
     /// The music of each round, from 0 on.

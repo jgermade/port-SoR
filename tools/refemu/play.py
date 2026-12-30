@@ -53,6 +53,8 @@ ASK = 0x1069E  # The routine that puts something there.
 CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
 LIVES, CALLS = 0xFF20, 0xFF21
+# The scene that counts the points of a round, and what comes before it.
+COUNTING = 0x18, 0x1A
 DONE = 0xFA00  # 1 when a step has ended.
 
 
@@ -169,6 +171,8 @@ def main():
     things = int(os.environ.get("THINGS") or "0")
     put = 0
     calls = int(os.environ.get("CALLS") or "0")
+    # Whether the first round has begun. After it the others follow.
+    begun = False
     dice, alone = random.Random(int(os.environ["BOT"])) if "BOT" in os.environ else None, set()
     sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
@@ -228,7 +232,7 @@ def main():
         def look():
             """Writes the RAM. The cores ask for the inputs at the start of the vertical blank, before the
             game notices it: at that moment the step that ends there is complete, as in MAME."""
-            nonlocal section, reads, steps, alone
+            nonlocal section, reads, steps, alone, begun
             ram = work_ram()
             count = int.from_bytes(ram[READS:READS + 2])
             if things and ram[DONE] and count != steps and count % things == 0:
@@ -240,11 +244,14 @@ def main():
                 alone = {buttons[key] for key in play_alone(ram)}
             elif dice and ram[MODE] != PLAYING:
                 alone = set()
-                c.memset(memory + (LIVES ^ 1), 9, 1)
-                if calls:
+                # What the scene after a round counts is left alone.
+                if ram[MODE] not in COUNTING:
+                    c.memset(memory + (LIVES ^ 1), 9, 1)
+                if calls and not begun:
                     c.memset(memory + (CALLS ^ 1), calls, 1)
+            begun |= ram[MODE] == PLAYING
             out.write(ram)
-            if start_round is not None and ram[MODE] != PLAYING:
+            if start_round is not None and not begun:
                 # The low byte of the number, in the order of this computer.
                 c.memset(memory + (ROUND + 1 ^ 1), start_round, 1)
             for at in range(ENEMIES, ENEMIES + COUNT * SIZE, SIZE) if enemy else ():
