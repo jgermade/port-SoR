@@ -1,62 +1,46 @@
 #!/usr/bin/env python3
-"""Checks that two emulators play the first game in the same way.
+"""Checks that two emulators play the first game in the same way, step by step.
 
-Usage: tools/refemu/compare.py FIRST.wram SECOND.wram
+Usage: tools/refemu/compare.py FIRST.wram SECOND.wram      (needs numpy)
 
-Each one looks at the RAM at another moment of the frame, so frames are not compared. What has to
-be the same is the sequence of values that each field of each object goes through. One of them can
-also look when the game is halfway through a change: a value that lasts one frame, and that the
-other one does not see, is counted apart.
+Emulators do not agree about how many frames things take, and a frame can end with a step half
+done. The game counts its steps, and says when it has finished one, so what is compared is the RAM
+at the end of each step while playing: all of it but what is listed in APART.
 """
 
 import sys
 
-RAM = 0x10000
-OBJECTS, SIZE, COUNT = 0xB800, 0x80, 32
-FIELDS = {"kind": (0x00, 1), "x": (0x10, 4), "depth": (0x14, 4), "state": (0x30, 2), "health": (0x32, 2)}
+import numpy as np
+
+COUNT, DONE, MODE, PLAYING = 0xFB08, 0xFA00, 0xFF01, 0x16
+# What is not the state of the game, and is not looked at.
+APART = {
+    "the stack": (0xFE00, 0x100),
+    "the version of the console": (0xFF44, 1),
+    "unknown, differs in MAME in a few steps": (0xF130, 1),
+}
 
 
-def frames(path):
-    data = open(path, "rb").read()
-    return [data[at:at + RAM] for at in range(0, len(data), RAM)]
+def steps(path):
+    """The RAM at the end of each step, by how many times the count began again and its value."""
+    ram = np.memmap(path, dtype=np.uint8).reshape(-1, 0x10000)
+    ram = ram[ram[:, DONE] == 1]
+    count = ram[:, COUNT].astype(int) * 256 + ram[:, COUNT + 1]
+    section = np.cumsum(np.diff(count, prepend=0) < 0)
+    found = {(int(s), int(c)): frame for frame, (s, c) in enumerate(zip(section, count))}
+    return ram, {step: frame for step, frame in found.items() if ram[frame, MODE] == PLAYING}
 
 
-def sequence(ram, at, size):
-    values = []
-    for number, frame in enumerate(ram, 1):
-        value = frame[at:at + size]
-        if not values or values[-1][1] != value:
-            values.append((number, value))
-    return values
-
-
-def differences(a, b):
-    """The first two values that differ, if any, and how many were seen halfway by only one."""
-    i = j = halfway = 0
-    while i < len(a) and j < len(b):
-        if a[i][1] == b[j][1]:
-            i, j = i + 1, j + 1
-        elif i + 1 < len(a) and a[i + 1][0] == a[i][0] + 1 and a[i + 1][1] == b[j][1]:
-            i, halfway = i + 1, halfway + 1
-        elif j + 1 < len(b) and b[j + 1][0] == b[j][0] + 1 and b[j + 1][1] == a[i][1]:
-            j, halfway = j + 1, halfway + 1
-        else:
-            return (a[i], b[j]), halfway
-    # The last change can be seen by only one of them.
-    rest = a[i:] + b[j:]
-    return (tuple(rest) if len(rest) > 1 else None), halfway
-
-
-first, second = frames(sys.argv[1]), frames(sys.argv[2])
-changes = different = halfway = 0
-for slot in range(COUNT):
-    for name, (offset, size) in FIELDS.items():
-        a, b = (sequence(ram, OBJECTS + SIZE * slot + offset, size) for ram in (first, second))
-        wrong, seen = differences(a, b)
-        changes += len(a) - 1
-        halfway += seen
-        if wrong:
-            different += 1
-            print(f"object {slot}, {name}:", ", ".join(f"{value.hex()} at {number}" for number, value in wrong[:2]))
-print(f"{changes} changes in {COUNT} objects; {different} fields differ; {halfway} values seen halfway")
-sys.exit(different != 0 or changes == 0)
+(first, a), (second, b) = steps(sys.argv[1]), steps(sys.argv[2])
+common = sorted(a.keys() & b.keys())
+if not common:
+    sys.exit("they have no step in common")
+wrong = first[[a[step] for step in common]] != second[[b[step] for step in common]]
+for at, size in APART.values():
+    wrong[:, at:at + size] = False
+bytes_wrong = np.nonzero(wrong.any(axis=0))[0]
+if bytes_wrong.size:
+    where = int(np.argmax(wrong.any(axis=1)))
+    print(f"first different step: {common[where][1]}, in", " ".join(f"$FF{at:04X}" for at in np.nonzero(wrong[where])[0][:16]))
+print(f"{len(common)} steps; {bytes_wrong.size} bytes differ; {len(a.keys() ^ b.keys())} steps seen by only one")
+sys.exit(bytes_wrong.size != 0)

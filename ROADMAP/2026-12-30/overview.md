@@ -19,8 +19,8 @@ all three share. The user has only said to do the same as in
 ## Principles
 
 1. **Deterministic core:** integers or fixed point, fixed step, no clock or I/O inside.
-2. **The original in MAME as the oracle:** nothing counts as faithful until compared with it, step
-   by step. Another emulator checks MAME, and the user's MiSTer settles doubts of timing and sound.
+2. **The original in BlastEm as the oracle:** nothing counts as faithful until compared with it, step
+   by step. Genesis Plus GX checks BlastEm, and the user's MiSTer settles doubts of timing and sound.
 3. **Mods can be disabled:** with all of them off, the game behaves like the original.
 4. **Zero assets in the repository.**
 
@@ -65,9 +65,8 @@ gantt
 
 - [x] ROM loader and validation (tried with the three real ROMs).
 - [x] Review the documentation of Streets of Rage Collection Recomp.
-- [ ] MAME with scripts that replay inputs and dump objects, camera and random numbers. (Random
-      numbers are missing.)
-- [ ] Replay inputs by step of the game, and not by frame, so that two emulators play the same.
+- [x] Replay inputs and dump the state, by step of the game, in three emulators that agree.
+- [x] Find the random numbers. (None found: the game uses its count of steps.)
 - [ ] Verify the memory map claimed by that project.
 
 **Done when:** a scripted dump of the start of round 1 of the first game is reproducible. *(Met
@@ -79,12 +78,12 @@ on 2026-12-30.)*
 - [ ] Sprite pieces and animations; planes of the first round.
 - [ ] Viewer for Axel with all his animations and boxes.
 
-**Done when:** composed pictures match MAME's, pixel by pixel.
+**Done when:** composed pictures match the original's, pixel by pixel.
 
 ### 2. Simulation
 
 - [ ] Axel: walking, jumping, combo, grabs, throws and the call for the police car.
-- [ ] The first enemy, with its AI, and random numbers.
+- [ ] The first enemy, with its AI.
 - [ ] Step-by-step comparator against the dumps.
 
 **Done when:** scripted play of Axel against the first enemies matches at every step.

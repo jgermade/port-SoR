@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Replays an input script in MAME and writes the state of the game on every frame.
+# Replays an input script in MAME and writes the state of the game on every frame. The reference is
+# not this one but tools/refemu: MAME is here for its pictures and to watch the program from Lua.
 #
 # Usage: tools/mame/dump.sh ROM INPUTS FRAMES OUT.csv
 # Optional environment: SOR_WRAM, SOR_SNAPS (see dump.lua) and MAME.
 # Pictures go in OUT.csv.snap/. What it writes comes from the ROM: keep it in dumps/ or .tmp/.
 set -euo pipefail
 
-[[ $# -eq 4 ]] || { sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[[ $# -eq 4 ]] || { sed -n '2,7s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mame=${MAME:-$(command -v mame || echo /usr/games/mame)}
 rom=$(realpath "$1") inputs=$(realpath "$2") frames=$3 out=$(realpath -m "$4")

@@ -41,16 +41,19 @@ The user keeps their ROMs in the release `test-roms` of the private `jgermade/te
 
 ### Against the original
 
-These need the first game in `roms/sor1.zip`, MAME (0.264 so far) and Genesis Plus GX. On Ubuntu they
-are the packages `mame` and `libretro-genesisplusgx`. Hosted CI has no ROM.
+These need the first game in `roms/sor1.zip`, `numpy`, and three emulators: BlastEm, Genesis Plus GX and
+MAME (0.264 so far). `apt install mame libretro-genesisplusgx` brings two of them on Ubuntu, and
+`tools/refemu/setup.sh` builds BlastEm. Hosted CI has no ROM.
 
 ```bash
-tools/mame/dump.sh roms/sor1.zip tools/mame/inputs/round-1.txt 6000 dumps/round-1.csv
 tools/crosscheck.sh tools/mame/inputs/demo.txt 3000
+tools/crosscheck.sh tools/mame/inputs/round-1.txt 6000
 ```
 
-The second one has to say that no field differs. It only works with the demo for now, which brings its
-own inputs: see `RECORD/2026-12-30.phase-0-research`.
+Both have to say that 0 bytes differ, for the two emulators that are compared with BlastEm.
+
+`tools/refemu/play.py` writes the RAM of a script in one emulator, and `tools/mame/dump.sh` does it in MAME, also
+with pictures. `tools/listing.py` lists the program, and needs `capstone`; keep what it writes in `dumps/`.
 
 ## Boundaries and invariants
 
@@ -64,9 +67,10 @@ own inputs: see `RECORD/2026-12-30.phase-0-research`.
 - **The core has no platform dependencies**: `crates/core` is `no_std` and does no I/O.
 - **The core is deterministic**: integer or fixed-point arithmetic, fixed time step, no
   clock and no I/O inside the simulation.
-- **The original program is the oracle**, running in MAME, whose scripts tell which instruction
-  reads or writes something. Behavior is not called faithful until compared with it. Genesis Plus GX is
-  the second opinion on MAME. For timing, slowdown and sound, where emulators can differ, BlastEm and the
-  user's MiSTer come next. They run as separate programs: none of their code comes here.
+- **The original program is the oracle**, running in BlastEm. Behavior is not called faithful until compared
+  with it. Genesis Plus GX checks BlastEm, and the user's MiSTer settles doubts of timing and sound. MAME
+  is the tool to find out which instruction reads or writes something. They run as separate programs: BlastEm is
+  GPL and Genesis Plus GX is not free, so none of their code comes here.
+- **Inputs and comparisons go by step of the game**, never by frame (`$FFFB08` counts the steps).
 - **Mods can be turned off**, and with all of them off the game behaves like the original.
 - **One game at a time**, in the order of the plan.
