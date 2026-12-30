@@ -15,6 +15,7 @@ pub mod inflate;
 pub mod pack;
 pub mod palette;
 pub mod player;
+pub mod police;
 pub mod rom;
 pub mod round;
 pub mod sprite;

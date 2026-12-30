@@ -16,9 +16,10 @@ one() { # PLAYER ROUND
     set -e
     name=$1-$2
     # Each game has its own script.
-    # In half of them the player goes nearer to the enemies.
+    # In half of them the player goes nearer to the enemies, and in other half calls the police.
     close=$(((seed + $2) % 2)); close=${close#0}
-    tools/refemu/random_inputs.py "$((seed * 8 + $2))" "$((frames / 2))" "$1" ${close:+close} > "$out/$name.txt"
+    police=$(((seed + $2 / 2) % 2)); police=${police#0}
+    tools/refemu/random_inputs.py "$((seed * 8 + $2))" "$((frames / 2))" "$1" ${close:+close} ${police:+police} > "$out/$name.txt"
     ROUND=$2 python3 tools/refemu/play.py "$core" roms/sor1.zip "$out/$name.txt" "$frames" "$out/$name.wram"
     "$viewer" play roms/sor1.zip "$out/$name.wram"
 }

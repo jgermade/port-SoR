@@ -5,6 +5,7 @@ use port_sor_core::{
     enemy::{self, Doing, Enemy, Who},
     ground::Ground,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
+    police::{self, Police},
     rom::Rom,
     world::{OBJECTS, World},
 };
@@ -28,8 +29,12 @@ const GROUND: usize = 0xA000;
 const GROUND_WIDTH: usize = 0xE02E;
 /// The objects after the two players, of 128 bytes.
 const OTHERS: usize = 0xB900;
-/// Not zero while something that is not ours moves the players: the police, or a scene.
-const SCENES: [usize; 3] = [0xFA1A, 0xFA73, 0xFA56];
+/// Not zero while something that is not ours moves the players.
+const SCENES: [usize; 2] = [0xFA73, 0xFA56];
+/// The scene of the police: whether there is one, the depth of the fire, and whether it has ended.
+const POLICE: [usize; 3] = [0xFA1A, 0xFB40, 0xFA41];
+/// Times that the first player can call them.
+const CALLS: usize = 0xFF21;
 
 fn long(data: &[u8], at: usize) -> i32 {
     i32::from(word(data, at)) << 16 | i32::from(word(data, at + 2))
@@ -46,7 +51,7 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
     let object = &ram[PLAYER..PLAYER + 0x80];
     let has = |at: usize, bit: u8| object[at] >> bit & 1 != 0;
     if object[0] != 1 || has(0x59, 4) || SCENES.iter().any(|at| ram[*at] != 0) {
-        return Err("a scene, or the police");
+        return Err("a scene");
     }
     let (state, left) = match (State::from_code(object[0x30]), object[0x30]) {
         (Some(state), _) => state,
@@ -108,6 +113,16 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         damage: object[0x34],
         knocks: has(0x42, 0),
         struck: object[0x37],
+        calls: ram[CALLS],
+    })
+}
+
+fn read_police(ram: &[u8]) -> Option<Police> {
+    let [here, line, ends] = POLICE;
+    (ram[here] != 0).then(|| Police {
+        line: word(ram, line) as i16,
+        ends: ram[ends] != 0,
+        view: word(ram, CAMERA[0]) as i16,
     })
 }
 
@@ -119,6 +134,8 @@ fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         kind: object[0],
         doing: if object[0] == enemy::KIND {
             Doing::from_code(object[0x30])
+        } else if object[0] == police::KIND {
+            Doing::Police
         } else {
             Doing::Foreign
         },
@@ -239,6 +256,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
     let mut world: Option<World> = None;
     // Whether the player of our world goes on from the step before.
     let mut playing = false;
+    // The player has just called the police.
+    let mut called = false;
     let mut last = None;
     let (mut player, mut enemies) = (Tally::default(), Tally::default());
     // The record before was a part of a step.
@@ -257,12 +276,13 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         }
         let count = word(&ram, COUNT);
         let camera = CAMERA.map(|at| word(&ram, at) as i16);
-        let around = |ground, obstacles| Around {
+        let around = |ground, obstacles, now: &[u8]| Around {
             ground,
             obstacles,
             camera,
             steps: count,
             easy: word(&ram, LEVEL) == 0,
+            police: read_police(now),
         };
         // Each step waits twice for the picture: when the players have acted, and when the other objects have.
         if ram[DONE] == PLAYERS_DONE && last != Some((count, PLAYERS_DONE)) {
@@ -290,7 +310,9 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     }
                     let obstacles = obstacles(&before);
                     let pad = Pad { held: object[0x54], pressed: object[0x55] };
-                    world.move_player(players, pad, &around(ground, &obstacles));
+                    let calls = world.player.calls;
+                    world.move_player(players, pad, &around(ground, &obstacles, &before));
+                    called = world.player.calls != calls;
                     let what = format!("player, step {count}: {pad:x?}");
                     if !player.compare(format!("{:?}", theirs.state), what, &world.player, &theirs)
                     {
@@ -328,6 +350,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             ours.random = long(&before, RANDOM) as u32;
             ours.thrown = std::array::from_fn(|i| slot(word(&before, THROWN + 2 * i)));
             let mut foreign = false;
+            let called = std::mem::take(&mut called);
             for (index, other) in ours.others.iter_mut().enumerate() {
                 let now = read_other(&before, index);
                 if !is_ours(&now) {
@@ -335,6 +358,10 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     *other = now;
                 } else if !is_ours(other) {
                     enemies.begun += 1;
+                    if called {
+                        println!("enemy {index}, step {count}: the police is not here");
+                        enemies.wrong += 1;
+                    }
                     *other = now;
                 } else if *other != now {
                     // The player only leaves messages.
@@ -342,14 +369,20 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     if let (Some(told), Some(now)) = (&mut told, now) {
                         told.struck = now.struck
                     }
-                    if told != now {
+                    if told != now && called {
+                        // The player who calls changes them all.
+                        println!(
+                            "enemy {index}, step {count}: called\n  ours   {other:x?}\n  theirs {now:x?}"
+                        );
+                        enemies.wrong += 1;
+                    } else if told != now {
                         enemies.wait("changed by the original");
                     }
                     *other = now;
                 }
             }
             let obstacles = obstacles(&before);
-            let around = around(ground, &obstacles);
+            let around = around(ground, &obstacles, &before);
             let acting: Vec<bool> = ours.others.iter().map(is_ours).collect();
             for (index, acts) in acting.iter().enumerate() {
                 if *acts {
@@ -371,11 +404,14 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            ours.draw(rules, camera);
+            ours.draw(rules, &around);
             for index in (0..OBJECTS).filter(|index| acting[*index]) {
                 let now = read_other(&ram, index);
                 let was = read_other(&before, index).map_or(Doing::Foreign, |enemy| enemy.doing);
                 let what = format!("enemy {index}, step {count}: {was:?} foreign {foreign}");
+                // Another object may have taken its place.
+                let now =
+                    now.filter(|now| ours.others[index].is_some() || now.doing != Doing::Foreign);
                 enemies.compare(format!("{was:?}"), what, &ours.others[index], &now);
                 ours.others[index] = now;
             }

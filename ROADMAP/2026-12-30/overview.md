@@ -87,11 +87,11 @@ with time, waves and the speed of each strip go with the simulation.)*
 
 - [x] Axel: walking, jumping and hitting. (Adam and Blaze too, on the floors of the eight rounds.)
 - [x] Axel: being hit, grabs and throws. (Adam and Blaze too.)
-- [ ] The call for the police car.
+- [x] The call for the police car. (The scene itself, with its pictures, goes with the playable round.)
 - [x] The first enemy, with its AI. (Kind `$22`, without weapons.)
 - [x] Step-by-step comparator against the original. (Of one player and the enemies of the first kind.)
 
-**Done when:** scripted play of Axel against the first enemies matches at every step.
+**Done when:** scripted play of Axel against the first enemies matches at every step. *(Met on 2026-12-30.)*
 
 ### 3. Audio
 

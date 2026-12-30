@@ -34,7 +34,7 @@ impl World {
         for index in 0..OBJECTS {
             self.act(index, players, rules, around);
         }
-        self.draw(rules, around.camera);
+        self.draw(rules, around);
     }
 
     /// What an object does in the second part.
@@ -55,10 +55,10 @@ impl World {
     }
 
     /// The end of the second part: the frames of the enemies advance when they are drawn.
-    pub fn draw(&mut self, rules: &enemy::Rules, camera: [i16; 2]) {
+    pub fn draw(&mut self, rules: &enemy::Rules, around: &Around) {
         for slot in &mut self.others {
             *slot = slot.take().and_then(|mut enemy| {
-                let stays = enemy.doing == Doing::Foreign || enemy.draw(rules, camera);
+                let stays = enemy.doing == Doing::Foreign || enemy.draw(rules, around);
                 stays.then_some(enemy)
             });
         }
@@ -71,9 +71,10 @@ mod tests {
     use crate::{
         ground::{Floor, Ground},
         player::{
-            Contact, ENERGY, State, button,
+            Contact, ENERGY, ONE, State, button,
             tests::{around, fighter, rules},
         },
+        police::Police,
     };
 
     const NOTHING: Pad = Pad { held: 0, pressed: 0 };
@@ -175,5 +176,74 @@ mod tests {
         }
         world.move_player(&rules(0), away, &around(&ground));
         assert_eq!((world.player.state, world.player.held), (State::Stand, None));
+    }
+
+    #[test]
+    fn the_police_stops_the_enemies_and_burns_them() {
+        let mut world = world(&[200, 201, 202]);
+        // It does not touch this one, at the end of a round.
+        world.others[2].as_mut().unwrap().kind = 0x2B;
+        let ground = Ground::flat(Floor::Still, 160);
+        let (players, rules) = (rules(0), enemy::tests::rules());
+        let call = Pad { held: button::A, pressed: button::A };
+        let calm = around(&ground);
+        world.move_player(&players, call, &calm);
+        assert_eq!((world.player.calls, doing(&world, 32)), (0, Some(Doing::Police)));
+        let [first, second, last] = [0, 1, 2].map(|i| world.others[i].unwrap());
+        assert_eq!((first.doing, first.energy, second.part), (Doing::Stop, -1, 1));
+        assert_eq!(last.doing, Doing::Decide);
+
+        // Nobody moves meanwhile.
+        world.others[2] = None;
+        world.player.speed[1] = ONE;
+        let before = world.player;
+        let mut police = Police::default();
+        for _ in 0..50 {
+            let around = Around { police: Some(police), ..calm };
+            world.move_player(&players, call, &around);
+            world.move_enemies(&players, &rules, &around);
+        }
+        assert_eq!(world.player, before);
+        assert_eq!([0, 1].map(|i| doing(&world, i)), [Some(Doing::Stop); 2]);
+
+        // The fire only reaches the first one, and then all.
+        world.others[0].as_mut().unwrap().place[1] = 90 * ONE;
+        police.line = 60;
+        world.move_enemies(&players, &rules, &Around { police: Some(police), ..calm });
+        assert_eq!([0, 1].map(|i| doing(&world, i)), [Some(Doing::Down), Some(Doing::Stop)]);
+        police.ends = true;
+        world.move_enemies(&players, &rules, &Around { police: Some(police), ..calm });
+        assert_eq!([1, 32].map(|i| doing(&world, i)), [Some(Doing::Down), None]);
+
+        // There are no more calls.
+        world.move_player(&players, call, &calm);
+        assert_ne!(doing(&world, 32), Some(Doing::Police));
+    }
+
+    #[test]
+    fn whoever_is_out_of_the_picture_stands_while_the_police_comes() {
+        let mut world = world(&[]);
+        world.player.state = State::Walk;
+        world.player.speed = [ONE, 0, 0];
+        let ground = Ground::flat(Floor::Still, 160);
+        let mut police = Police::default();
+        let mut wait = |police| {
+            let around = Around { police: Some(police), ..around(&ground) };
+            world.move_player(&rules(0), NOTHING, &around);
+            world.player.state
+        };
+        assert_eq!(wait(police), State::Walk);
+        police.view = -300;
+        assert_eq!(wait(police), State::Stand);
+    }
+
+    #[test]
+    fn an_enemy_that_the_fire_does_not_touch_goes_on() {
+        let mut world = world(&[200]);
+        let enemy = world.others[0].as_mut().unwrap();
+        (enemy.doing, enemy.done) = (Doing::Stop, 0);
+        step(&mut world, NOTHING);
+        assert_eq!(doing(&world, 0), Some(Doing::Stop));
+        assert!(until(&mut world, |world| doing(world, 0) != Some(Doing::Stop)));
     }
 }

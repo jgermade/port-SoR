@@ -9,6 +9,7 @@ use crate::{
     cast,
     enemy::{Enemy, struck},
     ground::{Floor, Ground},
+    police::{self, Police},
     rom::Rom,
     sprite::Animation,
 };
@@ -279,6 +280,8 @@ pub struct Around<'a> {
     pub steps: u16,
     /// The easiest level of the game.
     pub easy: bool,
+    /// The scene of the police, if it has been called.
+    pub police: Option<Police>,
 }
 
 /// The animation of a state.
@@ -473,6 +476,8 @@ pub struct Fighter {
     pub knocks: bool,
     /// Bits of [`struck`].
     pub struck: u8,
+    /// Times that they can call the police.
+    pub calls: u8,
 }
 
 /// Number of an object that is not a player.
@@ -521,6 +526,18 @@ impl Fighter {
                 (self.again, self.landed) = (false, false);
             }
         }
+        if let Some(police) = &around.police {
+            self.wait(rules, around.ground, police.view);
+            self.contact = Contact::None;
+            return;
+        }
+        // The program looks at more things, which belong to other scenes.
+        let calls = pad.pressed & button::A != 0 && self.energy != 0 && self.calls != 0;
+        let calls = calls && around.police.is_none();
+        if calls {
+            self.calls -= 1;
+            police::call(others);
+        }
         self.receive(rules, others);
         if let Some(steps) = self.safe {
             self.safe = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
@@ -562,7 +579,33 @@ impl Fighter {
         self.attack = put(boxes[0]);
         self.body = put(boxes[1]).filter(|_| self.safe.is_none());
         self.contact = Contact::None;
-        self.stay_inside(around, rules.edges[state] & 0x80 == 0);
+        // The picture goes away without them.
+        if around.police.is_none() && !calls {
+            self.stay_inside(around, rules.edges[state] & 0x80 == 0);
+        }
+    }
+
+    /// Nobody moves until the police goes, not even in the air. Whoever is on the floor, and out of the picture to the
+    /// right, stands.
+    fn wait(&mut self, rules: &Rules, ground: &Ground, view: i16) {
+        const FAR: i16 = 352;
+        let [x, depth, height] = self.place.map(whole);
+        if self.speed[HEIGHT] != 0 || self.hurt || (x as u16) < (view + FAR) as u16 {
+            return;
+        }
+        set_whole(&mut self.place[HEIGHT], ground.at(x, depth, height).1 as i16);
+        self.speed = [0; 3];
+        if self.state != State::Stand {
+            self.change(rules, State::Stand);
+            (self.damage, self.knocks, self.contact, self.message) = (0, false, Contact::None, 0);
+            (self.attack, self.body, self.other, self.held, self.owed) =
+                (None, None, None, None, None);
+            (self.kept, self.keep, self.keep_speed, self.walked) = ((0, 0), false, false, false);
+            (self.again, self.series, self.series_steps) = (false, State::Hit4, 0);
+            (self.landed, self.stopped, self.hold_steps) = (false, None, 0);
+            (self.knee, self.knees, self.passing_back) = (State::Knee3, false, false);
+            (self.bounces, self.down_steps, self.can_land, self.on_feet) = (0, 0, false, false);
+        }
     }
 
     /// What a contact of the step before does.
@@ -1369,12 +1412,13 @@ pub(crate) mod tests {
             damage: 0,
             knocks: false,
             struck: 0,
+            calls: 1,
         }
     }
 
     /// The first picture of a round, with nothing in it.
     pub(crate) fn around(ground: &Ground) -> Around<'_> {
-        Around { ground, obstacles: &[], camera: [0; 2], steps: 0, easy: false }
+        Around { ground, obstacles: &[], camera: [0; 2], steps: 0, easy: false, police: None }
     }
 
     /// Plays some steps on a flat floor. The contact is what they have found in the step before each one.

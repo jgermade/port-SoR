@@ -8,6 +8,7 @@ use crate::{
     boxes::{BoxNumber, Owner, Volume},
     ground::Floor,
     player::{Around, Contact, Fighter, ONE, Placed, Slot, set_whole, whole},
+    police,
     rom::Rom,
     sprite::Animation,
 };
@@ -68,6 +69,8 @@ pub enum Doing {
     Hurt = 2,
     /// Thrown, or knocked down.
     Down = 3,
+    /// Standing while the police comes.
+    Stop = 4,
     /// Held by the player.
     Held = 5,
     /// Without energy.
@@ -94,15 +97,18 @@ pub enum Doing {
     Flurry = 0x11,
     /// Waiting until the player is near.
     Ambush = 0x12,
+    /// Not an enemy: what waits for the fire. See [`crate::police`].
+    Police = 0xFE,
     /// Something that is not here. Others touch it, but it does not act.
     Foreign = 0xFF,
 }
 
 impl Doing {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Decide,
         Self::Hurt,
         Self::Down,
+        Self::Stop,
         Self::Held,
         Self::Die,
         Self::Wander,
@@ -331,6 +337,39 @@ fn negate_whole(value: &mut i32) {
 }
 
 impl Enemy {
+    /// An object that has done nothing yet.
+    pub fn new(kind: u8, doing: Doing) -> Self {
+        Self {
+            kind,
+            doing,
+            done: 0,
+            visible: true,
+            animated: false,
+            animation: 0,
+            frame: 0,
+            steps: 0,
+            left_steps: 0,
+            boxes: [0; 2],
+            place: [0; 3],
+            speed: [0; 3],
+            screen: [0; 2],
+            energy: 0,
+            strength: 0,
+            struck: 0,
+            toucher: None,
+            behavior: 0,
+            goal: [0; 2],
+            pace: 0,
+            distance: [0; 2],
+            part: 0,
+            grip: 0,
+            timer: 0,
+            second_timer: 0,
+            blinks: (0, 0),
+            wandered: (0, 0),
+        }
+    }
+
     /// Sets a bit of what it has done. Says whether it was not set.
     fn first(&mut self, bit: u8) -> bool {
         let before = self.done;
@@ -408,6 +447,7 @@ impl Enemy {
             }
             Doing::Hurt => self.hurt(rules, scene),
             Doing::Down => self.down(rules, scene),
+            Doing::Stop => self.stop(rules, scene),
             Doing::Held => self.held(rules, scene),
             Doing::Die => return self.die(scene),
             Doing::Wander => self.wander(rules, scene),
@@ -433,9 +473,75 @@ impl Enemy {
                     self.behavior = 0;
                 }
             }
+            Doing::Police => return police::act(self, scene.around.police, scene.others),
             Doing::Foreign => {}
         }
         true
+    }
+
+    /// Waiting for the fire of the police. Those that it does not touch look at the player for a while.
+    fn stop(&mut self, rules: &Rules, scene: &mut Scene) {
+        const SURPRISED: u8 = 0xC;
+        if scene.around.police.is_none() {
+            if self.has_done(1) {
+                self.done |= 1;
+                return self.go(Doing::Decide);
+            }
+            if self.first(0) {
+                self.animated = true;
+                self.begin_to_player(rules, SURPRISED, scene.player);
+                self.timer = 160;
+            }
+            if self.is_touched(rules, scene).is_some() {
+                self.timer = self.timer.wrapping_sub(1);
+                if self.timer == 0 {
+                    self.go(Doing::Decide);
+                }
+            }
+            return;
+        }
+        if self.first(0) {
+            let falls = !self.first(1);
+            if falls || self.floor(scene.around, [0; 3]).0 == Floor::Air {
+                if !falls {
+                    self.animated = false;
+                    self.begin_to_player(rules, FALLING, scene.player);
+                    self.frame = 1;
+                }
+                if !self.fall(scene) {
+                    self.done &= !1;
+                    return;
+                }
+            }
+        }
+        let steps = match self.part {
+            0 => 10,
+            2 => 8,
+            _ => {
+                if self.first(2) {
+                    self.animated = false;
+                    (self.animation, self.frame) = (FALLING, 3);
+                }
+                return;
+            }
+        };
+        if self.first(2) {
+            self.second_timer = steps;
+            self.animated = self.part == 2;
+            if self.animated {
+                self.begin_to_player(rules, STAND, scene.player);
+                self.set_steps(3, 3);
+            } else {
+                self.begin_to_player(rules, HELD, scene.player);
+                self.frame = 2;
+            }
+        }
+        // They look to both sides.
+        self.second_timer = self.second_timer.wrapping_sub(1);
+        if self.second_timer == 0 {
+            self.second_timer = steps;
+            self.animation ^= 2;
+        }
     }
 
     /// Going to the player, and hitting if near enough.
@@ -911,6 +1017,9 @@ impl Enemy {
         }
         self.be_carried(scene.around);
         if !self.animated {
+            if scene.around.police.is_some() {
+                return;
+            }
             self.left_steps = (random(scene.random) as u8 & 3) * 2 + 3;
             self.animated = true;
         }
@@ -1477,15 +1586,17 @@ impl Enemy {
     }
 
     /// Draws it, which is when the frames advance. Says whether it is still there: the program removes what is far.
-    pub(crate) fn draw(&mut self, rules: &Rules, camera: [i16; 2]) -> bool {
+    pub(crate) fn draw(&mut self, rules: &Rules, around: &Around) -> bool {
         const ORIGIN: i16 = 128;
         if !self.visible {
             return true;
         }
         let [x, depth, height] = self.place.map(whole);
-        let x = x.wrapping_add(ORIGIN).wrapping_sub(camera[0]);
-        let y = (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(camera[1]);
-        if !(-0x380..0x500).contains(&x) || !(16..512).contains(&y) {
+        let x = x.wrapping_add(ORIGIN).wrapping_sub(around.camera[0]);
+        let y =
+            (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(around.camera[1]);
+        let far = around.police.is_none() && !(-0x380..0x500).contains(&x);
+        if far || !(16..512).contains(&y) {
             return false;
         }
         self.screen = [x as u16, y as u16];
@@ -1564,33 +1675,16 @@ pub(crate) mod tests {
 
     pub(crate) fn enemy(x: i32) -> Enemy {
         Enemy {
-            kind: KIND,
-            doing: Doing::Decide,
-            done: 0,
-            visible: true,
-            animated: false,
             animation: STAND,
-            frame: 0,
             steps: 1,
             left_steps: 1,
             boxes: [0, BODY],
             place: [x * ONE, 60 * ONE, 160 * ONE],
-            speed: [0; 3],
             screen: [x as u16 + 128, 300],
             energy: 10,
             strength: 8,
-            struck: 0,
-            toucher: None,
-            behavior: 0,
-            goal: [0; 2],
-            pace: 0,
             distance: [32, 0],
-            part: 0,
-            grip: 0,
-            timer: 0,
-            second_timer: 0,
-            blinks: (0, 0),
-            wandered: (0, 0),
+            ..Enemy::new(KIND, Doing::Decide)
         }
     }
 
@@ -1607,9 +1701,14 @@ pub(crate) mod tests {
     #[test]
     fn what_is_out_of_the_picture_is_not_there() {
         let rules = rules();
-        assert!(enemy(100).draw(&rules, [0; 2]));
-        assert!(!enemy(2000).draw(&rules, [0; 2]));
-        assert!(enemy(2000).draw(&rules, [1800, 0]));
+        let ground = crate::ground::Ground::flat(Floor::Still, 160);
+        let around = crate::player::tests::around(&ground);
+        assert!(enemy(100).draw(&rules, &around));
+        assert!(!enemy(2000).draw(&rules, &around));
+        assert!(enemy(2000).draw(&rules, &Around { camera: [1800, 0], ..around }));
+        // The picture goes to look at the police, and comes back.
+        let police = Some(police::Police::default());
+        assert!(enemy(2000).draw(&rules, &Around { police, ..around }));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Writes an input script that starts a game and plays at random. The same numbers give the same script.
 
-Usage: tools/refemu/random_inputs.py SEED STEPS PLAYER [close] > INPUTS
+Usage: tools/refemu/random_inputs.py SEED STEPS PLAYER [close] [police] > INPUTS
 
 PLAYER is axel, adam or blaze. The numbers of the lines are readings of the pads: there is one for each step.
 With close, the player goes to the enemies more than hits them, and does things while holding them.
+With police, the player calls them once or twice.
 """
 
 import random
@@ -18,14 +19,21 @@ BUTTONS = [(), (), ("b",), ("c",), ("b", "b"), ("b", "b", "b", "b"), ("c", "b"),
 
 
 def main():
-    close = sys.argv[4:] == ["close"]
-    if len(sys.argv) != 4 + close or sys.argv[3] not in CHOICES:
+    close, police = (word in sys.argv[4:] for word in ("close", "police"))
+    if len(sys.argv) != 4 + close + police or sys.argv[3] not in CHOICES:
         sys.exit(__doc__)
     dice, steps = random.Random(int(sys.argv[1])), int(sys.argv[2])
     print("400 402 p1_start\n480 482 p1_start\n620 622 p1_start\nreset")
     for at in CHOICES[sys.argv[3]]:
         print(f"{at} {at + 2} p1_right")
     print("130 132 p1_start\nreset")
+    if police:
+        # Other dice, so that the rest is the same. After losing a life they can call again.
+        when = random.Random(sys.argv[1] + sys.argv[3])
+        first = when.randrange(400, max(steps - 700, 401))
+        for start in (first, first + when.randrange(400, 900)):
+            for again in range(0, 200, 40):
+                print(start + again, start + again + 1, "p1_a")
     at = 285
     while at < steps:
         if dice.random() < 0.02:
