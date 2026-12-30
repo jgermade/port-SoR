@@ -8,7 +8,8 @@ frames in a row of every so many, the RAM, the memory of the video chip and the 
 
 ROUND=NUMBER, from 0 on, changes the RAM so that the game starts in another round.
 
-ENEMY=KIND, a number, changes the RAM so that all the enemies are of that kind.
+ENEMY=KIND, a number, changes the RAM so that all the enemies are of that kind. BEHAVIOR=BITS sets
+those bits in what says how they behave, for what they seldom do.
 
 ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
 what is heard.
@@ -127,6 +128,7 @@ def main():
     scenes = set()
     start_round = int(os.environ["ROUND"]) if "ROUND" in os.environ else None
     enemy = int(os.environ.get("ENEMY") or "0", 0)
+    behavior = int(os.environ.get("BEHAVIOR") or "0", 0)
     sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
@@ -157,6 +159,7 @@ def main():
                 # Only before they begin to do something.
                 if ram[at] in KINDS and ram[at + 0x30] == 0:
                     c.memset(memory + (at ^ 1), enemy, 1)
+                    c.memset(memory + (at + 0x40 ^ 1), ram[at + 0x40] | behavior, 1)
             if orders is not None:
                 now = [order for at, order in orders if at == frame]
                 for i in range(3):

@@ -340,4 +340,143 @@ mod tests {
             assert_eq!(world.others[0].is_some(), stays);
         }
     }
+
+    /// One enemy of a kind, which has just begun to do something.
+    fn alone(kind: u8, x: i32, doing: Doing) -> World {
+        let mut world = world(&[x]);
+        let enemy = world.others[0].as_mut().unwrap();
+        (enemy.kind, enemy.doing, enemy.behavior) = (kind, doing, 0);
+        world
+    }
+
+    #[test]
+    fn a_kick_from_far_knocks_the_player_down() {
+        let mut world = alone(kind::LEAPER, 200, Doing::Kick);
+        step(&mut world, NOTHING);
+        let enemy = world.others[0].unwrap();
+        assert!(enemy.left() && enemy.speed[0] == -10 * ONE && enemy.place[2] < 160 * ONE);
+        assert!(until(&mut world, |world| doing(world, 0) != Some(Doing::Kick)));
+        let enemy = world.others[0].unwrap();
+        assert_eq!((doing(&world, 0), enemy.place[2] >> 16), (Some(Doing::Decide), 160));
+        assert!(enemy.place[0] < 200 * ONE);
+
+        // Whoever kicks cannot be held, and what it hits falls.
+        let mut world = alone(kind::LEAPER, 110, Doing::Kick);
+        let enemy = world.others[0].as_mut().unwrap();
+        (enemy.boxes, enemy.done) = ([2, 0], 1);
+        let ground = Ground::flat(Floor::Still, 160);
+        world.move_player(&rules(0), NOTHING, &around(&ground));
+        world.act(0, &rules(0), &enemy::tests::rules(), &around(&Ground::flat(Floor::Still, 160)));
+        assert_eq!((world.player.contact, world.player.message), (Contact::Hit, 1));
+    }
+
+    #[test]
+    fn whoever_faces_the_player_loses_patience() {
+        let mut world = alone(kind::LEAPER, 160, Doing::Face);
+        world.others[0].as_mut().unwrap().pace = 0x200;
+        // The player does nothing: it waits where it wants to be.
+        let steps = (0..300).position(|_| {
+            step(&mut world, NOTHING);
+            doing(&world, 0) != Some(Doing::Face)
+        });
+        assert!(steps.is_some_and(|steps| steps >= 0x2F));
+        assert_eq!(doing(&world, 0), Some(Doing::Sidestep));
+    }
+
+    #[test]
+    fn a_player_who_comes_near_makes_it_leap_back() {
+        let mut world = alone(kind::LEAPER, 130, Doing::Face);
+        world.others[0].as_mut().unwrap().behavior = 1;
+        step(&mut world, NOTHING);
+        assert_eq!(doing(&world, 0), Some(Doing::LeapBack));
+        step(&mut world, NOTHING);
+        assert_eq!(world.others[0].unwrap().speed[0], 5 * -ONE);
+        assert!(until(&mut world, |world| doing(world, 0) == Some(Doing::Follow)));
+    }
+
+    #[test]
+    fn some_land_on_their_feet() {
+        let ground = Ground::flat(Floor::Still, 160);
+        for (steps, next) in [(1, Doing::Fall), (2, Doing::Flip)] {
+            let mut world = alone(kind::LEAPER, 200, Doing::Down);
+            world.others[0].as_mut().unwrap().behavior = 1 << 4;
+            let around = Around { steps, ..around(&ground) };
+            world.act(0, &rules(0), &enemy::tests::rules(), &around);
+            assert_eq!(doing(&world, 0), Some(next));
+        }
+        let mut world = alone(kind::LEAPER, 200, Doing::Flip);
+        assert!(until(&mut world, |world| doing(world, 0) != Some(Doing::Flip)));
+        assert!(matches!(doing(&world, 0), Some(Doing::Follow | Doing::Kick)));
+    }
+
+    #[test]
+    fn a_whip_reaches_the_player() {
+        let mut world = alone(kind::WHIPPER, 130, Doing::Whip);
+        world.others[0].as_mut().unwrap().behavior = 2;
+        step(&mut world, NOTHING);
+        assert_ne!(world.others[0].unwrap().animation, 2, "it hits at once");
+        // It does not go on after four frames, and goes away.
+        assert!(until(&mut world, |world| doing(world, 0) == Some(Doing::Wander)));
+    }
+
+    #[test]
+    fn some_beg_when_they_are_hit() {
+        let mut world = alone(kind::WHIPPER, 130, Doing::Hurt);
+        let enemy = world.others[0].as_mut().unwrap();
+        (enemy.behavior, enemy.toucher) = (1 << 4, Some(enemy::Who::Player));
+        step(&mut world, NOTHING);
+        let enemy = world.others[0].unwrap();
+        assert_eq!((enemy.doing, enemy.frame, enemy.animated), (Doing::Beg, 3, false));
+        // It gets up as soon as the player goes away.
+        world.player.place[0] = 30 * ONE;
+        step(&mut world, NOTHING);
+        assert_eq!(doing(&world, 0), Some(Doing::Whip));
+
+        // The others only suffer, and those without energy fall.
+        let mut world = alone(kind::WHIPPER, 130, Doing::Hurt);
+        world.others[0].as_mut().unwrap().toucher = Some(enemy::Who::Player);
+        step(&mut world, NOTHING);
+        assert_eq!(doing(&world, 0), Some(Doing::Reel));
+        let mut world = alone(kind::WHIPPER, 130, Doing::Hurt);
+        let enemy = world.others[0].as_mut().unwrap();
+        (enemy.behavior, enemy.toucher) = (1 << 4, Some(enemy::Who::Player));
+        (enemy.energy, world.player.damage) = (0, 1);
+        let ground = Ground::flat(Floor::Still, 160);
+        world.act(0, &rules(0), &enemy::tests::rules(), &around(&ground));
+        assert_eq!(doing(&world, 0), Some(Doing::Down));
+    }
+
+    #[test]
+    fn the_shutter_lets_the_enemy_out_and_the_fire_does_not_reach_behind_it() {
+        let mut world = alone(kind::WHIPPER, 200, Doing::BreakIn);
+        for _ in 0..50 {
+            step(&mut world, NOTHING);
+        }
+        let enemy = world.others[0].unwrap();
+        assert_eq!((enemy.doing, enemy.place), (Doing::BreakIn, [232 * ONE, 0, 142 * ONE]));
+
+        let ground = Ground::flat(Floor::Still, 160);
+        world.others[32] = Some(Enemy::new(crate::police::KIND, Doing::Police));
+        let police = Police { line: 1, ends: true, ..Police::default() };
+        let burning = Around { police: Some(police), ..around(&ground) };
+        world.act(32, &rules(0), &enemy::tests::rules(), &burning);
+        assert_eq!(doing(&world, 0), Some(Doing::BreakIn));
+
+        world.others[0].as_mut().unwrap().done |= 1 << 2;
+        assert!(until(&mut world, |world| doing(world, 0) == Some(Doing::Decide)));
+        assert_eq!(world.others[0].unwrap().place[2] >> 16, 160);
+    }
+
+    #[test]
+    fn whoever_comes_back_cannot_call_until_they_touch_the_floor() {
+        let mut world = world(&[]);
+        (world.player.returning, world.player.state) = (true, State::Fall);
+        (world.player.place[2], world.player.speed[2]) = (100 * ONE, ONE);
+        let call = Pad { held: button::A, pressed: button::A };
+        step(&mut world, call);
+        assert_eq!((world.player.calls, world.player.returning), (1, true));
+        assert!(until(&mut world, |world| !world.player.returning));
+        step(&mut world, call);
+        assert_eq!(world.player.calls, 0);
+    }
 }

@@ -11,7 +11,7 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players and three kinds of enemies act, the sound, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players and five kinds of enemies act, the sound, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
@@ -68,6 +68,8 @@ all the enemies into those of one of the kinds that we have; the second command 
 tools/compare_play.sh
 ENEMY= tools/compare_play.sh
 ```
+
+The enemies `$25` and `$26` seldom do some things. `BEHAVIOR=0x10` with `ENEMY=0x25` or `ENEMY=0x26` makes them.
 
 The sound has three comparisons. The first one is of our YM2612 with ymfm, and needs `g++`. The second one is of the
 sound driver with the original in MAME: all that it writes and remembers. The third one is of what is heard, with BlastEm:

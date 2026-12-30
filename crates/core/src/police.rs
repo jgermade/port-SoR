@@ -52,11 +52,12 @@ pub(crate) fn act(this: &mut Enemy, police: Option<Police>, others: &mut [Option
     let Some(police) = police.filter(|police| police.line != 0) else { return true };
     for enemy in others.iter_mut().take(ENEMIES).flatten() {
         let falls = enemy.animation & !2 == FALLING;
-        let safe = if police.ends {
-            falls && enemy.frame != LYING
-        } else {
-            falls || whole(enemy.place[1]) <= police.line
-        };
+        let safe = enemy.is_coming()
+            || if police.ends {
+                falls && enemy.frame != LYING
+            } else {
+                falls || whole(enemy.place[1]) <= police.line
+            };
         if enemy.visible && enemy.doing != Doing::Foreign && enemy.is_common() && !safe {
             (enemy.doing, enemy.done, enemy.toucher) = (Doing::Down, 0, Some(Who::Player));
         }

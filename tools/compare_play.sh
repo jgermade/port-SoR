@@ -1,7 +1,8 @@
 #!/bin/bash
 # Compares, step by step, what a player and the enemies do in our engine and in BlastEm: random play with the three
 # players in the eight rounds of the first game. All the enemies of a game are of one of the kinds that we have; ENEMY=0x22
-# chooses that one, and ENEMY= leaves them alone.
+# chooses that one, and ENEMY= leaves them alone. With ENEMY=0x25 or 0x26, BEHAVIOR=0x10 has them do what
+# they seldom do.
 # Usage: tools/compare_play.sh [SEED [FRAMES]]
 #
 # It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about a minute with four processors.
@@ -17,8 +18,8 @@ one() { # PLAYER ROUND
     set -e
     name=$1-$2
     # Each game has its own script, and one of the kinds of enemies that we have.
-    kinds=(0x22 0x21 0x24)
-    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 3))]} || export ENEMY=$kind
+    kinds=(0x22 0x21 0x24 0x25 0x26)
+    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 5))]} || export ENEMY=$kind
     # In half of them the player goes nearer to the enemies, and in other half calls the police.
     close=$(((seed + $2) % 2)); close=${close#0}
     police=$(((seed + $2 / 2) % 2)); police=${police#0}

@@ -2,7 +2,7 @@
 
 use crate::compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, word};
 use port_sor_core::{
-    enemy::{self, Doing, Enemy, Who},
+    enemy::{self, Doing, Enemy, Who, kind},
     ground::Ground,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
     police::{self, Police},
@@ -114,6 +114,7 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         bounces: object[0x40],
         owed: has(0x4B, 2).then_some(object[0x56]),
         can_land: object[0x45] != 0,
+        returning: has(0x4B, 0),
         on_feet: has(0x46, 0),
         chance: has(0x58, 7).then_some(object[0x62]),
         thrown_steps: object[0x4E],
@@ -171,9 +172,35 @@ fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         grip: object[0x4B],
         timer: object[0x50],
         second_timer: object[0x51],
+        // The others have something else there.
+        third_timer: if matches!(object[0], kind::LEAPER | kind::WHIPPER) {
+            object[0x52]
+        } else {
+            0
+        },
+        seen_speed: if object[0] == kind::LEAPER { word(object, 0x54) as i16 } else { 0 },
         blinks: (object[0x46], object[0x47]),
         wandered: (word(object, 0x6C), object[0x6E]),
     })
+}
+
+/// The place of the shutter that has this enemy behind.
+fn shutter(ram: &[u8], enemy: usize) -> Option<usize> {
+    const KIND: u8 = 0x54;
+    (0..OBJECTS).find(|index| {
+        let object = &ram[OTHERS + index * 0x80..][..0x80];
+        object[0] == KIND && slot(word(object, 0x3E)) == Some(enemy as Slot)
+    })
+}
+
+/// A shutter shows who is behind it, and lets it go when the player comes. That object is not ours.
+fn open(enemy: &mut Option<Enemy>, ram: &[u8], index: usize) {
+    if let (Some(ours), Some(now)) = (enemy, read_other(ram, index))
+        && [ours.doing, now.doing] == [Doing::BreakIn; 2]
+    {
+        ours.visible = now.visible;
+        ours.done |= now.done & 1 << 2;
+    }
 }
 
 fn is_ours(other: &Option<Enemy>) -> bool {
@@ -392,8 +419,13 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             let obstacles = obstacles(&before);
             let around = around(ground, &obstacles, &before);
             let acting: Vec<bool> = ours.others.iter().map(is_ours).collect();
+            // It goes away when it opens.
+            let behind = |index| shutter(&before, index).or_else(|| shutter(&ram, index));
             for (index, acts) in acting.iter().enumerate() {
                 if *acts {
+                    if behind(index).is_some_and(|shutter| shutter < index) {
+                        open(&mut ours.others[index], &ram, index);
+                    }
                     ours.act(index, players, rules, &around);
                 } else {
                     let boxes = ours.others[index].map(|other| other.boxes);
@@ -413,6 +445,20 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 }
             }
             ours.draw(rules, &around);
+            for (index, other) in ours.others.iter_mut().enumerate() {
+                if behind(index).is_some_and(|shutter| shutter > index) {
+                    open(other, &ram, index);
+                }
+            }
+            // The objects that are not ours choose too, and then ours find other random numbers.
+            let theirs_random = long(&ram, RANDOM) as u32;
+            let mut later = ours.random;
+            let others_chose = foreign
+                && later != theirs_random
+                && (0..16).any(|_| {
+                    enemy::random(&mut later);
+                    later == theirs_random
+                });
             if [&before, &ram].map(|ram| word(ram, SCRIPT)) == STOPS {
                 ours.come_back(&around);
             }
@@ -423,7 +469,11 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 // Another object may have taken its place.
                 let now =
                     now.filter(|now| ours.others[index].is_some() || now.doing != Doing::Foreign);
-                enemies.compare(format!("{was:?}"), what, &ours.others[index], &now);
+                if others_chose && ours.others[index] != now {
+                    enemies.wait("another object chose first");
+                } else {
+                    enemies.compare(format!("{was:?}"), what, &ours.others[index], &now);
+                }
                 ours.others[index] = now;
             }
             if playing && ours.player != theirs {

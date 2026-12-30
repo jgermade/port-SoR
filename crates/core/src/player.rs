@@ -504,6 +504,8 @@ pub struct Fighter {
     pub struck: u8,
     /// Times that they can call the police.
     pub calls: u8,
+    /// Coming down after losing a life. They cannot call until they touch the floor.
+    pub returning: bool,
 }
 
 /// Number of an object that is not a player.
@@ -560,6 +562,7 @@ impl Fighter {
             return;
         }
         let calls = pad.pressed & button::A != 0 && self.energy != 0 && self.calls != 0;
+        let calls = calls && !self.returning;
         let calls = calls && around.police.is_none() && !around.alone;
         if calls {
             self.calls -= 1;
@@ -1408,6 +1411,7 @@ impl Fighter {
             Floor::ToRight => self.place[X] += ONE,
             Floor::ToLeft => self.place[X] -= ONE,
         }
+        self.returning = false;
         if level == 0 {
             self.place[X] -= 16 * ONE;
             self.place[HEIGHT] = 160 * ONE;
@@ -1562,6 +1566,7 @@ pub(crate) mod tests {
             knocks: false,
             struck: 0,
             calls: 1,
+            returning: false,
         }
     }
 

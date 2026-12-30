@@ -1,10 +1,12 @@
 //! What an enemy does in each step of the first game.
 //!
-//! So far those of three kinds, without weapons. In the program an enemy is an object of 128 bytes, and the table at
+//! So far those of five kinds, without weapons. In the program an enemy is an object of 128 bytes, and the table at
 //! `$00B236` says what each kind does. They choose with random numbers and with the count of steps.
 
 mod holder;
+mod leaper;
 mod thrower;
+mod whipper;
 
 use crate::{
     DataError,
@@ -25,15 +27,20 @@ pub mod kind {
     pub const COMMON: u8 = 0x22;
     /// It slides along the floor, and throws the player.
     pub const THROWER: u8 = 0x24;
+    /// It jumps, and kicks from far.
+    pub const LEAPER: u8 = 0x25;
+    /// It has a whip.
+    pub const WHIPPER: u8 = 0x26;
 }
 /// The tables with the animations of each kind, from the kind `$20` on.
 const ANIMATIONS: u32 = 0x2_7032;
 const FIRST_KIND: u8 = 0x20;
-const LAST_KIND: u8 = 0x24;
+const LAST_KIND: u8 = 0x26;
 /// How much each direction advances across and along, in 1/65536.
 const DIRECTIONS: u32 = 0x2_705E;
-/// The first is for the state that the enemy decides, by behavior.
-const DECISIONS: u32 = 0xDDDA;
+/// The state that an enemy decides, by behavior. Three kinds have such a table.
+const DECISIONS: [(u8, u32); 3] =
+    [(kind::COMMON, 0xDDDA), (kind::LEAPER, 0xE94A), (kind::WHIPPER, 0xF0F6)];
 /// Steps that they walk along, and how: speed and steps of each frame.
 const WANDER_STEPS: u32 = 0x1_033A;
 const WANDER: u32 = 0xDD68;
@@ -126,6 +133,38 @@ pub enum Doing {
     Throw,
     /// Looking at the player, who is on the floor.
     Gloat,
+    /// Jumping into the street.
+    Enter,
+    /// Thrown, or knocked down, after choosing whether it lands on its feet.
+    Fall,
+    /// Turning in the air to land on its feet.
+    Flip,
+    /// Going near the player, to look at them.
+    ComeNear,
+    /// Staying at its distance from the player.
+    Face,
+    /// Going to the depth of the player.
+    Sidestep,
+    /// Hitting with the hands.
+    Punch,
+    /// Jumping to the player with a kick.
+    Kick,
+    /// Jumping away.
+    LeapBack,
+    /// Hitting after a short jump.
+    Hop,
+    /// Going straight to the player.
+    Follow,
+    /// Running at the player, and back.
+    Retreat,
+    /// Hitting with the whip.
+    Whip,
+    /// Hit, after choosing not to beg.
+    Reel,
+    /// Begging on the floor.
+    Beg,
+    /// Behind a shutter, until the player comes.
+    BreakIn,
     /// Not an enemy: what waits for the fire. See [`crate::police`].
     Police,
     /// Something that is not here. Others touch it, but it does not act.
@@ -174,6 +213,27 @@ impl Doing {
                 (0xC, Self::Throw),
                 (0xD, Self::Gloat),
             ],
+            kind::LEAPER => &[
+                (8, Self::Face),
+                (9, Self::Sidestep),
+                (0xA, Self::Punch),
+                (0xB, Self::Kick),
+                (0xC, Self::LeapBack),
+                (0xD, Self::Hop),
+                (0xE, Self::Follow),
+                (0xF, Self::Retreat),
+                (0x10, Self::Flip),
+                (0x11, Self::ComeNear),
+                (0x12, Self::Fall),
+                (0x13, Self::Enter),
+            ],
+            kind::WHIPPER => &[
+                (8, Self::Whip),
+                (9, Self::Approach),
+                (0xA, Self::BreakIn),
+                (0xB, Self::Reel),
+                (0xC, Self::Beg),
+            ],
             _ => &[],
         }
     }
@@ -196,7 +256,8 @@ pub struct Rules {
     actions: Vec<Vec<Option<Action>>>,
     boxes: Vec<Option<Volume>>,
     directions: Vec<[u16; 2]>,
-    decisions: [u8; 6],
+    /// The state, and what it has already done.
+    decisions: [(u8, [[u8; 2]; 6]); 3],
     wander_steps: [u8; 8],
     /// Speed in 1/256 of a pixel, and steps of each frame.
     wander: [(u16, [u8; 2]); 4],
@@ -256,20 +317,27 @@ impl Rules {
             }
         }
         let array = |address| rom.array(address).ok_or(DataError { address });
-        let [decisions, next] = [DECISIONS, CIRCLE_NEXT].map(|address| {
-            // The states are the high bytes of words.
-            rom.array::<16>(address)
+        // Words: a state, and the bits of what it has done.
+        let states = |address| {
+            rom.array::<12>(address)
                 .ok_or(DataError { address })
-                .map(|all| core::array::from_fn(|i| all[2 * i]))
-        });
-        let decisions: [u8; 8] = decisions?;
+                .map(|all| core::array::from_fn::<_, 6, _>(|i| [all[2 * i], all[2 * i + 1]]))
+        };
+        let mut decisions = DECISIONS.map(|(kind, _)| (kind, [[0; 2]; 6]));
+        for (list, (_, address)) in decisions.iter_mut().zip(DECISIONS) {
+            list.1 = states(address)?;
+        }
+        let circle_next = rom
+            .array::<16>(CIRCLE_NEXT)
+            .map(|all| core::array::from_fn(|i| all[2 * i]))
+            .ok_or(DataError { address: CIRCLE_NEXT })?;
         Ok(Self {
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             boxes,
             directions: (0..64)
                 .map(|i| Ok([word(DIRECTIONS + 4 * i)?, word(DIRECTIONS + 4 * i + 2)?]))
                 .collect::<Result<_, _>>()?,
-            decisions: core::array::from_fn(|i| decisions[i]),
+            decisions,
             wander_steps: rom.array(WANDER_STEPS).ok_or(DataError { address: WANDER_STEPS })?,
             wander: paces(WANDER)?,
             circle_goals: {
@@ -278,7 +346,7 @@ impl Rules {
                 core::array::from_fn(|i| [all[2 * i] as i8, all[2 * i + 1] as i8])
             },
             circle_paces: paces(CIRCLE_PACES)?,
-            circle_next: next?,
+            circle_next,
             watch_steps: array(WATCH_STEPS)?,
             thrown_over: path(THROWN_OVER)?,
             thrown_back: path(THROWN_BACK)?,
@@ -289,6 +357,15 @@ impl Rules {
     fn action(&self, kind: u8, animation: u8) -> Option<&Action> {
         let actions = self.actions.get(usize::from(kind.checked_sub(FIRST_KIND)?))?;
         actions.get(usize::from(animation / 2))?.as_ref()
+    }
+
+    /// What an enemy does when it decides.
+    fn decision(&self, enemy: &Enemy) -> (Doing, u8) {
+        let list = self.decisions.iter().find(|(kind, _)| *kind == enemy.kind);
+        let code = list.and_then(|(_, list)| list.get(usize::from(enemy.behavior & 0xF)));
+        code.map_or((Doing::Foreign, 0), |[code, done]| {
+            (Doing::from_code(enemy.kind, *code), *done)
+        })
     }
 
     fn volume(&self, number: u8) -> Option<&Volume> {
@@ -349,6 +426,10 @@ pub struct Enemy {
     pub timer: u8,
     /// Another count of steps, or whether something ended.
     pub second_timer: u8,
+    /// One more, which only the kinds `$25` and `$26` have.
+    pub third_timer: u8,
+    /// Speed of the player along the street, as seen the last time. Only for the kind `$25`.
+    pub seen_speed: i16,
     /// It blinks this number of times when it dies, and the steps of each.
     pub blinks: (u8, u8),
     /// Step in which it began to wander, and how many times it did it one after the other.
@@ -434,6 +515,8 @@ impl Enemy {
             grip: 0,
             timer: 0,
             second_timer: 0,
+            third_timer: 0,
+            seen_speed: 0,
             blinks: (0, 0),
             wandered: (0, 0),
         }
@@ -531,13 +614,12 @@ impl Enemy {
         match self.doing {
             Doing::Decide if self.kind == kind::HOLDER => self.go_behind(rules, scene),
             Doing::Decide if self.kind == kind::THROWER => self.go_around(rules, scene),
-            Doing::Decide => {
-                let next =
-                    rules.decisions.get(usize::from(self.behavior & 0xF)).copied().unwrap_or(0xFF);
-                self.go(Doing::from_code(self.kind, next));
-            }
-            Doing::Hurt => self.hurt(rules, scene),
-            Doing::Down => self.down(rules, scene),
+            Doing::Decide => (self.doing, self.done) = rules.decision(self),
+            Doing::Hurt if self.kind == kind::WHIPPER => self.suffer(rules, scene),
+            Doing::Down if self.kind == kind::LEAPER => self.begin_to_fall(rules, scene),
+            Doing::Approach if self.kind == kind::WHIPPER => self.come_to_whip(rules, scene),
+            Doing::Hurt | Doing::Reel => self.hurt(rules, scene),
+            Doing::Down | Doing::Fall => self.down(rules, scene),
             Doing::Stop => self.stop(rules, scene),
             Doing::Held => self.held(rules, scene),
             Doing::Die => return self.die(scene),
@@ -574,6 +656,20 @@ impl Enemy {
             Doing::Slide => self.slide(rules, scene),
             Doing::Throw => self.throw(rules, scene),
             Doing::Gloat => self.gloat(rules, scene),
+            Doing::Enter => self.enter(rules, scene),
+            Doing::Flip => self.flip(rules, scene),
+            Doing::ComeNear => self.come_near(rules, scene),
+            Doing::Face => self.face(rules, scene),
+            Doing::Sidestep => self.sidestep(rules, scene),
+            Doing::Punch => self.punch(rules, scene),
+            Doing::Kick => self.kick(rules, scene),
+            Doing::LeapBack => self.leap_back(rules, scene),
+            Doing::Hop => self.hop(rules, scene),
+            Doing::Follow => self.follow_player(rules, scene),
+            Doing::Retreat => self.retreat(rules, scene),
+            Doing::Whip => self.whip(rules, scene),
+            Doing::Beg => self.beg(rules, scene),
+            Doing::BreakIn => self.break_in(rules, scene),
             Doing::Foreign => {}
         }
         true
@@ -1007,6 +1103,10 @@ impl Enemy {
             set_whole(&mut self.place[HEIGHT], height);
             self.animated = false;
             self.begin_to_toucher(rules, FALLING, scene);
+            if self.kind == kind::LEAPER {
+                self.begin_to_toucher(rules, HELD, scene);
+                self.frame = 2;
+            }
             set_whole(&mut self.speed[HEIGHT], if scene.around.steps & 1 != 0 { -8 } else { -11 });
         }
         let touched = match self.touch(rules, scene) {
@@ -1484,24 +1584,32 @@ impl Enemy {
 
     /// Sets the speed to go to the goal. Says whether it is there.
     fn head_for_goal(&mut self, rules: &Rules, around: &Around) -> bool {
-        let far = [X, DEPTH].map(|i| self.goal[i].wrapping_sub(whole(self.place[i])));
-        let [along, across] = far.map(i16::unsigned_abs);
-        if along < 4 && across < 4 {
-            return true;
+        let there = [X, DEPTH]
+            .iter()
+            .all(|i| self.goal[*i].wrapping_sub(whole(self.place[*i])).unsigned_abs() < 4);
+        if !there {
+            self.aim(rules, around, self.goal, self.pace);
         }
-        let pace = if around.easy && self.pace >= 0x300 { self.pace - 0x100 } else { self.pace };
+        there
+    }
+
+    /// Sets the speed to go to a place.
+    fn aim(&mut self, rules: &Rules, around: &Around, goal: [i16; 2], pace: u16) {
+        let far = [X, DEPTH].map(|i| goal[i].wrapping_sub(whole(self.place[i])));
+        let [along, across] = far.map(i16::unsigned_abs);
+        let pace = if around.easy && pace >= 0x300 { pace - 0x100 } else { pace };
         let (long, short) = (along.max(across), along.min(across));
-        let part = ((u32::from(short) << 6) / u32::from(long)).min(0x3F) as usize;
+        let part = (u32::from(short) << 6).checked_div(long.into()).unwrap_or(0).min(0x3F);
         let [less, more] = match part {
             0 => [0, pace],
-            part => rules.directions[part].map(|n| ((u32::from(n) * u32::from(pace)) >> 16) as u16),
+            part => rules.directions[part as usize]
+                .map(|n| ((u32::from(n) * u32::from(pace)) >> 16) as u16),
         };
         let speeds = if across < along { [more, less] } else { [less, more] };
         for i in [X, DEPTH] {
             let speed = i32::from(speeds[i] as i16) << 8;
             self.speed[i] = if far[i] < 0 { -speed } else { speed };
         }
-        false
     }
 
     fn floor(&self, around: &Around, far: [i16; 3]) -> (Floor, u16) {
@@ -1676,7 +1784,8 @@ impl Enemy {
     fn fall(&mut self, scene: &mut Scene) -> bool {
         const FASTEST: i32 = 16 * ONE;
         // With one animation the program lets it go through a floor that is this much above.
-        const DEEP: i16 = 14;
+        // It compares without the sign, so above the picture it goes through as well.
+        const DEEP: u16 = 14;
         self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0x1_2000).min(FASTEST);
         self.place[HEIGHT] = self.place[HEIGHT].wrapping_add(self.speed[HEIGHT]);
         let (floor, level) = self.floor(scene.around, [0; 3]);
@@ -1684,7 +1793,8 @@ impl Enemy {
         let lost = if floor == Floor::Air {
             height >= BOTTOM
         } else {
-            let sinks = self.animation & !2 == FALLING && height - level as i16 >= DEEP;
+            let sinks =
+                self.animation & !2 == FALLING && (height as u16).wrapping_sub(level) >= DEEP;
             if height <= BOTTOM && !sinks {
                 set_whole(&mut self.place[HEIGHT], level as i16);
                 if level != 0 {
@@ -1783,14 +1893,14 @@ pub(crate) mod tests {
         };
         let mut boxes = vec![None; 0x40];
         boxes[usize::from(BODY)] = volume(range(-4, 8));
-        for i in [ATTACK, NEAR, NEAR + 1, REACH, REACH + 1] {
+        for i in [ATTACK, NEAR, NEAR + 1, REACH, REACH + 1, 0x22, 0x23] {
             boxes[usize::from(i)] = volume(range(-40, 80));
         }
         Rules {
-            actions: vec![(0..20).map(action).collect(); 5],
+            actions: vec![(0..20).map(action).collect(); 7],
             boxes,
             directions: vec![[0x8000, 0x8000]; 64],
-            decisions: [9; 6],
+            decisions: DECISIONS.map(|(kind, _)| (kind, [[9, 0]; 6])),
             wander_steps: [20; 8],
             wander: [(0x200, [6, 1]); 4],
             circle_goals: [[0; 2]; 16],
@@ -1847,6 +1957,8 @@ pub(crate) mod tests {
         assert_eq!(Doing::from_code(kind::THROWER, 0x0A), Doing::Detour);
         assert_eq!(Doing::from_code(kind::HOLDER, 7), Doing::Wander);
         assert_eq!(Doing::from_code(kind::COMMON, 0x0D), Doing::Foreign);
-        assert_eq!(Doing::from_code(0x26, 7), Doing::Foreign);
+        assert_eq!(Doing::from_code(kind::LEAPER, 3), Doing::Down);
+        assert_eq!(Doing::from_code(kind::WHIPPER, 0x0A), Doing::BreakIn);
+        assert_eq!(Doing::from_code(0x27, 7), Doing::Foreign);
     }
 }
