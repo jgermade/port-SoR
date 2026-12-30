@@ -1,21 +1,23 @@
-//! Writes the viewer: one HTML file that holds every animation of a player and works offline.
+//! Writes the viewers: HTML files that hold all that they show and work offline.
 //!
-//! The file contains graphics from the user's ROM, so it must not be shared or committed.
+//! They contain graphics from the user's ROM, so they must not be shared or committed.
 
 use port_sor_core::{
     DataError,
     boxes::{BoxNumber, Owner},
-    cast::{self, Player},
+    cast::{self, PLAYERS},
     palette::rgb,
     rom::Rom,
+    round::{ROUNDS, Round},
     sprite::{CELL, Frame, MIRRORED, UPSIDE_DOWN},
 };
 
-const TEMPLATE: &str = include_str!("viewer.html");
+const PLAYERS_PAGE: &str = include_str!("players.html");
+const ROUNDS_PAGE: &str = include_str!("rounds.html");
 const PLACEHOLDER: &str = "/*DATA*/null";
 
-/// What Axel does in each animation. The names are ours, given by looking at them: the ROM has none.
-pub const AXEL_ACTIONS: [&str; 40] = [
+/// What the players do in each animation: the numbers are the same for the three. The names are ours, given by looking at them: the ROM has none.
+const ACTIONS: [&str; 40] = [
     "Stand",
     "Land",
     "Walk",
@@ -25,7 +27,7 @@ pub const AXEL_ACTIONS: [&str; 40] = [
     "Punch",
     "Low punch",
     "Kick",
-    "Back fist",
+    "Strike backwards",
     "Stand, one hand up",
     "Stand, two hands up",
     "Walk, one hand up",
@@ -43,12 +45,12 @@ pub const AXEL_ACTIONS: [&str; 40] = [
     "Hold from behind",
     "Suplex",
     "Knee",
-    "Head butt",
+    "Strike while holding",
     "Bend over",
     "Arms up",
     "Kick, held in the air",
     "Vault over",
-    "",
+    "Kick, leaning",
     "Come round",
     "Lie still",
     "Thrown over",
@@ -139,30 +141,76 @@ fn frame_data(rom: &Rom, frame: &Frame, duration: u8) -> Result<String, DataErro
     ))
 }
 
-/// Builds the viewer of a player.
-pub fn page(rom: &Rom, player: &Player, names: &[&str]) -> Result<String, DataError> {
-    let mut actions = Vec::new();
-    for (action, name) in (0..player.actions).zip(names) {
-        let mut sides = Vec::new();
-        for left in [false, true] {
-            let Some(animation) = player.animation(rom, action, left)? else { continue };
-            let durations = cast::durations(rom, &animation)?;
-            let frames = animation.frames.iter().zip(durations);
-            let frames =
-                frames.map(|(f, d)| frame_data(rom, f, d)).collect::<Result<Vec<_>, _>>()?;
-            sides.push(format!("[{}]", frames.join(",\n")));
+/// Builds the viewer of the players.
+pub fn players(rom: &Rom) -> Result<String, DataError> {
+    let mut all = Vec::new();
+    for player in &PLAYERS {
+        let mut actions = Vec::new();
+        for (action, name) in (0..player.actions).zip(ACTIONS) {
+            let mut sides = Vec::new();
+            for left in [false, true] {
+                let Some(animation) = player.animation(rom, action, left)? else { continue };
+                let durations = cast::durations(rom, &animation)?;
+                let frames = animation.frames.iter().zip(durations);
+                let frames =
+                    frames.map(|(f, d)| frame_data(rom, f, d)).collect::<Result<Vec<_>, _>>()?;
+                sides.push(format!("[{}]", frames.join(",\n")));
+            }
+            if !sides.is_empty() {
+                actions.push(format!(
+                    "{{\"name\":\"{name}\",\"number\":{action},\"sides\":[{}]}}",
+                    sides.join(",")
+                ));
+            }
         }
-        if !sides.is_empty() {
-            actions.push(format!(
-                "{{\"name\":\"{name}\",\"number\":{action},\"sides\":[{}]}}",
-                sides.join(",")
-            ));
-        }
+        all.push(format!("{{\"name\":\"{}\",\"actions\":[{}]}}", player.name, actions.join(",")));
     }
-    let colors: Vec<_> =
-        cast::common_colors(rom)?[..16].iter().map(|color| format!("{:?}", rgb(*color))).collect();
-    let data = format!("{{\"colors\":[{}],\"actions\":[{}]}}", colors.join(","), actions.join(","));
-    Ok(TEMPLATE.replace("<!--NAME-->", player.name).replacen(PLACEHOLDER, &data, 1))
+    let data = format!(
+        "{{\"colors\":{},\"players\":[{}]}}",
+        colors(&cast::common_colors(rom)?[..16]),
+        all.join(",")
+    );
+    Ok(PLAYERS_PAGE.replacen(PLACEHOLDER, &data, 1))
+}
+
+fn colors(colors: &[u16]) -> String {
+    format!("{:?}", colors.iter().map(|color| rgb(*color)).collect::<Vec<_>>())
+}
+
+fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
+    bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Builds the viewer of the backgrounds.
+pub fn rounds(rom: &Rom) -> Result<String, DataError> {
+    let mut all = Vec::new();
+    for number in 0..ROUNDS {
+        let round = Round::read(rom, number)?;
+        let mut palette = cast::common_colors(rom)?;
+        round.colors(rom, &mut palette)?;
+        let mut memory = Vec::new();
+        for (place, cells) in &round.cells {
+            memory.resize(memory.len().max(place + cells.len()), 0);
+            memory[*place..place + cells.len()].copy_from_slice(cells);
+        }
+        let planes = round.planes.iter().map(|plane| {
+            format!(
+                "{{\"width\":{},\"height\":{},\"start\":{:?},\"map\":\"{}\",\"blocks\":\"{}\"}}",
+                plane.width,
+                plane.height,
+                plane.start,
+                hex(plane.map.iter().copied()),
+                hex(plane.blocks.iter().flatten().flat_map(|cell| cell.to_be_bytes())),
+            )
+        });
+        all.push(format!(
+            "{{\"colors\":{},\"cells\":\"{}\",\"planes\":[{}]}}",
+            colors(&palette),
+            hex(memory),
+            planes.collect::<Vec<_>>().join(",")
+        ));
+    }
+    Ok(ROUNDS_PAGE.replacen(PLACEHOLDER, &format!("[{}]", all.join(",\n")), 1))
 }
 
 #[cfg(test)]
@@ -170,8 +218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_template_has_one_place_for_the_data() {
-        assert_eq!(TEMPLATE.matches(PLACEHOLDER).count(), 1);
-        assert_eq!(TEMPLATE.matches("<!--NAME-->").count(), 1);
+    fn the_pages_have_one_place_for_the_data() {
+        for page in [PLAYERS_PAGE, ROUNDS_PAGE] {
+            assert_eq!(page.matches(PLACEHOLDER).count(), 1);
+        }
     }
 }

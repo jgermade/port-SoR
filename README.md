@@ -4,14 +4,16 @@ A moddable reimplementation of the engines of the *Streets of Rage* series, in R
 your own ROMs: the repository has nothing from SEGA. It is not affiliated with SEGA.
 
 There is no game to play yet. So far it recognizes the ROMs, and
-shows the animations of Axel from the first game, with their boxes, in a web page that it writes:
+writes two web pages about the first game: the animations of the players with their boxes, and the backgrounds of
+the rounds:
 
 ```bash
 cargo run -p port-sor-viewer -- info path/to/rom.zip
-cargo run -p port-sor-viewer -- html path/to/sor1.zip dumps/axel.html
+cargo run -p port-sor-viewer -- players path/to/sor1.zip dumps/players.html
+cargo run -p port-sor-viewer -- rounds path/to/sor1.zip dumps/rounds.html
 ```
 
-That page has graphics from your ROM, so do not share it.
+Those pages have graphics from your ROM, so do not share them.
 
 - [`ROADMAP/`](ROADMAP/): the plan.
 - [`STACK.md`](STACK.md): how to build and check it, and its boundaries.

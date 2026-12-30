@@ -6,6 +6,8 @@ Usage: tools/refemu/play.py CORE.so ROM.zip INPUTS FRAMES OUT.wram
 SCENES=FIRST:LAST:EVERY in the environment writes OUT.wram.scenes as well, only with BlastEm: three
 frames in a row of every so many, the RAM, the memory of the video chip and the picture (see `write_scene`).
 
+ROUND=NUMBER, from 0 on, changes the RAM so that the game starts in another round.
+
 It is the second opinion on what MAME says (see tools/crosscheck.sh). The cores are not part of the
 project: the license of Genesis Plus GX is not a free one, and that of BlastEm is the GPL.
 """
@@ -17,6 +19,8 @@ import sys
 import tempfile
 import zipfile
 
+# The number of the round, and the mode of the game with its value while playing.
+ROUND, MODE, PLAYING = 0xFF02, 0xFF01, 0x16
 PAD = {"start": 3, "up": 4, "down": 5, "left": 6, "right": 7}
 # Each core puts the buttons of the Mega Drive in its own places of the pad of libretro.
 BUTTONS = {"Genesis Plus GX": {"a": 1, "b": 0, "c": 8}, "BlastEm": {"a": 0, "b": 8, "c": 11}}
@@ -89,6 +93,7 @@ def main():
     memory = picture = None
     frame = 0
     scenes = set()
+    start_round = int(os.environ["ROUND"]) if "ROUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
         scenes = {frame + i for frame in range(first, last + 1, every) for i in range(3)}
@@ -111,6 +116,9 @@ def main():
             nonlocal section, reads
             ram = work_ram()
             out.write(ram)
+            if start_round is not None and ram[MODE] != PLAYING:
+                # The low byte of the number, in the order of this computer.
+                c.memset(memory + (ROUND + 1 ^ 1), start_round, 1)
             count = int.from_bytes(ram[READS:READS + 2])
             section += count < reads
             reads = count

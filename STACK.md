@@ -11,7 +11,7 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of Axel with a viewer, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
@@ -52,13 +52,14 @@ tools/crosscheck.sh tools/mame/inputs/round-1.txt 6000
 
 Both have to say that 0 bytes differ, for the two emulators that are compared with BlastEm.
 
-The graphics are compared only with BlastEm, and nothing may differ:
+The graphics are compared only with BlastEm, for the three players and the eight rounds. It has to end with
+`All the same.`:
 
 ```bash
-tools/compare_graphics.sh tools/mame/inputs/round-1.txt 6000
+tools/compare_graphics.sh
 ```
 
-What the viewer writes has graphics from the ROM: keep it in `dumps/`, and do not publish it.
+What the viewers write has graphics from the ROM: keep it in `dumps/`, and do not publish it.
 
 `tools/refemu/play.py` writes the RAM of a script in one emulator, and `tools/mame/dump.sh` does it in MAME, also
 with pictures. `tools/listing.py` lists the program, and needs `capstone`; keep what it writes in `dumps/`.

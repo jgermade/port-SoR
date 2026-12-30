@@ -32,8 +32,12 @@ pub struct Player {
     pub actions: u16,
 }
 
-/// Axel.
-pub const AXEL: Player = Player { name: "Axel", animations: 0x4_9AE0, actions: 40 };
+/// Those that can be chosen, by the number that the program gives them.
+pub const PLAYERS: [Player; 3] = [
+    Player { name: "Axel", animations: 0x4_9AE0, actions: 40 },
+    Player { name: "Adam", animations: 0x5_3EFE, actions: 40 },
+    Player { name: "Blaze", animations: 0x5_E90A, actions: 40 },
+];
 
 impl Player {
     /// One of the animations, to the right or to the left. Some places of the table have none.

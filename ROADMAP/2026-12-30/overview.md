@@ -66,7 +66,7 @@ gantt
 - [x] ROM loader and validation (tried with the three real ROMs).
 - [x] Review the documentation of Streets of Rage Collection Recomp.
 - [x] Replay inputs and dump the state, by step of the game, in three emulators that agree.
-- [x] Find the random numbers. (None found: the game uses its count of steps.)
+- [x] Find the random numbers. (A generator at `$0104D8`, and the count of steps.)
 - [ ] Verify the memory map claimed by that project.
 
 **Done when:** a scripted dump of the start of round 1 of the first game is reproducible. *(Met
@@ -77,9 +77,11 @@ on 2026-12-30.)*
 - [x] Tiles and palettes.
 - [x] Sprite pieces and animations.
 - [x] Viewer for Axel with all his animations and boxes.
-- [ ] Planes of the first round, and whatever compression they use.
+- [x] The planes of all the rounds, and their compression.
+- [x] The same for Adam and Blaze.
 
-**Done when:** composed pictures match the original's, pixel by pixel.
+**Done when:** composed pictures match the original's, pixel by pixel. *(Met on 2026-12-30. Colors that change
+with time, waves and the speed of each strip go with the simulation.)*
 
 ### 2. Simulation
 
@@ -101,7 +103,7 @@ on 2026-12-30.)*
 
 ### 5. Complete game
 
-- [ ] Adam and Blaze, two players, the other rounds, bosses, screens and both endings.
+- [ ] How Adam and Blaze play, two players, the other rounds, bosses, screens and both endings.
 
 ### 6. Widescreen and mods
 

@@ -3,9 +3,10 @@
 use crate::html::Picture;
 use port_sor_core::{
     boxes::{Owner, Range},
-    cast::{self, AXEL},
+    cast::{self, PLAYERS, Player},
     palette::rgb,
     rom::Rom,
+    round::{Plane, Round},
     sprite::{Animation, Frame},
     video::{HEIGHT, Video, WIDTH},
 };
@@ -25,9 +26,18 @@ const LIST: usize = 0xDA00;
 const DONE: usize = 0xFA00;
 const MODE: usize = 0xFF01;
 const PLAYING: u8 = 0x16;
+/// From this state on, an enemy has the player, or has hit them.
+const HELD: u8 = 0x50;
+/// The waves of the third round are drawn by another part of the program, from this row of cells of plane B on.
+const WAVES: (u16, usize, i32) = (2, 1, 23 * 8);
+/// The colors that the picture comes to when it stops being dark.
+const GOAL: usize = 0xF480;
+/// No round changes more colors than these as time passes.
+const ANIMATED: usize = 9;
+const ROUND: usize = 0xFF02;
 const COUNT: usize = 0xFB08;
 /// The most that a player walks in a step, in pixels.
-const STEP: i16 = 3;
+const STEP: i16 = 4;
 const CAMERA_X: usize = 0xE002;
 const CAMERA_Y: usize = 0xE00E;
 
@@ -35,8 +45,9 @@ fn word(data: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([data[at], data[at + 1]])
 }
 
-/// What the program had to do with Axel in a step.
-struct Axel {
+/// What the program had to do with player 1 in a step.
+struct Drawn {
+    who: &'static Player,
     /// The frame that it drew.
     frame: Frame,
     /// The sprites that the frame has to give.
@@ -47,12 +58,13 @@ struct Axel {
     list: u8,
 }
 
-fn axel(rom: &Rom, ram: &[u8]) -> Result<Option<Axel>, Box<dyn Error>> {
+fn player(rom: &Rom, ram: &[u8]) -> Result<Option<Drawn>, Box<dyn Error>> {
     let object = &ram[PLAYER..PLAYER + 0x80];
     let table = u32::from(word(object, 4)) << 16 | u32::from(word(object, 6));
-    if object[0] == 0 || table != AXEL.animations {
+    let Some(who) = PLAYERS.iter().find(|player| player.animations == table && object[0] != 0)
+    else {
         return Ok(None);
-    }
+    };
     let flags = object[1];
     let mut animation = Animation::read(rom, table, word(object, 8), true)?;
     let count = animation.frames.len();
@@ -73,7 +85,7 @@ fn axel(rom: &Rom, ram: &[u8]) -> Result<Option<Axel>, Box<dyn Error>> {
     let duration = cast::durations(rom, &animation)?[number];
     let frame = animation.frames.swap_remove(number);
     let sprites = frame.sprites(x + 128, y + 128, word(object, 0x0E), flags & 0x10 != 0);
-    Ok(Some(Axel { frame, sprites, duration, list: animation.duration }))
+    Ok(Some(Drawn { who, frame, sprites, duration, list: animation.duration }))
 }
 
 /// Whether the sprites are one after another in a list of the video chip, without looking at the links.
@@ -85,13 +97,14 @@ fn has(list: &[u8], sprites: &[[u16; 4]]) -> bool {
     sprites.is_empty() || entries.windows(sprites.len()).any(|window| window == sprites)
 }
 
-/// Checks the sprites of Axel at the end of every step.
+/// Checks the sprites of player 1 at the end of every step.
 pub fn sprites(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
     let mut file = BufReader::new(File::open(path)?);
     let mut ram = vec![0; RAM];
     let (mut steps, mut wrong, mut pieces, mut frames) = (0, 0, 0, BTreeSet::new());
+    let mut name = "nobody";
     let (mut before, mut last, mut old, mut boxes, mut other) = (None, None, None, 0, 0);
-    let (mut lists, mut pushed) = (0, 0);
+    let (mut lists, mut pushed, mut held) = (0, 0, 0);
     while file.read_exact(&mut ram).is_ok() {
         let count = word(&ram, COUNT);
         if ram[DONE] != 1 || ram[MODE] != PLAYING || before == Some(count) {
@@ -104,16 +117,21 @@ pub fn sprites(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 println!("step {count}: {what}");
             }
         };
-        let Some(Axel { frame, sprites, duration, list }) = axel(rom, &ram)? else {
+        let Some(Drawn { who, frame, sprites, duration, list }) = player(rom, &ram)? else {
             continue;
         };
+        name = who.name;
         let object = &ram[PLAYER..PLAYER + 0x80];
         // When an action begins in the same step in which it is drawn, the count has not been set yet.
         let key = (word(object, 8), object[0x0A]);
         if object[0x0C] != list {
             lists += 1;
         } else if last == Some(key) && object[0x0D] > duration {
-            print("lasts another time");
+            if object[0x30] >= HELD {
+                held += 1;
+            } else {
+                print("lasts another time");
+            }
         }
         last = Some(key);
         let numbers = [frame.attack, frame.body];
@@ -148,6 +166,8 @@ pub fn sprites(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 Some(0) => {}
                 // It then keeps the player inside the picture, and the box stays where it was.
                 Some(1..=STEP) => pushed += 1,
+                // The enemy moves the player, or chooses the frame.
+                _ if object[0x30] >= HELD => held += 1,
                 _ => print("has a box in another place"),
             }
         }
@@ -166,10 +186,12 @@ pub fn sprites(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         }
     }
     println!(
-        "{steps} steps, {pieces} sprites and {} frames of Axel; {wrong} steps differ",
+        "{steps} steps, {pieces} sprites and {} frames of {name}; {wrong} steps differ",
         frames.len()
     );
-    println!("{lists} steps with another list of durations, {pushed} boxes of before a push");
+    println!(
+        "{lists} steps with another list of durations, {pushed} boxes of before a push, {held} things that an enemy sets"
+    );
     println!("{boxes} boxes; {other} times the boxes or the durations differ");
     if wrong + other == 0 && steps > 0 && boxes > 0 {
         Ok(())
@@ -213,11 +235,11 @@ impl Scene {
 }
 
 /// Checks, in some moments, the whole picture that we draw from the memory of the video chip, and that what the chip
-/// has of Axel is what we read from the ROM.
+/// has of the player is what we read from the ROM.
 pub fn pictures(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
     let mut file = BufReader::new(File::open(path)?);
     let colors = cast::common_colors(rom)?;
-    let (mut scenes, mut different, mut axels, mut cells, mut wrong) = (0, 0, 0, 0, 0);
+    let (mut scenes, mut different, mut times, mut cells, mut wrong) = (0, 0, 0, 0, 0);
     let mut before: Option<Scene> = None;
     while let Some(scene) = Scene::read(&mut file)? {
         let ours = scene.video.draw().map_err(|error| error.0)?;
@@ -237,9 +259,9 @@ pub fn pictures(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         if let Some(step) =
             before.filter(|step| step.number + 1 == scene.number && step.ram[DONE] == 1)
             && step.ram[MODE] == PLAYING
-            && let Some(Axel { frame, sprites, .. }) = axel(rom, &step.ram)?
+            && let Some(Drawn { frame, sprites, .. }) = player(rom, &step.ram)?
         {
-            axels += 1;
+            times += 1;
             let table = usize::from(scene.video.registers[5] & 0x7E) << 9;
             let mut right = has(&scene.video.memory[table..table + 0x280], &sprites);
             right &= scene.video.colors[1..16] == colors[1..16];
@@ -254,22 +276,22 @@ pub fn pictures(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             if !right {
                 wrong += 1;
                 if wrong <= 5 {
-                    println!("frame {}: Axel is not the same in the chip", scene.number);
+                    println!("frame {}: the player is not the same in the chip", scene.number);
                 }
             }
         }
         before = Some(scene);
     }
     println!("{scenes} pictures; {different} differ");
-    println!("{axels} times Axel with {cells} cells in the chip; {wrong} differ");
-    if scenes > 0 && different == 0 && axels > 0 && wrong == 0 {
+    println!("{times} times the player, with {cells} cells in the chip; {wrong} differ");
+    if scenes > 0 && different == 0 && times > 0 && wrong == 0 {
         Ok(())
     } else {
         Err("the pictures are not the same".into())
     }
 }
 
-/// Checks that the viewer draws every frame of Axel as the video chip would, including those that no recording has.
+/// Checks that the viewer draws every frame of the players as the video chip would, including those that no recording has.
 pub fn drawings(rom: &Rom) -> Result<(), Box<dyn Error>> {
     const LEFT: i16 = 160;
     const TOP: i16 = 112;
@@ -277,9 +299,11 @@ pub fn drawings(rom: &Rom) -> Result<(), Box<dyn Error>> {
     // The picture is on, the list of sprites is in `$F000`, and it is 320 pixels wide.
     (registers[1], registers[5], registers[0x0C]) = (0x40, 0x78, 0x81);
     let (mut frames, mut wrong) = (0, 0);
-    for action in 0..AXEL.actions {
+    for (who, action) in
+        PLAYERS.iter().flat_map(|who| (0..who.actions).map(move |action| (who, action)))
+    {
         for left in [false, true] {
-            let Some(animation) = AXEL.animation(rom, action, left)? else { continue };
+            let Some(animation) = who.animation(rom, action, left)? else { continue };
             for frame in &animation.frames {
                 let mut memory = vec![0; RAM];
                 for piece in &frame.pieces {
@@ -317,4 +341,111 @@ pub fn drawings(rom: &Rom) -> Result<(), Box<dyn Error>> {
     }
     println!("{frames} frames drawn in both ways; {wrong} differ");
     if wrong == 0 { Ok(()) } else { Err("the viewer does not draw as the chip".into()) }
+}
+
+/// Puts the part of a plane that is seen in its table of the memory of the chip. The program only keeps there what is near.
+fn put_plane(video: &mut Video, ram: &[u8], number: usize, plane: &Plane, end: i32) {
+    let (table, camera) = [(0xC000, 0xE000), (0xE000, 0xE100)][number];
+    let scroll = usize::from(video.registers[0x0D] & 0x3F) << 10;
+    let mode = video.registers[0x0B] & 3;
+    // The chip only looks at the low bits, but the program writes the whole place across. Some rounds have strips that move
+    // at a quarter, a half or three quarters of the camera. The program may be one step ahead of the picture.
+    let up = i32::from(word(ram, camera + 0x0E));
+    let far = (i32::from(video.columns[number]) - up + 128).rem_euclid(256) - 128;
+    for line in 0..HEIGHT {
+        let entry = scroll + 2 * number + 4 * [0, line & 7, line & !7, line][usize::from(mode)];
+        let left = -i32::from(word(&video.memory, entry) as i16);
+        let y = up + far + line as i32;
+        if y >= end {
+            break;
+        }
+        for x in (left.div_euclid(8)..=(left + WIDTH as i32 - 1).div_euclid(8))
+            .filter(|x| *x >= 0 && y >= 0)
+        {
+            let (x, y) = (x as usize, y as usize / 8);
+            // What is out of the map is not ours.
+            if let Some(cell) = plane.cell(x, y) {
+                let at = table + 2 * (y % 32 * 64 + x % 64);
+                video.memory[at..at + 2].copy_from_slice(&cell.to_be_bytes());
+            }
+        }
+    }
+}
+
+/// Checks the backgrounds: what we read of a round from the ROM against what the program has unpacked, and then the
+/// picture that the chip draws when the cells, the colors and the visible part of the planes are ours.
+pub fn backgrounds(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
+    let mut file = BufReader::new(File::open(path)?);
+    let mut round: Option<(u16, Round)> = None;
+    let (mut scenes, mut different, mut changed) = (0, 0, BTreeSet::new());
+    let (mut colors, mut cells, mut fading) = (BTreeSet::new(), BTreeSet::new(), 0);
+    while let Some(scene) = Scene::read(&mut file)? {
+        let number = word(&scene.ram, ROUND);
+        if scene.ram[MODE] != PLAYING || scene.ram[PLAYER] == 0 {
+            continue;
+        }
+        let goal: [u16; 64] = std::array::from_fn(|i| word(&scene.ram, GOAL + 2 * i));
+        let moving = (0..64).filter(|i| scene.video.colors[*i] != goal[*i]).count();
+        // The picture comes from black at the start.
+        if moving > ANIMATED {
+            fading += 1;
+            continue;
+        }
+        if round.as_ref().is_none_or(|round| round.0 != number) {
+            round = Some((number, Round::read(rom, number)?));
+        }
+        let Some((_, round)) = &round else { continue };
+        scenes += 1;
+        let mut ours = scene.video.clone();
+        for (i, color) in round.color_places(rom)? {
+            if goal[i] != color {
+                return Err(format!("color {i} is another one").into());
+            }
+            // The program gives some of them other values as time passes, and that is not ours yet.
+            if ours.colors[i] == color {
+                continue;
+            }
+            colors.insert(i);
+        }
+        for (place, data) in &round.cells {
+            for (i, cell) in data.chunks(32).enumerate() {
+                let at = place + 32 * i;
+                if ours.memory[at..at + cell.len()] != *cell {
+                    cells.insert(at / 32);
+                }
+                ours.memory[at..at + cell.len()].copy_from_slice(cell);
+            }
+        }
+        for (i, plane) in round.planes.iter().enumerate() {
+            for (at, block) in plane.map.iter().enumerate() {
+                if scene.ram[0x2000 * i + at] != *block {
+                    changed.insert((i, at % plane.width, at / plane.width));
+                }
+            }
+            for (at, block) in plane.blocks.iter().enumerate() {
+                let theirs = &scene.ram[0x4000 + 0x800 * i + 8 * at..][..8];
+                if *block != std::array::from_fn(|n| word(theirs, 2 * n)) {
+                    return Err(format!("block {at} of plane {i} is another one").into());
+                }
+            }
+            let end = if (number, i) == (WAVES.0, WAVES.1) { WAVES.2 } else { i32::MAX };
+            put_plane(&mut ours, &scene.ram, i, plane, end);
+        }
+        let picture: Vec<u8> =
+            ours.draw().map_err(|error| error.0)?.into_iter().flat_map(rgb).collect();
+        let pixels = picture.chunks(3).zip(scene.picture.chunks(3)).filter(|(a, b)| a != b).count();
+        if pixels > 0 {
+            different += 1;
+            if different <= 3 {
+                println!("frame {}: {pixels} pixels differ", scene.number);
+            }
+        }
+    }
+    let Some((number, _)) = round else { return Err("nobody plays in these scenes".into()) };
+    println!(
+        "round {}: {scenes} pictures with our background; {different} differ; {fading} dark ones left out",
+        number + 1
+    );
+    println!("  changed by the program: blocks {changed:?}, cells {cells:x?}, colors {colors:?}");
+    if different == 0 { Ok(()) } else { Err("the backgrounds are not the same".into()) }
 }

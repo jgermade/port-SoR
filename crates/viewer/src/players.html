@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title><!--NAME-->: animation viewer</title>
+<title>Players: animation viewer</title>
 <style>
   :root { color-scheme: dark; --line: #3a3d44; --soft: #a5a9b4; --accent: #ffc857; }
   * { box-sizing: border-box; }
@@ -15,6 +15,7 @@
   button:hover { border-color: var(--soft); }
   :focus-visible { outline: 2px solid var(--accent); }
   nav button { display: block; width: 100%; margin-bottom: 3px; text-align: left; }
+  nav select { width: 100%; margin-bottom: .5rem; }
   nav small { color: var(--soft); }
   button[aria-current="true"], button[aria-current="true"] small { background: var(--accent); color: #17181b; }
   main { display: flex; flex-direction: column; min-height: 0; }
@@ -28,7 +29,7 @@
   @media (max-width: 700px) { body { grid-template: 10rem minmax(0, 1fr) / minmax(0, 1fr); }
     nav { border-right: 0; border-bottom: 1px solid var(--line); } }
 </style>
-<nav id="actions" aria-label="Actions"></nav>
+<nav><select id="player" aria-label="Player"></select><div id="actions" role="group" aria-label="Actions"></div></nav>
 <main>
   <div id="stage"><canvas id="canvas"></canvas></div>
   <div class="bar" id="frames" aria-label="Frames"></div>
@@ -59,7 +60,7 @@ const $ = id => document.getElementById(id);
 const canvas = $("canvas"), context = canvas.getContext("2d");
 
 const reach = { side: 0, up: 0, down: 0 };
-for (const { sides } of DATA.actions) for (const frames of sides) for (const frame of frames) {
+for (const { actions } of DATA.players) for (const { sides } of actions) for (const frames of sides) for (const frame of frames) {
   const sheet = frame.sheet = document.createElement("canvas");
   sheet.width = frame.width; sheet.height = frame.pixels.length / frame.width;
   const image = new ImageData(sheet.width, sheet.height);
@@ -72,8 +73,9 @@ for (const { sides } of DATA.actions) for (const frames of sides) for (const fra
     reach.up = Math.max(reach.up, -y); reach.down = Math.max(reach.down, y + h);
   }
 }
-let action = 0, index = 0, elapsed = 0, playing = true, before = 0;
-const animation = () => DATA.actions[action].sides[$("left").checked ? 1 : 0];
+let action = 0, shown = 0, index = 0, elapsed = 0, playing = true, before = 0;
+const player = () => DATA.players[$("player").value];
+const animation = () => player().actions[action].sides[$("left").checked ? 1 : 0];
 
 function draw() {
   const zoom = Number($("zoom").value), frames = animation();
@@ -103,7 +105,7 @@ function draw() {
 
 function setPlaying(value) { playing = value; $("play").textContent = value ? "Pause" : "Play"; }
 function select(number) {
-  action = number; index = 0; elapsed = 0;
+  action = number; shown = player().actions[number].number; index = 0; elapsed = 0;
   [...$("actions").children].forEach((button, i) => button.setAttribute("aria-current", i === number));
   $("frames").replaceChildren(...animation().map((_, i) => {
     const button = document.createElement("button");
@@ -125,20 +127,28 @@ function tick(now) {
   }
   requestAnimationFrame(tick);
 }
-DATA.actions.forEach(({ name, number: code }, i) => {
-  const button = document.createElement("button"), number = document.createElement("small");
-  number.textContent = `${code} `;
-  button.append(number, name);
-  button.onclick = () => select(i);
-  $("actions").append(button);
-});
+DATA.players.forEach(({ name }, i) => $("player").add(new Option(name, i)));
+// The numbers mean the same for all, but not all of them have every action.
+function fill() {
+  $("actions").replaceChildren(...player().actions.map(({ name, number: code }, i) => {
+    const button = document.createElement("button"), number = document.createElement("small");
+    number.textContent = `${code} `;
+    button.append(number, name);
+    button.onclick = () => select(i);
+    return button;
+  }));
+}
 for (const id of ["zoom", "body", "attack", "origin"]) $(id).onchange = draw;
 $("left").onchange = () => select(action);
+$("player").onchange = () => {
+  fill(); select(Math.max(0, player().actions.findIndex(({ number }) => number === shown)));
+};
 $("play").onclick = () => setPlaying(!playing);
 const room = $("stage");
 $("zoom").value = [...$("zoom").options].map(o => o.value).filter(z => z * 2 * (reach.side + MARGIN) <= room.clientWidth &&
   z * (reach.up + reach.down + 2 * MARGIN) <= room.clientHeight).at(-1) ?? "1";
 setPlaying(true);
+fill();
 select(0);
 requestAnimationFrame(now => { before = now; tick(now); });
 </script>
