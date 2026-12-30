@@ -41,7 +41,7 @@ const OVER: u32 = 0x4C3E;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
-const STATES: u8 = 0x82;
+const STATES: u8 = 0x84;
 /// All places of animations are below.
 const PLACES: u8 = 0xA0;
 /// The most energy that a player has.
@@ -53,6 +53,7 @@ mod keeps {
     pub const FRAME: u8 = 2;
     pub const AGAIN: u8 = 0x20;
     pub const KNEES: u8 = 0x40;
+    pub const CHANCE: u8 = 0x80;
 }
 
 /// Buttons, as the program keeps them.
@@ -156,12 +157,22 @@ pub enum State {
     Risen = 0x74,
     /// Over an enemy that was held from the front.
     Vault = 0x76,
+    /// Held by an enemy, face to face.
+    Caught = 0x78,
+    /// Held by an enemy, from behind.
+    CaughtBehind = 0x7A,
+    /// Kicking whoever is ahead, held from behind.
+    Kick = 0x7C,
+    /// Throwing the enemy who was holding them.
+    ThrowBack = 0x7E,
     /// Over an enemy that was held from behind.
     VaultBack = 0x80,
+    /// An enemy throws them.
+    Thrown = 0x82,
 }
 
 impl State {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 42] = [
         Self::Stand,
         Self::Idle,
         Self::Walk,
@@ -198,11 +209,17 @@ impl State {
         Self::SuplexEnd,
         Self::Risen,
         Self::Vault,
+        Self::Caught,
+        Self::CaughtBehind,
+        Self::Kick,
+        Self::ThrowBack,
+        Self::VaultBack,
+        Self::Thrown,
     ];
 
     /// The state with a value of the program, and whether it faces left.
     pub fn from_code(code: u8) -> Option<(Self, bool)> {
-        let mut all = Self::ALL.into_iter().chain([Self::VaultBack]);
+        let mut all = Self::ALL.into_iter();
         let state = all.find(|state| *state as u8 == code & !1)?;
         Some((state, code & 1 != 0))
     }
@@ -282,6 +299,8 @@ pub struct Around<'a> {
     pub easy: bool,
     /// The scene of the police, if it has been called.
     pub police: Option<Police>,
+    /// The police cannot come: in the lift, while the picture moves up, and in other scenes.
+    pub alone: bool,
 }
 
 /// The animation of a state.
@@ -308,6 +327,8 @@ pub struct Rules {
     edges: Vec<u8>,
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
+    /// The same, from the enemy that throws the player.
+    thrown: [[i8; 2]; FRAMES],
     /// Along and across, for each state.
     speeds: Vec<[i32; 2]>,
     jump: i32,
@@ -369,6 +390,7 @@ impl Rules {
             ends: list(ENDS)?,
             edges: list(EDGES)?,
             over: [over(6)?, over(24)?],
+            thrown: over(14)?,
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
                 .collect::<Result<_, _>>()?,
@@ -446,7 +468,7 @@ pub struct Fighter {
     pub other: Option<Slot>,
     /// How the enemy hurts them, or what they do to the enemy that they hold.
     pub message: u8,
-    /// The enemy that they hold.
+    /// The enemy that they hold, or the one who holds them.
     pub held: Option<Slot>,
     /// Steps that they have to walk away to let the enemy go.
     pub hold_steps: u8,
@@ -468,6 +490,10 @@ pub struct Fighter {
     pub can_land: bool,
     /// They will come down on their feet.
     pub on_feet: bool,
+    /// Steps left to throw the enemy who holds them, after a kick.
+    pub chance: Option<u8>,
+    /// Steps left of the frame, while an enemy throws them.
+    pub thrown_steps: u8,
     /// Steps left on the floor, or stunned.
     pub down_steps: u8,
     /// How much they hurt now.
@@ -492,6 +518,8 @@ const HEIGHT: usize = 2;
 /// Places of animations.
 const JUMP_ATTACK: u8 = 0x14;
 const OVER_ENEMY: u8 = 0x7C;
+/// The same, when an enemy throws the player.
+const THROWN: u8 = 0x8C;
 const ADAM: u8 = 1;
 const BLAZE: u8 = 2;
 
@@ -531,9 +559,8 @@ impl Fighter {
             self.contact = Contact::None;
             return;
         }
-        // The program looks at more things, which belong to other scenes.
         let calls = pad.pressed & button::A != 0 && self.energy != 0 && self.calls != 0;
-        let calls = calls && around.police.is_none();
+        let calls = calls && around.police.is_none() && !around.alone;
         if calls {
             self.calls -= 1;
             police::call(others);
@@ -603,6 +630,7 @@ impl Fighter {
             (self.kept, self.keep, self.keep_speed, self.walked) = ((0, 0), false, false, false);
             (self.again, self.series, self.series_steps) = (false, State::Hit4, 0);
             (self.landed, self.stopped, self.hold_steps) = (false, None, 0);
+            (self.chance, self.thrown_steps) = (None, 0);
             (self.knee, self.knees, self.passing_back) = (State::Knee3, false, false);
             (self.bounces, self.down_steps, self.can_land, self.on_feet) = (0, 0, false, false);
         }
@@ -625,13 +653,21 @@ impl Fighter {
         }
         self.struck = 0;
         let how = self.message;
-        if self.held.is_some() {
-            // It is let go.
-            self.message = 5;
+        if let Some(held) = self.held {
+            if matches!(self.state, State::Caught | State::CaughtBehind | State::Kick) {
+                if let Some(enemy) = &mut others[usize::from(held)] {
+                    enemy.struck |= struck::ALONE;
+                }
+            } else {
+                // It is let go.
+                self.message = 5;
+            }
         }
-        // The others are for enemies that hold the player.
-        if how > 1 {
-            return;
+        match how {
+            0 | 1 => {}
+            2 => return self.be_caught(rules, State::Caught),
+            3 => return self.be_caught(rules, State::CaughtBehind),
+            _ => return,
         }
         let Some(enemy) = self.other.and_then(|other| others[usize::from(other)].as_ref()) else {
             return;
@@ -656,6 +692,18 @@ impl Fighter {
             self.down_steps = 10;
         }
         (self.held, self.bounces) = (None, 0);
+    }
+
+    /// An enemy holds them.
+    fn be_caught(&mut self, rules: &Rules, state: State) {
+        self.change(rules, state);
+        (self.held, self.bounces) = (self.other, 0);
+        self.speed[HEIGHT] = 0;
+    }
+
+    fn be_free(&mut self, rules: &Rules) {
+        self.held = None;
+        self.change(rules, State::Stand);
     }
 
     fn lose(&mut self, damage: u8) {
@@ -810,9 +858,9 @@ impl Fighter {
                 }
             }
             State::Hold | State::HoldBack => self.hold(rules, pad, others),
-            State::Throw | State::ThrowOver => {
+            State::Throw | State::ThrowOver | State::ThrowBack => {
                 self.advance(rules);
-                if self.frame == if self.state == State::Throw { 2 } else { 3 } {
+                if self.frame == if self.state == State::ThrowOver { 3 } else { 2 } {
                     self.choose(rules, pad, others);
                 }
             }
@@ -852,6 +900,19 @@ impl Fighter {
                 }
             }
             State::Vault | State::VaultBack => self.vault(rules, around),
+            State::Caught => self.caught(rules, others),
+            State::CaughtBehind => self.caught_behind(rules, pad, others),
+            State::Kick => {
+                if self.message == 5 {
+                    return self.be_free(rules);
+                }
+                self.advance(rules);
+                if self.frame == 3 {
+                    self.chance = Some(8);
+                    self.change(rules, State::CaughtBehind);
+                }
+            }
+            State::Thrown => self.be_thrown(rules, others),
         }
     }
 
@@ -1006,6 +1067,89 @@ impl Fighter {
         }
     }
 
+    /// Held by an enemy, who says what comes. The messages that are not here are of other kinds of enemies.
+    fn caught(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+        self.speed[HEIGHT] = 0;
+        match self.message {
+            3 => self.be_caught(rules, State::CaughtBehind),
+            5 => self.be_free(rules),
+            6 => {
+                self.thrown_steps = 5;
+                self.change(rules, State::Thrown);
+            }
+            _ => self.wait_free(rules, others),
+        }
+    }
+
+    /// After some steps they are free, if nothing else happens.
+    fn wait_free(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+        self.left_steps = self.left_steps.wrapping_sub(1);
+        if self.left_steps == 0 {
+            if let Some(enemy) = self.held.and_then(|held| others[usize::from(held)].as_mut()) {
+                enemy.struck |= struck::ALONE;
+            }
+            self.be_free(rules);
+        }
+    }
+
+    fn caught_behind(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+        /// Blaze has an animation for this, and its steps, that no state has.
+        const BLAZE_THROWS: (u8, u8) = (0x80, 0xF);
+        self.speed[HEIGHT] = 0;
+        match self.message {
+            2 => return self.be_caught(rules, State::Caught),
+            5 => return self.be_free(rules),
+            _ => {}
+        }
+        if let Some(steps) = self.chance {
+            self.chance = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
+            if self.chance.is_some() && pad.pressed & button::B != 0 {
+                if let Some(enemy) = self.held.and_then(|held| others[usize::from(held)].as_mut()) {
+                    enemy.struck |= struck::THROWN;
+                }
+                self.change(rules, State::ThrowBack);
+                if rules.number == BLAZE {
+                    self.animation = self.animation & 2 | BLAZE_THROWS.0;
+                    self.list = BLAZE_THROWS.1;
+                    self.left_steps = rules.duration(self.list, self.frame);
+                }
+                self.chance = None;
+            }
+        }
+        if pad.pressed & button::C != 0 {
+            return self.change(rules, State::Kick);
+        }
+        self.wait_free(rules, others);
+    }
+
+    /// An enemy throws them over it.
+    fn be_thrown(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+        if self.owed.unwrap_or(0) == 0 {
+            // The program clears more than it needs to.
+            (self.safe, self.passed) = (None, false);
+        }
+        if self.owed.is_none() {
+            let enemy = self.held.and_then(|held| others[usize::from(held)].as_ref());
+            self.owed = enemy.map(|enemy| enemy.strength).filter(|strength| *strength != 0);
+        }
+        self.thrown_steps = self.thrown_steps.wrapping_sub(1);
+        if self.thrown_steps != 0 {
+            return;
+        }
+        if self.frame != 2 {
+            self.thrown_steps = 3;
+            self.frame += 1;
+            return;
+        }
+        let x = whole(self.place[X]) + if self.left { -32 } else { 32 };
+        set_whole(&mut self.place[X], x);
+        self.hurt = true;
+        self.change(rules, State::Knocked);
+        (self.held, self.bounces, self.can_land) = (None, 0, true);
+        self.speed[HEIGHT] = -3 * ONE;
+        self.speed[X] = if self.speed[X] < 0 { 0x3_8000 } else { -0x3_8000 };
+    }
+
     /// Over the enemy that is held.
     fn vault(&mut self, rules: &Rules, around: &Around) {
         const LAST: u8 = 6;
@@ -1058,6 +1202,7 @@ impl Fighter {
         };
         let path = match (self.animation & !3, self.passing_back) {
             (OVER_ENEMY, back) => &rules.over[usize::from(back)],
+            (THROWN, _) => &rules.thrown,
             _ => return,
         };
         let [x, up] = path.get(usize::from(self.frame)).copied().unwrap_or_default().map(i16::from);
@@ -1068,7 +1213,7 @@ impl Fighter {
     }
 
     /// Looks to a side, without beginning the animation again.
-    fn face(&mut self, left: bool) {
+    pub(crate) fn face(&mut self, left: bool) {
         self.left = left;
         self.animation = self.animation & !2 | u8::from(left) << 1;
     }
@@ -1102,6 +1247,7 @@ impl Fighter {
         self.walked &= keeps & keeps::WALKED != 0;
         self.again &= keeps & keeps::AGAIN != 0;
         self.knees &= keeps & keeps::KNEES != 0;
+        self.chance = self.chance.filter(|_| keeps & keeps::CHANCE != 0);
         if core::mem::take(&mut self.keep) && keeps & keeps::FRAME != 0 {
             (self.frame, self.left_steps) = self.kept;
         }
@@ -1242,7 +1388,7 @@ impl Fighter {
                 self.try_to_land(pad);
                 let falls = !matches!(
                     self.state,
-                    State::Fall | State::Die | State::Vault | State::VaultBack
+                    State::Fall | State::Die | State::Vault | State::VaultBack | State::Thrown
                 );
                 if falls && self.speed[HEIGHT] == 0 {
                     if let Some(enemy) =
@@ -1365,6 +1511,7 @@ pub(crate) mod tests {
             ends: vec![0x11; codes / 2],
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
+            thrown: [[0; 2]; FRAMES],
             speeds,
             jump: -8 * ONE,
             durations: vec![[2; FRAMES]; 36],
@@ -1408,6 +1555,8 @@ pub(crate) mod tests {
             owed: None,
             can_land: false,
             on_feet: false,
+            chance: None,
+            thrown_steps: 0,
             down_steps: 0,
             damage: 0,
             knocks: false,
@@ -1418,7 +1567,15 @@ pub(crate) mod tests {
 
     /// The first picture of a round, with nothing in it.
     pub(crate) fn around(ground: &Ground) -> Around<'_> {
-        Around { ground, obstacles: &[], camera: [0; 2], steps: 0, easy: false, police: None }
+        Around {
+            ground,
+            obstacles: &[],
+            camera: [0; 2],
+            steps: 0,
+            easy: false,
+            police: None,
+            alone: false,
+        }
     }
 
     /// Plays some steps on a flat floor. The contact is what they have found in the step before each one.
@@ -1529,6 +1686,7 @@ pub(crate) mod tests {
     fn knows_the_values_of_the_program() {
         assert_eq!(State::from_code(0x07), Some((State::Walk, true)));
         assert_eq!(State::from_code(0x81), Some((State::VaultBack, true)));
-        assert_eq!(State::from_code(0x78), None);
+        assert_eq!(State::from_code(0x78), Some((State::Caught, false)));
+        assert_eq!(State::from_code(0x84), None);
     }
 }

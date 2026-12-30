@@ -11,7 +11,7 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players and the first enemy act, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players and three kinds of enemies act, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
@@ -59,11 +59,12 @@ The graphics are compared only with BlastEm, for the three players and the eight
 tools/compare_graphics.sh
 ```
 
-The same goes for what the players and the first enemy do, with random play that depends on a seed. It turns all the
-enemies into those of the first kind; with `ENEMY=` before it, the game has its own:
+The same goes for what the players and the enemies do, with random play that depends on a seed. In each game it turns
+all the enemies into those of one of the kinds that we have; the second command leaves the game its own:
 
 ```bash
 tools/compare_play.sh
+ENEMY= tools/compare_play.sh
 ```
 
 What the viewers write has graphics from the ROM: keep it in `dumps/`, and do not publish it.

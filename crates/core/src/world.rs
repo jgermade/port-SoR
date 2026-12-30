@@ -54,6 +54,14 @@ impl World {
         }
     }
 
+    /// After the second part, when the picture stops at the end of a street: nobody stays behind.
+    pub fn come_back(&mut self, around: &Around) {
+        const ENEMIES: usize = 32;
+        for enemy in self.others.iter_mut().take(ENEMIES).flatten() {
+            enemy.come_back(around);
+        }
+    }
+
     /// The end of the second part: the frames of the enemies advance when they are drawn.
     pub fn draw(&mut self, rules: &enemy::Rules, around: &Around) {
         for slot in &mut self.others {
@@ -69,6 +77,7 @@ impl World {
 mod tests {
     use super::*;
     use crate::{
+        enemy::kind,
         ground::{Floor, Ground},
         player::{
             Contact, ENERGY, ONE, State, button,
@@ -187,6 +196,8 @@ mod tests {
         let (players, rules) = (rules(0), enemy::tests::rules());
         let call = Pad { held: button::A, pressed: button::A };
         let calm = around(&ground);
+        world.move_player(&players, call, &Around { alone: true, ..calm });
+        assert_eq!((world.player.calls, doing(&world, 32)), (1, None));
         world.move_player(&players, call, &calm);
         assert_eq!((world.player.calls, doing(&world, 32)), (0, Some(Doing::Police)));
         let [first, second, last] = [0, 1, 2].map(|i| world.others[i].unwrap());
@@ -245,5 +256,88 @@ mod tests {
         step(&mut world, NOTHING);
         assert_eq!(doing(&world, 0), Some(Doing::Stop));
         assert!(until(&mut world, |world| doing(world, 0) != Some(Doing::Stop)));
+    }
+
+    /// The player, and an enemy of some kind who has just caught them.
+    fn caught(kind: u8, message: u8) -> World {
+        let mut world = world(&[120]);
+        let enemy = world.others[0].as_mut().unwrap();
+        let catches = [(kind::HOLDER, Doing::Grip), (kind::THROWER, Doing::Throw)];
+        enemy.kind = kind;
+        enemy.toucher = Some(enemy::Who::Player);
+        (enemy.doing, enemy.done) = (catches.iter().find(|(of, _)| *of == kind).unwrap().1, 0);
+        let player = &mut world.player;
+        (player.contact, player.other, player.message) = (Contact::Hit, Some(0), message);
+        world
+    }
+
+    #[test]
+    fn an_enemy_holds_the_player_who_kicks_and_throws_it() {
+        let mut world = caught(kind::HOLDER, 3);
+        let ground = Ground::flat(Floor::Still, 160);
+        let (players, around, rules) = (rules(0), around(&ground), enemy::tests::rules());
+        world.move_player(&players, NOTHING, &around);
+        assert_eq!((world.player.state, world.player.held), (State::CaughtBehind, Some(0)));
+        assert_eq!(world.player.energy, ENERGY);
+        world.act(0, &players, &rules, &around);
+        // They are together now.
+        assert_eq!(world.player.place[0], 136 * ONE);
+        world.player.chance = Some(8);
+        world.move_player(&players, Pad { held: button::B, pressed: button::B }, &around);
+        assert_eq!((world.player.state, world.player.chance), (State::ThrowBack, None));
+        // What the ROM says that this state tells the enemy.
+        world.player.message = 8;
+        world.act(0, &players, &rules, &around);
+        assert_eq!(doing(&world, 0), Some(Doing::Down));
+        assert_eq!(world.others[0].unwrap().energy, 6);
+    }
+
+    #[test]
+    fn an_enemy_that_holds_the_player_lets_them_go_when_it_is_hit() {
+        let mut world = caught(kind::HOLDER, 3);
+        step(&mut world, NOTHING);
+        world.player.message = 5;
+        let ground = Ground::flat(Floor::Still, 160);
+        world.move_player(&rules(0), NOTHING, &around(&ground));
+        assert_eq!((world.player.state, world.player.held), (State::Stand, None));
+        step(&mut world, NOTHING);
+        assert_ne!(doing(&world, 0), Some(Doing::Grip));
+    }
+
+    #[test]
+    fn an_enemy_throws_the_player() {
+        let mut world = caught(kind::THROWER, 2);
+        step(&mut world, NOTHING);
+        assert_eq!((world.player.state, world.player.held), (State::Caught, Some(0)));
+        assert_eq!(world.player.place[0], 72 * ONE);
+        // Otherwise they would be free too soon: the frames of these rules are short.
+        world.player.left_steps = 20;
+        assert!(until(&mut world, |world| world.player.state == State::Thrown));
+        assert!(until(&mut world, |world| world.player.state == State::Knocked));
+        assert_eq!((world.player.held, world.player.can_land), (None, true));
+        // It hurts when they reach the floor.
+        assert_eq!(world.player.energy, ENERGY);
+        assert!(until(&mut world, |world| world.player.energy == ENERGY - 8));
+    }
+
+    #[test]
+    fn those_behind_come_back_when_the_picture_stops() {
+        let mut world = world(&[100, 300]);
+        let ground = Ground::flat(Floor::Still, 160);
+        world.come_back(&Around { camera: [200, 0], ..around(&ground) });
+        let places = [0, 1].map(|i| world.others[i].unwrap().place.map(|at| at / ONE));
+        assert_eq!(places, [[168, 96, 160], [300, 60, 160]]);
+    }
+
+    #[test]
+    fn those_out_of_the_picture_go_unless_the_police_come() {
+        let ground = Ground::flat(Floor::Still, 160);
+        let calm = Around { camera: [0, 400], ..around(&ground) };
+        let police = Some(Police { line: 0, ends: false, view: 0 });
+        for (around, stays) in [(Around { police, ..calm }, true), (calm, false)] {
+            let mut world = world(&[100]);
+            world.draw(&enemy::tests::rules(), &around);
+            assert_eq!(world.others[0].is_some(), stays);
+        }
     }
 }

@@ -29,16 +29,11 @@ pub struct Police {
     pub view: i16,
 }
 
-/// Whether it is an enemy that the police stops: neither one at the end of a round, nor something else.
-fn is_common(enemy: &Enemy) -> bool {
-    matches!(enemy.kind, 0x20..=0x27 | 0x2A)
-}
-
 /// A player calls: the enemies stop, and lose all their energy.
 pub(crate) fn call(others: &mut [Option<Enemy>]) {
     let enemies = others.iter_mut().take(ENEMIES).flatten();
     for enemy in
-        enemies.filter(|enemy| enemy.visible && enemy.doing != Doing::Foreign && is_common(enemy))
+        enemies.filter(|enemy| enemy.visible && enemy.doing != Doing::Foreign && enemy.is_common())
     {
         (enemy.doing, enemy.done, enemy.energy) = (Doing::Stop, 0, -1);
         enemy.part = whole(enemy.place[0]) as u8 & 3;
@@ -62,7 +57,7 @@ pub(crate) fn act(this: &mut Enemy, police: Option<Police>, others: &mut [Option
         } else {
             falls || whole(enemy.place[1]) <= police.line
         };
-        if enemy.visible && enemy.doing != Doing::Foreign && is_common(enemy) && !safe {
+        if enemy.visible && enemy.doing != Doing::Foreign && enemy.is_common() && !safe {
             (enemy.doing, enemy.done, enemy.toucher) = (Doing::Down, 0, Some(Who::Player));
         }
     }

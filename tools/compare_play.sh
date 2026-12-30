@@ -1,6 +1,7 @@
 #!/bin/bash
 # Compares, step by step, what a player and the enemies do in our engine and in BlastEm: random play with the three
-# players in the eight rounds of the first game. All the enemies are of the kind that we have; ENEMY= leaves them alone.
+# players in the eight rounds of the first game. All the enemies of a game are of one of the kinds that we have; ENEMY=0x22
+# chooses that one, and ENEMY= leaves them alone.
 # Usage: tools/compare_play.sh [SEED [FRAMES]]
 #
 # It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about a minute with four processors.
@@ -8,14 +9,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export seed=${1:-1} frames=${2:-4000}
 export out=dumps/play core=${BLASTEM:-.tmp/blastem/libblastem.so} viewer=target/release/port-sor-viewer
-export ENEMY=${ENEMY-0x22}
+export kind=${ENEMY-all}
 mkdir -p "$out"
 cargo build --locked --release --quiet -p port-sor-viewer
 
 one() { # PLAYER ROUND
     set -e
     name=$1-$2
-    # Each game has its own script.
+    # Each game has its own script, and one of the kinds of enemies that we have.
+    kinds=(0x22 0x21 0x24)
+    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 3))]} || export ENEMY=$kind
     # In half of them the player goes nearer to the enemies, and in other half calls the police.
     close=$(((seed + $2) % 2)); close=${close#0}
     police=$(((seed + $2 / 2) % 2)); police=${police#0}

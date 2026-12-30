@@ -99,7 +99,8 @@ with time, waves and the speed of each strip go with the simulation.)*
 
 ### 4. Playable round 1
 
-- [ ] Its enemies, weapons, items, HUD and boss. Desktop and web versions.
+- [x] Its other common enemy, kind `$24`; also `$21`, of round 2.
+- [ ] Enemies with weapons, items, HUD and boss. Desktop and web versions.
 
 **Done when:** round 1 can be played from start to end on both.
 

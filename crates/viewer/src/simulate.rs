@@ -21,6 +21,10 @@ use std::{
 const PLAYERS_DONE: u8 = 2;
 const COUNT: usize = 0xFB08;
 const CAMERA: [usize; 2] = [0xE002, 0xE00E];
+/// What the program of the round waits for. When it goes from one value to the other, the picture stops, and the enemies
+/// that are behind come back.
+const SCRIPT: usize = 0xFB14;
+const STOPS: [u16; 2] = [2, 4];
 /// The level, from 0.
 const LEVEL: usize = 0xFFC6;
 const THROWN: usize = 0xFB24;
@@ -33,6 +37,8 @@ const OTHERS: usize = 0xB900;
 const SCENES: [usize; 2] = [0xFA73, 0xFA56];
 /// The scene of the police: whether there is one, the depth of the fire, and whether it has ended.
 const POLICE: [usize; 3] = [0xFA1A, 0xFB40, 0xFA41];
+/// They do not come if one of these is not 0. The last ones are only for the lift.
+const ALONE: [usize; 4] = [0xFA1F, 0xFA0D, 0xFA14, 0xFA15];
 /// Times that the first player can call them.
 const CALLS: usize = 0xFF21;
 
@@ -109,6 +115,8 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         owed: has(0x4B, 2).then_some(object[0x56]),
         can_land: object[0x45] != 0,
         on_feet: has(0x46, 0),
+        chance: has(0x58, 7).then_some(object[0x62]),
+        thrown_steps: object[0x4E],
         down_steps: object[0x41],
         damage: object[0x34],
         knocks: has(0x42, 0),
@@ -132,12 +140,10 @@ fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let pair = |at: usize| [word(object, at), word(object, at + 2)];
     (object[0] != 0).then(|| Enemy {
         kind: object[0],
-        doing: if object[0] == enemy::KIND {
-            Doing::from_code(object[0x30])
-        } else if object[0] == police::KIND {
+        doing: if object[0] == police::KIND {
             Doing::Police
         } else {
-            Doing::Foreign
+            Doing::from_code(object[0], object[0x30])
         },
         done: object[0x31],
         visible: object[1] & 1 == 0,
@@ -283,6 +289,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             steps: count,
             easy: word(&ram, LEVEL) == 0,
             police: read_police(now),
+            alone: now[ALONE[0]] != 0
+                || word(now, ROUND) == 6 && ALONE[1..].iter().any(|at| now[*at] != 0),
         };
         // Each step waits twice for the picture: when the players have acted, and when the other objects have.
         if ram[DONE] == PLAYERS_DONE && last != Some((count, PLAYERS_DONE)) {
@@ -405,6 +413,9 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 }
             }
             ours.draw(rules, &around);
+            if [&before, &ram].map(|ram| word(ram, SCRIPT)) == STOPS {
+                ours.come_back(&around);
+            }
             for index in (0..OBJECTS).filter(|index| acting[*index]) {
                 let now = read_other(&ram, index);
                 let was = read_other(&before, index).map_or(Doing::Foreign, |enemy| enemy.doing);
