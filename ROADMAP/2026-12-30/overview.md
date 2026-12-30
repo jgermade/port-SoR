@@ -74,9 +74,10 @@ on 2026-12-30.)*
 
 ### 1. Graphics
 
-- [ ] Tiles, palettes, and whatever compression the ROM uses.
-- [ ] Sprite pieces and animations; planes of the first round.
-- [ ] Viewer for Axel with all his animations and boxes.
+- [x] Tiles and palettes.
+- [x] Sprite pieces and animations.
+- [x] Viewer for Axel with all his animations and boxes.
+- [ ] Planes of the first round, and whatever compression they use.
 
 **Done when:** composed pictures match the original's, pixel by pixel.
 

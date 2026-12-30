@@ -6,7 +6,29 @@
 
 extern crate alloc;
 
+pub mod boxes;
+pub mod cast;
 pub mod checksum;
 pub mod inflate;
+pub mod palette;
 pub mod rom;
+pub mod sprite;
+pub mod video;
 pub mod zip;
+
+use core::fmt;
+
+/// The ROM does not hold what the engine expects at this address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataError {
+    /// Where the unexpected data is.
+    pub address: u32,
+}
+
+impl fmt::Display for DataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unexpected game data at {:#08x}", self.address)
+    }
+}
+
+impl core::error::Error for DataError {}

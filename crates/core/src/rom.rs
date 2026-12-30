@@ -165,14 +165,19 @@ impl Rom {
         self.data.get(address as usize).copied()
     }
 
+    /// The bytes from an address on.
+    pub fn array<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
+        self.data.get(address as usize..)?.first_chunk().copied()
+    }
+
     /// The big-endian word at an address.
     pub fn u16(&self, address: u32) -> Option<u16> {
-        self.data.get(address as usize..)?.first_chunk().map(|b| u16::from_be_bytes(*b))
+        self.array(address).map(u16::from_be_bytes)
     }
 
     /// The big-endian long word at an address.
     pub fn u32(&self, address: u32) -> Option<u32> {
-        self.data.get(address as usize..)?.first_chunk().map(|b| u32::from_be_bytes(*b))
+        self.array(address).map(u32::from_be_bytes)
     }
 }
 
@@ -210,10 +215,15 @@ fn title(data: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::zip::tests::stored_zip;
     use alloc::vec;
+
+    /// The first game, with other contents.
+    pub(crate) fn made_up(data: &[u8]) -> Rom {
+        Rom { data: data.to_vec(), edition: &EDITIONS[0] }
+    }
 
     /// A made-up cartridge, with every byte of a block different from its neighbors.
     fn homebrew() -> Vec<u8> {

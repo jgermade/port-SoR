@@ -3,12 +3,16 @@
 
 Usage: tools/refemu/play.py CORE.so ROM.zip INPUTS FRAMES OUT.wram
 
+SCENES=FIRST:LAST:EVERY in the environment writes OUT.wram.scenes as well, only with BlastEm: three
+frames in a row of every so many, the RAM, the memory of the video chip and the picture (see `write_scene`).
+
 It is the second opinion on what MAME says (see tools/crosscheck.sh). The cores are not part of the
 project: the license of Genesis Plus GX is not a free one, and that of BlastEm is the GPL.
 """
 
 import ctypes as c
 import os
+import struct
 import sys
 import tempfile
 import zipfile
@@ -47,6 +51,28 @@ def read_inputs(path, buttons):
     return events
 
 
+def video_state(state):
+    """The memory of the video chip in a state saved by BlastEm: VRAM, CRAM, VSRAM and registers."""
+    at = 8  # Its length goes first, and then there are sections.
+    while at < len(state):
+        section, size = struct.unpack_from(">HI", state, at)
+        at += 6
+        if section == 3:
+            at += 2  # The version, and the size of the VRAM.
+            # Between the VSRAM and the registers there is a copy of part of the list of sprites.
+            return state[at:at + 0x10100], state[at + 0x10240:at + 0x10258]
+        at += size
+    sys.exit("the state has no video chip")
+
+
+def write_scene(file, frame, ram, state, picture):
+    """One scene: number of frame, work RAM, VRAM, CRAM, VSRAM, registers, and the picture as width, height and
+    three bytes per pixel. All the numbers are big-endian. The state is that of the end of the picture."""
+    memory, registers = state
+    width, height, pixels = picture
+    file.write(struct.pack(">4sI", b"SCNE", frame) + ram + memory + registers + struct.pack(">HH", width, height) + pixels)
+
+
 def main():
     if len(sys.argv) != 6:
         sys.exit(__doc__)
@@ -60,25 +86,42 @@ def main():
     with zipfile.ZipFile(rom_path) as archive:
         rom = archive.read(archive.namelist()[0])
     section = reads = 0
-    memory = None
+    memory = picture = None
+    frame = 0
+    scenes = set()
+    if "SCENES" in os.environ:
+        first, last, every = map(int, os.environ["SCENES"].split(":"))
+        scenes = {frame + i for frame in range(first, last + 1, every) for i in range(3)}
     with tempfile.TemporaryDirectory() as folder, open(out_path, "wb") as out:
         cartridge = os.path.join(folder, "game.md")
         with open(cartridge, "wb") as file:
             file.write(rom)
         folder_text = c.c_char_p(folder.encode())
 
-        def look():
-            """Writes the RAM. The cores ask for the inputs at the start of the vertical blank, before the
-            game notices it: at that moment the step that ends there is complete, as in MAME."""
-            nonlocal section, reads
+        def work_ram():
             # The cores keep it in the order of this computer, and here it goes in that of the 68000.
             ram = c.string_at(memory, RAM)
             swapped = bytearray(RAM)
             swapped[::2], swapped[1::2] = ram[1::2], ram[::2]
-            out.write(swapped)
-            count = int.from_bytes(swapped[READS:READS + 2])
+            return swapped
+
+        def look():
+            """Writes the RAM. The cores ask for the inputs at the start of the vertical blank, before the
+            game notices it: at that moment the step that ends there is complete, as in MAME."""
+            nonlocal section, reads
+            ram = work_ram()
+            out.write(ram)
+            count = int.from_bytes(ram[READS:READS + 2])
             section += count < reads
             reads = count
+
+        def video(pixels, width, height, pitch):
+            nonlocal picture
+            if frame in scenes and pixels:
+                rows = b"".join(c.string_at(pixels + pitch * y, 4 * width) for y in range(height))
+                rgb = bytearray(3 * width * height)
+                rgb[::3], rgb[1::3], rgb[2::3] = rows[2::4], rows[1::4], rows[::4]
+                picture = width, height, bytes(rgb)
 
         def environment(command, data):
             if command in (9, 31):  # The folders of the system and of the saved games.
@@ -94,7 +137,7 @@ def main():
         # They have to be kept alive while the core runs.
         callbacks = {
             "environment": c.CFUNCTYPE(c.c_bool, c.c_uint, c.c_void_p)(environment),
-            "video_refresh": c.CFUNCTYPE(None, c.c_void_p, c.c_uint, c.c_uint, c.c_size_t)(lambda *_: None),
+            "video_refresh": c.CFUNCTYPE(None, c.c_void_p, c.c_uint, c.c_uint, c.c_size_t)(video),
             "audio_sample": c.CFUNCTYPE(None, c.c_int16, c.c_int16)(lambda *_: None),
             "audio_sample_batch": c.CFUNCTYPE(c.c_size_t, c.c_void_p, c.c_size_t)(lambda _, count: count),
             "input_poll": c.CFUNCTYPE(None)(lambda: memory and look()),
@@ -109,8 +152,15 @@ def main():
             sys.exit("the core rejects the ROM")
         core.retro_get_memory_data.restype = c.c_void_p
         memory = core.retro_get_memory_data(2)
-        for _ in range(frames):
+        core.retro_serialize_size.restype = c.c_size_t
+        core.retro_serialize.argtypes = [c.c_void_p, c.c_size_t]
+        scene_file = open(out_path + ".scenes", "wb") if scenes else None
+        for frame in range(1, frames + 1):
             core.retro_run()
+            if frame in scenes:
+                state = c.create_string_buffer(core.retro_serialize_size())
+                core.retro_serialize(state, len(state))
+                write_scene(scene_file, frame, work_ram(), video_state(state.raw), picture)
 
 
 main()
