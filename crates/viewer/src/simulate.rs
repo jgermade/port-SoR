@@ -5,7 +5,7 @@ use crate::{
     progress::{PIECES, Progress},
 };
 use port_sor_core::{
-    enemy::{self, Doing, Enemy, Who, boss, kind, thing},
+    enemy::{self, Doing, Enemy, Who, beach, boss, kind, strongman, thing, trio},
     ground::Ground,
     orders::Orders,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
@@ -57,6 +57,10 @@ const HEARD: usize = 0xFA51;
 /// Where the picture is, and where it was in the step before.
 const SEEN: usize = 0xE002;
 const WAS_SEEN: usize = 0xE01E;
+/// The moment of the waves, the color of the rain and the steps that it has left, and the name of the last enemy.
+const WAVE: usize = 0xFB1B;
+const RAIN: usize = 0xFA5E;
+const NAMED: usize = 0xF50E;
 /// There is wind.
 const WIND: usize = 0xFA54;
 /// They do not come if one of these is not 0. The last ones are only for the lift.
@@ -138,6 +142,7 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         bounces: object[0x40],
         owed: (has(0x4B, 2) || object[0x56] != 0).then_some(object[0x56]),
         can_land: object[0x45] != 0,
+        let_go: object[0x44] != 0,
         returning: has(0x4B, 0),
         on_feet: has(0x46, 0),
         chance: has(0x58, 7).then_some(object[0x62]),
@@ -190,7 +195,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let pair = |at: usize| [word(object, at), word(object, at + 2)];
     let thing = thing::is_thing(object[0]);
     let enemy = (0x20..0x2B).contains(&object[0]) && object[0] != police::KIND;
-    let is_boss = boss::is_here(object[0]);
+    let is_boss = boss::is_here(object[0]) || strongman::is_here(object[0]);
     let only = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| match word(object, at) {
         0 => None,
@@ -225,6 +230,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         // The arrow and the wind have where the picture was.
         pace: match object[0] {
             thing::kind::WIND if object[0x30] != 0 => word(ram, SEEN),
+            beach::RAIN if object[0x30] == 0 && object[0x0B] == 0 => word(ram, SEEN),
             _ => word(object, if arrow { 0x52 } else { 0x64 }),
         },
         distance: pair(0x66).map(|word| word as i16),
@@ -273,9 +279,28 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
             0
         },
         boss: boss::Memory::default(),
+        strong: strongman::Memory::default(),
+        trio: if matches!(object[0], kind::TRIO | kind::LEAPER) {
+            trio::Memory {
+                leader: slot(word(object, 0x70)),
+                mates: [0x72, 0x74].map(|at| slot(word(object, at))),
+                ready: object[0x76],
+                to_left: object[0x77] != 0,
+            }
+        } else {
+            trio::Memory::default()
+        },
     });
     match object[0] {
+        kind if beach::is_here(kind) => all.map(|common| Enemy {
+            part: object[0x0B],
+            timer: object[if kind == beach::RAIN { 0x51 } else { 0x50 }],
+            second_timer: if kind == beach::RAIN { object[0x52] } else { 0 },
+            holder: None,
+            ..common
+        }),
         police::CAR | police::FIRE => all.map(|common| read_police_object(object, common)),
+        kind if strongman::is_here(kind) => all.map(|common| read_strongman(object, common)),
         _ if is_boss => all.map(|common| read_boss(object, common)),
         _ => all,
     }
@@ -307,6 +332,51 @@ fn read_police_object(object: &[u8], common: Enemy) -> Enemy {
         steps,
         left_steps,
         ..Enemy::new(object[0], if is_car { Doing::Drive } else { Doing::Burn })
+    }
+}
+
+/// The one of the end of the third round, and its arms.
+fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
+    let own = object[0] == strongman::KIND;
+    let kept = |at: usize| if own { long(object, at) } else { 0 };
+    let Enemy { doing, visible, animated, animation, frame, steps, left_steps, .. } = common;
+    let Enemy { boxes, place, speed, screen, energy, strength, struck, toucher, .. } = common;
+    let Enemy { stays, shadow, no_shadow, in_front, behavior, attributes, .. } = common;
+    Enemy {
+        doing,
+        visible,
+        animated,
+        animation,
+        frame,
+        steps,
+        left_steps,
+        boxes,
+        place,
+        speed,
+        screen,
+        energy,
+        strength,
+        struck,
+        toucher,
+        stays,
+        shadow,
+        no_shadow,
+        in_front,
+        behavior,
+        attributes,
+        part: object[0x5B],
+        timer: object[0x55],
+        distances: object[0x41],
+        color: object[0x49],
+        strong: strongman::Memory {
+            arms: slot(word(object, 0x50)).filter(|_| own),
+            count: object[0x5A],
+            way: word(object, 0x58) as i16,
+            pull: [kept(0x5E), kept(0x62)],
+            warned: own && object[0x67] != 0,
+            let_go: object[0x44] != 0,
+        },
+        ..Enemy::new(object[0], doing)
     }
 }
 
@@ -601,8 +671,9 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             for (index, other) in ours.others.iter_mut().enumerate() {
                 let mut now = read_other(&before, index);
                 if let Some(wind) = &mut now
-                    && wind.kind == thing::kind::WIND
-                    && wind.doing != Doing::Appear
+                    && (wind.kind == thing::kind::WIND && wind.doing != Doing::Appear
+                        || wind.kind == beach::RAIN
+                            && (wind.doing, wind.part) == (Doing::Appear, 0))
                 {
                     // The picture has moved in this step, and the wind has not seen it yet.
                     wind.pace = word(&before, WAS_SEEN);
@@ -650,6 +721,9 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             };
             ours.stage.knocked = before[KNOCKED] != 0;
             ours.stage.wind = before[WIND] != 0;
+            ours.stage.wave = before[WAVE];
+            ours.stage.rain = (before[RAIN], before[RAIN + 1]);
+            ours.stage.named = word(&before, NAMED) != 0;
             if ours.police.is_some() {
                 // The car waits for its cells, whichever they are.
                 let waits = long(&before, PIECES) != 0;

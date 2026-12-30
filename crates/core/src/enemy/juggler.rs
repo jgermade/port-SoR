@@ -156,7 +156,7 @@ impl Enemy {
         goes
     }
 
-    fn is_seen(&self) -> bool {
+    pub(super) fn is_seen(&self) -> bool {
         (128..448).contains(&self.screen[0])
     }
 

@@ -1,5 +1,5 @@
 // Plays dist/index.html in Chromium, on a computer and on a phone, with the ROM in roms/sor1.zip. Makes sure that the
-// player walks, that it is heard, that it goes fast enough, and that round 2 begins too. Needs Playwright.
+// player walks, that it is heard, that it goes fast enough, and that the other rounds begin too. Needs Playwright.
 // Usage: tools/build_web.sh && node tools/check_web.js [DIRECTORY for the pictures]
 const { chromium, devices } = require('playwright');
 const path = require('path');
@@ -55,14 +55,19 @@ async function check(browser, name, options) {
     return [Math.max(...heard.map(Math.abs)), steps];
   });
   // Each round can be begun, and its picture is another one.
-  await page.reload();
-  await page.setInputFiles('#file', path.join(root, 'roms/sor1.zip'));
-  await page.waitForFunction(() => !document.getElementById('begin').disabled);
-  await page.locator('input[name=round][value="1"] + span').click();
-  await page.click('#begin');
-  await page.waitForTimeout(3000);
-  await page.screenshot({ path: path.join(pictures, `web-${name}-2.png`) });
-  if (await look() === before || !await page.isVisible('#game')) wrong.push('round 2 does not begin');
+  const seen = [before];
+  for (const round of [2, 3]) {
+    await page.reload();
+    await page.setInputFiles('#file', path.join(root, 'roms/sor1.zip'));
+    await page.waitForFunction(() => !document.getElementById('begin').disabled);
+    await page.locator(`input[name=round][value="${round - 1}"] + span`).click();
+    await page.click('#begin');
+    await page.waitForTimeout(3000);
+    await page.screenshot({ path: path.join(pictures, `web-${name}-${round}.png`) });
+    const now = await look();
+    if (seen.includes(now) || !await page.isVisible('#game')) wrong.push(`round ${round} does not begin`);
+    seen.push(now);
+  }
   if (loud < 0.01) wrong.push('it is not heard');
   if (speed < 60) wrong.push('it is slow');
   console.log(`${name}: ${speed} steps in a second, where 30 are needed; ${wrong.join('; ') || 'all right'}`);

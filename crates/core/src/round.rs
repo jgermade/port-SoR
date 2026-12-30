@@ -18,6 +18,10 @@ const MAPS: u32 = 0x5_F788;
 const PIECE: usize = 16;
 /// The program copies this from the unpacked cells, or less if it goes over the end of the memory.
 const CELL_BYTES: usize = 0x97 * 128;
+/// The program of the sound chip. It is unpacked just before the cells and in part at the same place, and what is left
+/// of it after them goes to the video chip too. Some trees of the third round have that.
+const DRIVER: u32 = 0x7_95A2;
+const DRIVER_START: usize = 0x1000;
 
 /// One of the two planes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -66,14 +70,18 @@ impl Round {
         let word = |address| rom.u16(address).ok_or(DataError { address });
         let long = |address| rom.u32(address).ok_or(DataError { address });
         let at = TABLE + u32::from(word(TABLE + 2 * u32::from(number))?);
+        let mut buffer = pack::bytes(rom, DRIVER)?;
+        buffer.drain(..DRIVER_START.min(buffer.len()));
         let mut cells = Vec::new();
         for entry in [at, at + 8] {
             // An order for the video chip to write from an address on.
             let order = long(entry)?;
             let place = (order >> 16 & 0x3FFF | (order & 3) << 14) as usize;
-            let mut data = pack::bytes(rom, long(entry + 4)?)?;
-            data.truncate(CELL_BYTES.min(0x1_0000 - place));
-            cells.push((place, data));
+            let data = pack::bytes(rom, long(entry + 4)?)?;
+            let covered = data.len().min(buffer.len());
+            buffer.splice(..covered, data);
+            let size = CELL_BYTES.min(0x1_0000 - place).min(buffer.len());
+            cells.push((place, buffer[..size].to_vec()));
         }
         let plane = |index: u32| {
             let blocks = pack::cells(rom, long(at + 16 + 4 * index)?)?;

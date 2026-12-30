@@ -940,7 +940,6 @@ impl Enemy {
 
     /// After falling. If it has no energy, the others fall too, and nobody else comes.
     fn lie_down(&mut self, rules: &Rules, scene: &mut Scene) {
-        const ENEMIES: usize = 32;
         self.boss.hold = 0;
         self.doing = Doing::Sprawl;
         if self.energy > 0 {
@@ -949,9 +948,7 @@ impl Enemy {
         }
         self.timer = 0x6E;
         if scene.stage.flags & flag::LAST != 0 {
-            scene.player.message = 5;
-            scene.stage.wait_for_end();
-            scene.others.iter_mut().take(ENEMIES).flatten().for_each(Self::fall_dead);
+            scene.end_fight();
         }
     }
 
@@ -1015,7 +1012,7 @@ impl Enemy {
         set_whole(&mut self.place[HEIGHT], place[1].wrapping_add(up));
     }
 
-    fn shake_street(scene: &mut Scene) {
+    pub(super) fn shake_street(scene: &mut Scene) {
         scene.stage.shaken = true;
         scene.orders.ask(noise::CRASH);
     }

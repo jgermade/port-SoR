@@ -5,7 +5,7 @@
 
 use crate::{
     DataError,
-    enemy::{Doing, Enemy, kind, thing},
+    enemy::{Doing, Enemy, beach, kind, thing},
     ground::Ground,
     orders::{Orders, noise},
     pack,
@@ -45,10 +45,14 @@ const SEGMENTS: u16 = 3;
 const SPEED: u16 = 5;
 /// The places of the enemies among the objects.
 const ENEMIES: usize = 32;
-/// Things that only the third round has, and where.
-const ALLEY: u16 = 2;
-const SCENERY: u8 = 0x4E;
-const SCENERY_PLACES: [i16; 2] = [0x288, 0x2B8];
+/// The third round, and where it has things that no other one has.
+pub(crate) const BEACH: u16 = 2;
+const GATES: [i16; 2] = [0x288, 0x2B8];
+/// Moments of the waves, and steps of each one.
+pub(crate) const WAVES: usize = 5;
+const WAVE_STEPS: u8 = 5;
+/// The colors of the rain. The last one is the one that stays.
+pub const RAIN_SHADES: u8 = 5;
 /// In a color, the high bit says that it goes to the third set.
 const THIRD: u8 = 0x80;
 
@@ -330,6 +334,15 @@ pub struct Stage {
     pub knocked: bool,
     /// The wind takes papers along the street.
     pub wind: bool,
+    /// Which of the pictures of the waves is seen, and the steps that it stays.
+    pub wave: u8,
+    wave_steps: u8,
+    /// The color of the rain, and the steps that are left for the next one.
+    pub rain: (u8, u8),
+    /// The color of the rain that the picture has to have from now on.
+    pub shade: Option<u8>,
+    /// The one of the end of the round is there, with its name.
+    pub named: bool,
     /// The round has ended.
     pub ends: bool,
     /// A player has come back, and the program looks whether somebody is left.
@@ -353,11 +366,11 @@ impl Stage {
     ) -> Self {
         let mut stage = Self { level, at: rules.start, third: rules.thirds[1], ..Self::default() };
         stage.load(rules, 0);
-        stage.fill(rules, others, ground);
-        if rules.round == ALLEY {
-            for x in SCENERY_PLACES {
+        stage.fill(rules, others, ground, camera);
+        if rules.round == BEACH {
+            for x in GATES {
                 if let Some(free) = others.iter_mut().find(|other| other.is_none()) {
-                    let mut object = Enemy::new(SCENERY, Doing::from_code(SCENERY, 0));
+                    let mut object = Enemy::new(beach::GATE, Doing::from_code(beach::GATE, 0));
                     set_whole(&mut object.place[0], x);
                     *free = Some(object);
                 }
@@ -398,6 +411,30 @@ impl Stage {
         self.go(Phase::Clear);
     }
 
+    /// The rain has another color every four steps.
+    pub(crate) fn flash(&mut self) {
+        let (shade, left) = &mut self.rain;
+        if *left > 0 {
+            *left -= 1;
+            return;
+        }
+        (*shade, *left) = ((*shade + 1) % RAIN_SHADES, 3);
+        self.shade = Some(*shade);
+    }
+
+    /// The waves go on. Says whether there is another picture of them.
+    pub(crate) fn roll(&mut self, round: u16) -> bool {
+        if round != BEACH {
+            return false;
+        }
+        self.wave_steps += 1;
+        let next = self.wave_steps == WAVE_STEPS;
+        if next {
+            (self.wave, self.wave_steps) = ((self.wave + 1) % WAVES as u8, 0);
+        }
+        next
+    }
+
     fn end_segment(&mut self) {
         self.flags = 0;
         self.go(Phase::Next);
@@ -431,7 +468,7 @@ impl Stage {
                 if self.segment >= SEGMENTS {
                     self.go(Phase::Last);
                 } else {
-                    self.fill(rules, others, ground);
+                    self.fill(rules, others, ground, camera);
                     self.go(Phase::Prepare);
                 }
             }
@@ -529,7 +566,7 @@ impl Stage {
     }
 
     /// Puts the enemies of a segment in the street, in its three parts.
-    fn fill(&mut self, rules: &Rules, others: &mut [Option<Enemy>], ground: &Ground) {
+    fn fill(&mut self, rules: &Rules, others: &mut [Option<Enemy>], ground: &Ground, camera: i16) {
         for _ in 0..3 {
             let count = rules.word(self.at).unwrap_or(u16::MAX);
             self.at += 2;
@@ -543,7 +580,7 @@ impl Stage {
                     let (true, Some(free)) = (self.counts(&entry), free) else { continue };
                     let is_enemy = (0x20..0x2B).contains(&entry.kind);
                     let x = i16::from_be_bytes([self.third, entry.x]);
-                    *free = Some(Enemy { stays: is_enemy, ..put(&entry, x, ground) });
+                    *free = Some(Enemy { stays: is_enemy, ..put(&entry, x, ground, camera) });
                     self.alive += u16::from(is_enemy);
                 }
             }
@@ -563,7 +600,7 @@ impl Stage {
             return false;
         };
         let x = if entry.x == 0 { camera + 328 } else { camera - 8 };
-        *free = Some(put(entry, x, ground));
+        *free = Some(put(entry, x, ground, camera));
         self.alive = self.alive.wrapping_add(1);
         true
     }
@@ -733,7 +770,7 @@ fn list(set: u8, place: usize) -> u8 {
 }
 
 /// An object of a list, on the floor.
-fn put(entry: &Entry, x: i16, ground: &Ground) -> Enemy {
+fn put(entry: &Entry, x: i16, ground: &Ground, camera: i16) -> Enemy {
     /// The rounds where the floor is not in the map, or the objects are in front of it.
     const LIFT: u16 = 6;
     const IN_FRONT: u16 = 4;
@@ -747,6 +784,9 @@ fn put(entry: &Entry, x: i16, ground: &Ground) -> Enemy {
     let is_thing = !matches!(entry.kind, kind::KNIFER..=0x2A);
     object.in_front = ground.round == IN_FRONT;
     object.behavior = entry.behavior;
+    if entry.kind == beach::RAIN {
+        object.pace = camera as u16;
+    }
     if is_thing {
         object.drop = entry.distances;
         object.color = if entry.kind == thing::kind::LAMP { entry.color } else { 0 };

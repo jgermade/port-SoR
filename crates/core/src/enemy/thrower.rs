@@ -169,8 +169,12 @@ impl Enemy {
             self.struck &= !struck::ALONE;
             return self.go(Doing::Decide);
         }
-        if self.left_steps == 1 && self.first(2) {
-            player.message = 6;
+        if self.left_steps == 1 {
+            if self.first(2) {
+                player.message = 6;
+            }
+            // Only the enemy of the third round asks for this, later.
+            player.let_go = true;
         }
         if self.frame == LAST {
             self.go(Doing::Decide);

@@ -4,14 +4,17 @@
 //! `$00B236` says what each kind does. They choose with random numbers and with the count of steps.
 
 mod armed;
+pub mod beach;
 pub mod boss;
 pub mod clawed;
 mod holder;
 mod juggler;
 mod leaper;
 pub mod shutter;
+pub mod strongman;
 pub mod thing;
 mod thrower;
+pub mod trio;
 mod whipper;
 
 use crate::{
@@ -47,6 +50,8 @@ pub mod kind {
     pub const JUGGLER: u8 = 0x27;
     /// One of them.
     pub const AXE: u8 = 0x28;
+    /// Three that attack together, as those of [`LEAPER`].
+    pub const TRIO: u8 = 0x2A;
 }
 /// The tables with the animations of each kind, from the kind `$20` on.
 const ANIMATIONS: u32 = 0x2_7032;
@@ -348,8 +353,10 @@ impl Doing {
             ],
             kind::JUGGLER => juggler::DOINGS,
             kind::AXE => juggler::DOINGS_OF_AXES,
+            kind::TRIO => trio::DOINGS,
             shutter::KIND => shutter::DOINGS,
             kind if boss::is_here(kind) => boss::own(kind),
+            kind if strongman::is_here(kind) => strongman::own(kind),
             kind => thing::own(kind),
         }
     }
@@ -357,12 +364,13 @@ impl Doing {
     /// What a value of the program is for a kind of enemy. All is foreign for the kinds that are not here.
     pub fn from_code(kind: u8, code: u8) -> Self {
         let own = Self::own(kind);
-        let mut all =
-            own.iter().chain(if own.is_empty() || !(FIRST_KIND..kind::AXE).contains(&kind) {
+        let mut all = own.iter().chain(
+            if own.is_empty() || !(FIRST_KIND..kind::AXE).contains(&kind) && kind != kind::TRIO {
                 &[][..]
             } else {
                 &Self::SHARED
-            });
+            },
+        );
         all.find(|(value, _)| *value == code).map_or(Self::Foreign, |(_, doing)| *doing)
     }
 }
@@ -379,7 +387,9 @@ pub struct Rules {
     actions: Vec<Vec<Option<Action>>>,
     things: thing::Things,
     boss: boss::Tables,
+    strongman: strongman::Tables,
     juggler: juggler::Tables,
+    beach: beach::Tables,
     pub(crate) police: police::Tables,
     pub(crate) looks: Looks,
     energies: [[[u8; 3]; 2]; ALL_KINDS],
@@ -397,6 +407,7 @@ pub struct Rules {
     circle_goals: [[i8; 2]; 16],
     circles: [Circling; 2],
     watch_steps: [u8; 4],
+    leaps: [i8; 4],
     thrown_over: [[[u8; 3]; PATH]; 3],
     thrown_back: [[[u8; 3]; PATH]; 3],
     /// When the player throws the one who was holding them.
@@ -490,7 +501,9 @@ impl Rules {
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             things: thing::Things::read(rom)?,
             boss: boss::Tables::read(rom)?,
+            strongman: strongman::Tables::read(rom)?,
             juggler: juggler::Tables::read(rom)?,
+            beach: beach::Tables::read(rom)?,
             police: police::Tables::read(rom)?,
             looks: Looks::read(rom)?,
             energies: {
@@ -525,6 +538,7 @@ impl Rules {
             },
             circles,
             watch_steps: array(WATCH_STEPS)?,
+            leaps: trio::leaps(rom)?,
             thrown_over: path(THROWN_OVER)?,
             thrown_back: path(THROWN_BACK)?,
             thrown_off: path(THROWN_OFF)?,
@@ -667,6 +681,10 @@ pub struct Enemy {
     pub attributes: u16,
     /// What only the enemies of the end of a round have.
     pub boss: boss::Memory,
+    /// What only the one of the end of the third round has.
+    pub strong: strongman::Memory,
+    /// What only those that attack together have.
+    pub trio: trio::Memory,
 }
 
 /// What an enemy finds when it acts.
@@ -684,6 +702,21 @@ pub(crate) struct Scene<'a> {
     /// The scene of the police, for those who are in it.
     pub police: &'a mut Option<police::Police>,
     pub orders: &'a mut Orders,
+}
+
+impl Scene<'_> {
+    /// Nobody else comes, and those that are left fall, because the round is over.
+    fn end_fight(&mut self) {
+        const ENEMIES: usize = 32;
+        self.player.message = 5;
+        self.stage.wait_for_end();
+        self.others.iter_mut().take(ENEMIES).flatten().for_each(Enemy::fall_dead);
+    }
+}
+
+/// Whether a kind is one of the enemies at the end of a round, whose energy is seen.
+pub fn ends_round(kind: u8) -> bool {
+    boss::is_boss(kind) || kind == strongman::KIND
 }
 
 const X: usize = 0;
@@ -776,6 +809,8 @@ impl Enemy {
             on_screen: false,
             attributes: 0,
             boss: boss::Memory::default(),
+            strong: strongman::Memory::default(),
+            trio: trio::Memory::default(),
         }
     }
 
@@ -858,7 +893,11 @@ impl Enemy {
 
     /// Whose animations it has.
     fn look(&self) -> u8 {
-        if self.broken { thing::BROKEN } else { self.kind }
+        match self.kind {
+            _ if self.broken => thing::BROKEN,
+            kind::TRIO => kind::LEAPER,
+            kind => kind,
+        }
     }
 
     pub(crate) fn begin(&mut self, rules: &Rules, animation: u8, left: bool) {
@@ -918,12 +957,18 @@ impl Enemy {
             boss::BOOMERANG => return self.act_as_boomerang(rules, scene),
             clawed::CLAWS => return self.act_as_claws(scene),
             clawed::ECHO => return self.act_as_echo(),
+            strongman::KIND => return self.act_as_strongman(rules, scene),
+            strongman::ARMS => {
+                self.act_as_arms(rules);
+                return true;
+            }
             _ => {}
         }
         let kind = self.kind;
         match kind {
             kind::AXE => return self.act_as_axe(rules, scene),
             kind::JUGGLER if self.juggle(rules, scene) => return true,
+            kind::TRIO if self.act_as_trio(rules, scene) => return true,
             _ => {}
         }
         let armed = matches!(self.kind, kind::KNIFER | kind::BATTER);
@@ -1502,7 +1547,7 @@ impl Enemy {
             set_whole(&mut self.place[HEIGHT], height);
             self.animated = false;
             self.begin_to_toucher(rules, FALLING, scene);
-            if self.kind == kind::LEAPER {
+            if matches!(self.kind, kind::LEAPER | kind::TRIO) {
                 self.begin_to_toucher(rules, HELD, scene);
                 self.frame = 2;
             }
@@ -2373,7 +2418,9 @@ pub(crate) mod tests {
             things: thing::Things::default(),
             looks: Looks::default(),
             boss: boss::tests::tables(),
+            strongman: strongman::tests::tables(),
             juggler: juggler::tests::tables(),
+            beach: beach::Tables::default(),
             police: police::Tables::default(),
             energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],
             given: [[0; 3]; ALL_KINDS],
@@ -2389,6 +2436,7 @@ pub(crate) mod tests {
             circle_goals: [[0; 2]; 16],
             circles: [Circling { steps: [20; 8], paces: [(0x200, [6, 1]); 4], next: [0xC; 8] }; 2],
             watch_steps: [8; 4],
+            leaps: [4, 7, 10, 12],
             thrown_over: [[[0, 0, PATH_END]; PATH]; 3],
             thrown_back: [[[0, 0, PATH_END]; PATH]; 3],
             thrown_off: [[[0, 0, PATH_END]; PATH]; 3],

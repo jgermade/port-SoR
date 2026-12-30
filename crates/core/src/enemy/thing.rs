@@ -5,8 +5,8 @@
 //! [`Enemy::second_timer`] is what its holder says, see [`order`].
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, boss, clawed, set_whole,
-    shutter, whole,
+    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, beach, boss, clawed,
+    set_whole, shutter, strongman, whole,
 };
 use crate::{
     DataError,
@@ -80,9 +80,9 @@ pub mod order {
 /// The numbers of the objects where the program looks for a free place, in its order.
 pub(crate) const HANDS: Range<usize> = 32..40;
 const SIGNS: Range<usize> = 48..66;
-const PIECES: Range<usize> = 40..48;
+pub(super) const PIECES: Range<usize> = 40..48;
 /// From the last one to the first one.
-const ANY: Range<usize> = 0..48;
+pub(super) const ANY: Range<usize> = 0..48;
 
 /// A weapon that was dropped this number of times vanishes.
 const WORN: u8 = 3;
@@ -226,7 +226,7 @@ impl Things {
 
 /// The animations of the shadows go with the others.
 pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
-    ANIMATIONS.into_iter().chain(police::ANIMATIONS).chain([
+    ANIMATIONS.into_iter().chain(police::ANIMATIONS).chain(beach::ANIMATIONS).chain([
         (SHADOW, SHADOWS),
         (shutter::KIND, shutter::ANIMATIONS),
         (boss::KIND, boss::ANIMATIONS),
@@ -234,12 +234,15 @@ pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
         (clawed::KIND, clawed::ANIMATIONS),
         (clawed::CLAWS, clawed::ANIMATIONS),
         (clawed::ECHO, clawed::ANIMATIONS),
+        (strongman::KIND, strongman::ANIMATIONS),
+        (strongman::ARMS, strongman::ANIMATIONS),
     ])
 }
 
 /// Whether a kind is one of those that are here.
 pub fn is_thing(kind: u8) -> bool {
     !boss::is_here(kind)
+        && !strongman::is_here(kind)
         && kind != BROKEN
         && kind != shutter::KIND
         && !police::ANIMATIONS.iter().any(|(of, _)| *of == kind)
@@ -296,7 +299,7 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
         SHADOW | SPARK => &[(0, Appear), (1, Lie)],
         ARROW => &[(0, Appear), (1, Show), (2, Shown), (3, Hidden), (4, Rest)],
         kind if is_prize(kind) => &[(0, Appear), (1, Drop), (2, Lie)],
-        _ => &[],
+        kind => beach::own(kind),
     }
 }
 
@@ -355,7 +358,7 @@ impl Enemy {
     }
 
     /// Begins an animation by its place in the table.
-    fn show(&mut self, rules: &Rules, animation: u8) {
+    pub(super) fn show(&mut self, rules: &Rules, animation: u8) {
         (self.animation, self.frame) = (animation, 0);
         if let Some((steps, boxes)) = rules.action(self.look(), animation) {
             (self.steps, self.left_steps) = (*steps, *steps);
@@ -365,7 +368,7 @@ impl Enemy {
         }
     }
 
-    fn advance_all(&mut self) {
+    pub(super) fn advance_all(&mut self) {
         for (place, speed) in self.place.iter_mut().zip(self.speed) {
             *place = place.wrapping_add(speed);
         }
@@ -436,6 +439,9 @@ impl Enemy {
 
     /// What it does in a step. Says whether it is still there.
     pub(super) fn act_as_thing(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        if beach::is_here(self.kind) {
+            return self.act_at_beach(rules, scene);
+        }
         // In some rounds the street has things that would cover them.
         const COVERED: [bool; 8] = [false, true, false, true, true, true, false, false];
         let is_scenery = matches!(self.kind, BARREL | PAPER | LAMP | DRIP | CONE | WIND);
@@ -491,7 +497,7 @@ impl Enemy {
     }
 
     /// The program forgets what is left behind.
-    fn is_left_behind(&self, scene: &Scene) -> bool {
+    pub(super) fn is_left_behind(&self, scene: &Scene) -> bool {
         let x = whole(self.place[X]) as u16;
         let camera = scene.around.camera[0] as u16;
         if scene.around.ground.round == LAST {
@@ -1108,7 +1114,7 @@ impl Enemy {
     }
 
     /// As if whatever touched it had not done it. The bottle breaks.
-    fn forget_toucher(&self, scene: &mut Scene) {
+    pub(super) fn forget_toucher(&self, scene: &mut Scene) {
         match self.toucher {
             Some(Who::Player) => {
                 (scene.player.contact, scene.player.other) = (crate::player::Contact::None, None);
@@ -1125,7 +1131,7 @@ impl Enemy {
     }
 
     /// Leaves what it had inside.
-    fn leave(&mut self, scene: &mut Scene) {
+    pub(super) fn leave(&mut self, scene: &mut Scene) {
         let number = usize::from(core::mem::take(&mut self.drop));
         let Some(kind) = LEFT.get(number).filter(|_| number != 0) else { return };
         let place = free(scene.others, Some(scene.index), PIECES)

@@ -22,6 +22,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use core::ops::Range;
 
 /// Lists of cells to unpack in the video memory: an order for the chip, and an address.
 const PACKED: u32 = 0xA662;
@@ -93,6 +94,16 @@ const SCROLL: usize = 0xBC00;
 /// Sprites that the program puts at most, without the two that hide.
 const MOST: usize = 0x4F - 2;
 
+/// The waves of the third round: the packed cells of all their pictures, which one each moment has, and its colors.
+const WAVES: u32 = 0x6_5976;
+const WAVE_PICTURES: u32 = 0x1_1398;
+const WAVE_COLORS: u32 = 0x1_139E;
+/// The size of a picture in cells, and its first row in the far plane.
+const WAVE_SIZE: [usize; 2] = [32, 6];
+const WAVE_ROW: usize = 23;
+/// The colors of the rain, one after the other.
+const RAIN_COLORS: u32 = 0x70BA;
+
 type Colors = [u16; COLORS];
 
 /// Colors that change with time.
@@ -129,6 +140,8 @@ pub struct Screen {
     enemies: [u8; 3],
     /// Those that there were before the police.
     kept: Colors,
+    /// The cells of the waves, and where those that are seen begin.
+    waves: (Vec<u16>, Option<usize>),
     /// The list and the piece that are being unpacked, and its cells.
     unpacking: Option<((u8, u8), Vec<u8>)>,
     /// Steps until the call to the second player changes, and whether it is seen.
@@ -183,6 +196,15 @@ impl Screen {
         let letters = |(at, count): (u32, usize)| {
             (at..).step_by(8).take(count).map(cover).collect::<Result<Vec<_>, _>>()
         };
+        // They have already gone a step to each side, or up, and stay out of the picture. They still hide others.
+        let mut round_letters = letters(ROUND_LETTERS)?;
+        for [top, _, _, left] in &mut round_letters {
+            match *left {
+                ..0x100 => *left -= 4,
+                0x100..0x140 => *top -= 4,
+                _ => *left += 4,
+            }
+        }
         let mut screen = Self {
             video,
             goal,
@@ -191,11 +213,12 @@ impl Screen {
             cycles: cycles(rom, number)?,
             enemies: [NO_COLORS, NO_COLORS, 0],
             kept: [0; COLORS],
+            waves: (Vec::new(), None),
             unpacking: None,
             calling: (CALL_STEPS, false),
             animations: BTreeMap::new(),
             covers: [cover(COVER)?, cover(COVER + 8)?],
-            letters: [letters(ROUND_LETTERS)?, letters(TIME_LETTERS)?],
+            letters: [round_letters, letters(TIME_LETTERS)?],
         };
         for (place, data) in &round.cells {
             screen.put(*place, data);
@@ -241,6 +264,7 @@ impl Screen {
             cycles: Vec::new(),
             enemies: [NO_COLORS; 3],
             kept: [0; COLORS],
+            waves: (Vec::new(), None),
             unpacking: None,
             calling: (0, false),
             animations: BTreeMap::new(),
@@ -457,7 +481,12 @@ impl Screen {
 
     /// The police come, and the car will have other colors.
     pub fn keep_colors(&mut self) {
+        /// The sand, which the rain changes. The program keeps it as it is after the rain.
+        const SAND: (usize, u16) = (45, 0x668);
         self.kept = self.video.colors;
+        if self.round == crate::stage::BEACH {
+            self.kept[SAND.0] = SAND.1;
+        }
     }
 
     /// Changes the colors in the scene of the police.
@@ -469,6 +498,23 @@ impl Screen {
                 Ok(())
             }
         }
+    }
+
+    /// The next picture of the waves, with its colors.
+    pub(crate) fn roll(&mut self, rom: &Rom, moment: u8) -> Result<(), DataError> {
+        let (cells, seen) = &mut self.waves;
+        if cells.is_empty() {
+            *cells = pack::cells(rom, WAVES)?;
+        }
+        let address = WAVE_PICTURES + u32::from(moment);
+        let picture = rom.u8(address).ok_or(DataError { address })?;
+        *seen = Some(usize::from(picture) * WAVE_SIZE[0] * WAVE_SIZE[1]);
+        palette::load(rom, WAVE_COLORS + 8 * u32::from(moment), &mut self.video.colors)
+    }
+
+    /// Changes the color of the rain.
+    pub(crate) fn shade_rain(&mut self, rom: &Rom, shade: u8) -> Result<(), DataError> {
+        palette::load(rom, RAIN_COLORS + 2 * u32::from(shade), &mut self.video.colors)
     }
 
     /// The colors that change with time.
@@ -500,28 +546,49 @@ impl Screen {
         }
     }
 
-    /// Puts the planes where the camera is.
+    /// Puts the planes where the camera is. What is far goes at a half or a quarter of its speed.
     pub fn move_planes(&mut self, camera: &Camera) {
         let [x, y] = camera.pixels();
-        let far = if self.round == 0 { x } else { x >> 2 };
-        let start = self.planes[1].start[1] as i16;
-        for (number, [x, y]) in [[x, y], [far, start]].into_iter().enumerate() {
+        let bands = match self.round {
+            0 => [&[(0, 0)][..], &[(0, 0)]],
+            2 => [&[(0, 1), (96, 0)][..], &[(0, 2), (96, 1), (144, 0)]],
+            _ => [&[(0, 0)][..], &[(0, 2)]],
+        };
+        // Where the far plane has the ground too, both of them shake.
+        let shakes = if self.round == crate::stage::BEACH { y } else { 0 };
+        let start = self.planes[1].start[1] as i16 + shakes;
+        for (number, (bands, y)) in bands.into_iter().zip([y, start]).enumerate() {
             self.video.columns[number] = y as u16;
-            for line in 0..HEIGHT {
-                self.put_word(SCROLL + 4 * line + 2 * number, x.wrapping_neg() as u16);
-            }
-            let plane = &self.planes[number];
-            for row in 0..=HEIGHT / 8 {
-                for column in 0..=WIDTH / 8 {
-                    let across = usize::from(x.max(0) as u16) / 8 + column;
-                    let down = usize::from(y.max(0) as u16) / 8 + row;
-                    let cell = plane.cell(across, down).unwrap_or(0);
-                    let at = PLANES[number] + 2 * (down % 32 * 64 + across % 64);
-                    self.video.memory[at..at + 2].copy_from_slice(&cell.to_be_bytes());
-                }
+            for (i, (from, shift)) in bands.iter().enumerate() {
+                let line = |row: usize| row.saturating_add_signed(-isize::from(shakes));
+                let end = bands.get(i + 1).map_or(HEIGHT, |(next, _)| line(*next));
+                self.move_band(number, line(*from)..end, x >> shift, y);
             }
         }
         debug_assert_eq!(BLOCK, 2);
+    }
+
+    /// Puts some lines of a plane where they are seen.
+    fn move_band(&mut self, number: usize, lines: Range<usize>, x: i16, y: i16) {
+        for line in lines.clone() {
+            self.put_word(SCROLL + 4 * line + 2 * number, x.wrapping_neg() as u16);
+        }
+        let plane = &self.planes[number];
+        let [left, top] = [x, y].map(|at| usize::from(at.max(0) as u16));
+        for down in (top + lines.start) / 8..=(top + lines.end - 1) / 8 {
+            for across in left / 8..=left / 8 + WIDTH / 8 {
+                let mut cell = plane.cell(across, down).unwrap_or(0);
+                if let (1, (cells, Some(from))) = (number, &self.waves)
+                    && let Some(row) = (down % 32).checked_sub(WAVE_ROW)
+                    && row < WAVE_SIZE[1]
+                {
+                    let place = from + row * WAVE_SIZE[0] + across % WAVE_SIZE[0];
+                    cell = cells.get(place).copied().unwrap_or(cell);
+                }
+                let at = PLANES[number] + 2 * (down % 32 * 64 + across % 64);
+                self.video.memory[at..at + 2].copy_from_slice(&cell.to_be_bytes());
+            }
+        }
     }
 
     /// Writes the points, the energy, the lives, the calls and the time.

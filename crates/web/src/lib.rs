@@ -12,7 +12,7 @@ use port_sor_core::{
 pub mod exports;
 
 /// The rounds that can be played.
-pub const ROUNDS: u16 = 2;
+pub const ROUNDS: u16 = 3;
 
 /// Everything that the page sees.
 #[derive(Default)]
@@ -191,7 +191,7 @@ mod tests {
                 .is_some_and(|game| matches!(game.moment, Moment::Counting(_)))
             {
                 pictures += 1;
-                let held = if pictures > 200 && round == 2 { button::B } else { 0 };
+                let held = if pictures > 200 && round != 1 { button::B } else { 0 };
                 let stays = player.step(held);
                 assert_eq!(stays, u8::from(player.game.is_some()));
             }

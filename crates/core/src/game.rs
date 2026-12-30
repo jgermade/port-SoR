@@ -7,7 +7,7 @@ use crate::{
     camera::{Camera, Stops},
     count::Count,
     enemy::{
-        self, Doing, Enemy, boss,
+        self, Doing, Enemy,
         thing::{kind::ARROW, show_sign},
     },
     ground::Ground,
@@ -280,6 +280,12 @@ impl Game {
                     return Ok(());
                 }
                 self.objects(false, &obstacles)?;
+                if let Some(shade) = self.world.stage.shade.take() {
+                    self.screen.shade_rain(&self.rom, shade)?;
+                }
+                if self.world.stage.roll(self.ground.round) {
+                    self.screen.roll(&self.rom, self.world.stage.wave)?;
+                }
                 self.unpack()?;
                 if let Some(police) = &mut self.world.police
                     && let Some(colors) = police.colors.take()
@@ -385,14 +391,14 @@ impl Game {
     /// Finds the one of the end of the round, and its energy.
     fn watch_boss(&mut self) {
         let is_boss = |other: &Option<Enemy>| {
-            other.is_some_and(|enemy| boss::is_boss(enemy.kind) && enemy.doing != Doing::Arrive)
+            other.is_some_and(|enemy| enemy::ends_round(enemy.kind) && enemy.doing != Doing::Arrive)
         };
         let others = &self.world.others;
         if self.world.stage.flags & flag::LAST != 0
             && let Some(slot) =
                 self.boss.map(|(slot, _)| slot).or_else(|| others.iter().position(is_boss))
         {
-            let left = others[slot].filter(|enemy| boss::is_boss(enemy.kind));
+            let left = others[slot].filter(|enemy| enemy::ends_round(enemy.kind));
             self.boss = Some((slot, left.map_or(0, |enemy| enemy.energy)));
         }
     }

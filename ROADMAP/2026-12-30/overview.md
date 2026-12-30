@@ -121,7 +121,8 @@ Sending it to a device goes with the playable round.)*
 ### 5. Complete game
 
 - [x] Round 2: its scenery, the enemy with axes (kind `$27`) and its boss (kind `$55`), for one player.
-- [ ] Rounds 3 to 8, with their bosses.
+- [x] Round 3: its scenery, the three that come together (kind `$2A`) and its boss (kind `$30`), for one player.
+- [ ] Rounds 4 to 8, with their bosses.
 - [ ] Two players.
 - [ ] The other screens and both endings.
 

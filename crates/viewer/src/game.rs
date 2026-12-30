@@ -30,6 +30,7 @@ const LEVEL: usize = 0xFFC6;
 const LIVES: usize = 0xFF20;
 /// Extra lives that the points have given.
 const EXTRA: usize = 0xFF26;
+const WAVE: usize = 0xFB1B;
 const CAMERA: [usize; 2] = [0xE002, 0xE00E];
 const TIME: [usize; 2] = [0xFB01, 0xFB59];
 /// Where the buttons of this step are.
@@ -109,6 +110,9 @@ fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<
     tell("the picture".into(), format!("{:?}", game.camera.pixels()), format!("{camera:?}"));
     let time = (ram[TIME[0]], ram[TIME[1]]);
     tell("the time".into(), format!("{:x?}", game.time), format!("{time:x?}"));
+    if game.round() == 2 {
+        tell("the waves".into(), game.world.stage.wave.to_string(), ram[WAVE].to_string());
+    }
     if let Ok(player) = read(ram) {
         tell("the player".into(), format!("{:x?}", game.world.player), format!("{player:x?}"));
     }

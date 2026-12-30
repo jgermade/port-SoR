@@ -408,9 +408,15 @@ pub fn backgrounds(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             }
             colors.insert(i);
         }
+        // After the cells of the round comes what was left in memory, and other things may have taken its place since.
+        let words = round.planes.iter().flat_map(|plane| plane.blocks.iter().flatten());
+        let used: BTreeSet<_> = words.map(|word| usize::from(word & 0x7FF)).collect();
         for (place, data) in &round.cells {
             for (i, cell) in data.chunks(32).enumerate() {
                 let at = place + 32 * i;
+                if !used.contains(&(at / 32)) {
+                    continue;
+                }
                 if ours.memory[at..at + cell.len()] != *cell {
                     cells.insert(at / 32);
                 }

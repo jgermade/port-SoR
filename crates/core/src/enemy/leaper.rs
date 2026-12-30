@@ -13,10 +13,13 @@ use crate::{
 /// The animations that only this kind has.
 const PUNCHING: u8 = 0x14;
 const KICKING: u8 = 0x18;
-const LEAPING: u8 = 0x1C;
+pub(super) const LEAPING: u8 = 0x1C;
 const TURNING: u8 = 0x20;
 /// The box from which it tries to hit.
 const TRIES: u8 = 6;
+
+/// The bit of [`Enemy::done`] for a kick after which it follows the player.
+pub(super) const THEN_FOLLOWS: u8 = 7;
 
 /// Bits of its behavior: whether it gets up in the air, and how it comes in.
 const FLIPS: u8 = 1 << 4;
@@ -312,7 +315,7 @@ impl Enemy {
         self.fly_ahead(scene.around);
         if self.fall(scene) {
             scene.orders.ask(noise::LAND);
-            self.go(Doing::Decide);
+            self.go(if self.has_done(THEN_FOLLOWS) { Doing::Follow } else { Doing::Decide });
         }
     }
 

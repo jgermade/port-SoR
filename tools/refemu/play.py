@@ -53,6 +53,8 @@ ASK = 0x1069E  # The routine that puts something there.
 CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
 LIVES, CALLS = 0xFF20, 0xFF21
+# The enemies, and those of the end of a round.
+FIGHTERS = {*range(0x20, 0x2B), 0x30, *range(0x55, 0x5D)}
 # The scene that counts the points of a round, and what comes before it.
 COUNTING = 0x18, 0x1A
 DONE = 0xFA00  # 1 when a step has ended.
@@ -215,7 +217,7 @@ def main():
             x, depth = word(PLAYER + 0x10), word(PLAYER + 0x14)
             enemies = [(abs(word(at + 0x10) - x) + 2 * abs(word(at + 0x14) - depth), at)
                        for at in range(ENEMIES, ENEMIES + COUNT * SIZE, SIZE)
-                       if ram[at + 1] & 1 == 0 and (ram[at] in range(0x20, 0x2B) or ram[at] in range(0x55, 0x5D))]
+                       if ram[at + 1] & 1 == 0 and ram[at] in FIGHTERS]
             if not enemies or dice.random() < 0.1:
                 return dice.choice([{"right"}, {"right"}, {"right", "up"}, {"right", "down"}, {"c", "right"}])
             _, at = min(enemies)

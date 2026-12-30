@@ -8,7 +8,7 @@ use crate::{
     boxes::{BoxNumber, Owner, Volume},
     cast,
     enemy::{
-        Doing, Enemy, Who, boss, struck,
+        self, Doing, Enemy, Who, boss, strongman, struck,
         thing::{self, kind, order},
     },
     ground::{Floor, Ground},
@@ -46,10 +46,11 @@ const OVER: u32 = 0x4C3E;
 /// The same, over the one of the end of the first round.
 const OVER_BOSS: u32 = 0x4B6E;
 const OVER_CLAWED: u32 = 0x4BAA;
+const OVER_STRONGMAN: u32 = 0x4BE6;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
-const STATES: u8 = 0x84;
+const STATES: u8 = 0x8E;
 /// All places of animations are below.
 const PLACES: u8 = 0xA0;
 /// The most energy that a player has.
@@ -211,10 +212,12 @@ pub enum State {
     VaultBack = 0x80,
     /// An enemy throws them.
     Thrown = 0x82,
+    /// Lifted by the enemy of the end of the third round.
+    Tossed = 0x8C,
 }
 
 impl State {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 60] = [
         Self::Stand,
         Self::Idle,
         Self::Walk,
@@ -274,6 +277,7 @@ impl State {
         Self::ThrowBack,
         Self::VaultBack,
         Self::Thrown,
+        Self::Tossed,
     ];
 
     /// The state with a value of the program, and whether it faces left.
@@ -409,7 +413,7 @@ pub struct Rules {
     edges: Vec<u8>,
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
-    over_boss: [[[[i8; 2]; FRAMES]; 2]; 2],
+    over_boss: [[[[i8; 2]; FRAMES]; 2]; 3],
     /// The same, from the enemy that throws the player.
     thrown: [[i8; 2]; FRAMES],
     /// Along and across, for each state.
@@ -488,6 +492,7 @@ impl Rules {
             over_boss: [
                 [over(OVER_CLAWED, 6)?, over(OVER_CLAWED, 24)?],
                 [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
+                [over(OVER_STRONGMAN, 6)?, over(OVER_STRONGMAN, 24)?],
             ],
             thrown: over(OVER, 14)?,
             speeds: (0..u32::from(STATES) / 2)
@@ -590,6 +595,8 @@ pub struct Fighter {
     pub bounces: u8,
     /// Energy that they lose when they hit the floor, after an enemy has thrown them.
     pub owed: Option<u8>,
+    /// Who lifts them has let them go.
+    pub let_go: bool,
     /// They were thrown, and still can come down on their feet: with up and C.
     pub can_land: bool,
     /// They will come down on their feet.
@@ -721,6 +728,7 @@ impl Fighter {
             bounces: 0,
             owed: None,
             can_land: false,
+            let_go: false,
             on_feet: false,
             chance: None,
             thrown_steps: 0,
@@ -911,6 +919,7 @@ impl Fighter {
             (self.chance, self.thrown_steps) = (None, 0);
             (self.knee, self.knees, self.passing_back) = (State::Knee3, false, false);
             (self.bounces, self.down_steps, self.can_land, self.on_feet) = (0, 0, false, false);
+            self.let_go = false;
         }
     }
 
@@ -1238,6 +1247,7 @@ impl Fighter {
                 }
             }
             State::Thrown => self.be_thrown(rules, others),
+            State::Tossed => self.be_tossed(rules, others),
         }
     }
 
@@ -1521,6 +1531,7 @@ impl Fighter {
                 self.thrown_steps = 5;
                 self.change(rules, State::Thrown);
             }
+            0xB => self.change(rules, State::Tossed),
             _ => self.wait_free(rules, others),
         }
     }
@@ -1543,6 +1554,7 @@ impl Fighter {
         match self.message {
             2 => return self.be_caught(rules, State::Caught, others),
             5 => return self.be_free(rules),
+            0xB => return self.change(rules, State::Tossed),
             _ => {}
         }
         if let Some(steps) = self.chance {
@@ -1567,8 +1579,8 @@ impl Fighter {
         self.wait_free(rules, others);
     }
 
-    /// An enemy throws them over it.
-    fn be_thrown(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+    /// What they lose when they reach the floor is known from now on.
+    fn owe(&mut self, others: &[Option<Enemy>]) {
         if self.owed.unwrap_or(0) == 0 {
             // The program clears more than it needs to.
             (self.safe, self.passed) = (None, false);
@@ -1577,6 +1589,26 @@ impl Fighter {
             let enemy = self.held.and_then(|held| others[usize::from(held)].as_ref());
             self.owed = enemy.map(|enemy| enemy.strength).filter(|strength| *strength != 0);
         }
+    }
+
+    /// An enemy lifts them, and says when they fall.
+    fn be_tossed(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+        self.owe(others);
+        if self.message == 5 {
+            return self.rest(rules, State::Stand);
+        }
+        if core::mem::take(&mut self.let_go) {
+            self.hurt = true;
+            self.change(rules, State::Knocked);
+            (self.held, self.bounces, self.can_land) = (None, 0, true);
+            self.speed[HEIGHT] = -5 * ONE;
+            self.speed[X] = if self.animation & 2 != 0 { -0x3_8000 } else { 0x3_8000 };
+        }
+    }
+
+    /// An enemy throws them over it.
+    fn be_thrown(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+        self.owe(others);
         self.thrown_steps = self.thrown_steps.wrapping_sub(1);
         if self.thrown_steps != 0 {
             return;
@@ -1647,8 +1679,13 @@ impl Fighter {
             return;
         };
         let path = match (self.animation & !3, self.passing_back) {
-            (OVER_ENEMY, back) if boss::is_boss(enemy.kind) => {
-                &rules.over_boss[usize::from(enemy.kind == boss::KIND)][usize::from(back)]
+            (OVER_ENEMY, back) if enemy::ends_round(enemy.kind) => {
+                let list = match enemy.kind {
+                    strongman::KIND => 2,
+                    boss::KIND => 1,
+                    _ => 0,
+                };
+                &rules.over_boss[list][usize::from(back)]
             }
             (OVER_ENEMY, back) => &rules.over[usize::from(back)],
             (THROWN, _) => &rules.thrown,
@@ -1863,7 +1900,12 @@ impl Fighter {
                 self.try_to_land(pad);
                 let falls = !matches!(
                     self.state,
-                    State::Fall | State::Die | State::Vault | State::VaultBack | State::Thrown
+                    State::Fall
+                        | State::Die
+                        | State::Vault
+                        | State::VaultBack
+                        | State::Thrown
+                        | State::Tossed
                 );
                 if falls && self.speed[HEIGHT] == 0 {
                     if let Some(enemy) =
@@ -1994,7 +2036,7 @@ pub(crate) mod tests {
             ends: vec![0x11; codes / 2],
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
-            over_boss: [[[[30, -20]; FRAMES]; 2]; 2],
+            over_boss: [[[[30, -20]; FRAMES]; 2]; 3],
             thrown: [[0; 2]; FRAMES],
             // The first hit has it 30 pixels ahead and 50 up.
             sparks: core::array::from_fn(|place| (place == 4).then_some([[30, -50]; 3])),
@@ -2061,6 +2103,7 @@ pub(crate) mod tests {
             bounces: 0,
             owed: None,
             can_land: false,
+            let_go: false,
             on_feet: false,
             chance: None,
             thrown_steps: 0,

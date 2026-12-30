@@ -41,6 +41,8 @@ pub mod noise {
     pub const CONE: u8 = 0xC1;
     /// Points, or another call to the police.
     pub const PRIZE: u8 = 0xC7;
+    /// Tyres that are hit, and that touch the floor.
+    pub const TYRE: u8 = 0xC4;
     /// A shutter goes up.
     pub const SHUTTER: u8 = 0xCA;
     /// The arrow that says that the street goes on.
