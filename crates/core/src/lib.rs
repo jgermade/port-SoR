@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod boxes;
+pub mod camera;
 pub mod cast;
 pub mod checksum;
 pub mod enemy;
@@ -20,6 +21,7 @@ pub mod rom;
 pub mod round;
 pub mod sound;
 pub mod sprite;
+pub mod stage;
 pub mod video;
 pub mod world;
 pub mod zip;

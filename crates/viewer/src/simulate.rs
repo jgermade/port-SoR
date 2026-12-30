@@ -1,12 +1,16 @@
 //! Plays what a recording of the original has, and compares every step. See `tools/compare_play.sh`.
 
-use crate::compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, word};
+use crate::{
+    compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, word},
+    progress::Progress,
+};
 use port_sor_core::{
     enemy::{self, Doing, Enemy, Who, kind, thing},
     ground::Ground,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
     police::{self, Police},
     rom::Rom,
+    stage::Phase,
     world::{OBJECTS, World},
 };
 use std::{
@@ -20,12 +24,19 @@ use std::{
 /// The value of [`DONE`] when the players have acted, but not the other objects.
 const PLAYERS_DONE: u8 = 2;
 const COUNT: usize = 0xFB08;
+/// What one of those that we do not have throws. It is not one of the enemies of the round.
+const THROWN_KIND: u8 = 0x28;
+/// The places where the round puts what it brings.
+const ENEMIES: usize = 32;
 const CAMERA: [usize; 2] = [0xE002, 0xE00E];
 /// What the program of the round waits for. When it goes from one value to the other, the picture stops, and the enemies
 /// that are behind come back.
 const SCRIPT: usize = 0xFB14;
 const STOPS: [u16; 2] = [2, 4];
 /// The level, from 0.
+const FADE_IN: usize = 0xFA1F;
+/// The picture of the others moves up, or to the left.
+const ROUNDS_LIKE_THE_FIRST: u16 = 6;
 const LEVEL: usize = 0xFFC6;
 const THROWN: usize = 0xFB24;
 const RANDOM: usize = 0xFF40;
@@ -146,10 +157,11 @@ fn read_police(ram: &[u8]) -> Option<Police> {
 }
 
 /// An object that is not a player. The ones that we do not play are foreign.
-fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
+pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let object = &ram[OTHERS + index * 0x80..][..0x80];
     let pair = |at: usize| [word(object, at), word(object, at + 2)];
     let thing = thing::is_thing(object[0]);
+    let enemy = (0x20..0x2B).contains(&object[0]) && object[0] != police::KIND;
     let only = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| match word(object, at) {
         0 => None,
@@ -207,26 +219,10 @@ fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         solid: object[0x3A] & 1 != 0,
         puffs: only(object[0] == thing::kind::PEPPER, 0x59),
         points: only(!thing, 0x39),
+        color: only(enemy, 0x49),
+        distances: only(enemy, 0x41),
+        attributes: if enemy || object[0] == enemy::shutter::KIND { word(object, 0x0E) } else { 0 },
     })
-}
-
-/// The place of the shutter that has this enemy behind.
-fn shutter(ram: &[u8], enemy: usize) -> Option<usize> {
-    const KIND: u8 = 0x54;
-    (0..OBJECTS).find(|index| {
-        let object = &ram[OTHERS + index * 0x80..][..0x80];
-        object[0] == KIND && slot(word(object, 0x3E)) == Some(enemy as Slot)
-    })
-}
-
-/// A shutter shows who is behind it, and lets it go when the player comes. That object is not ours.
-fn open(enemy: &mut Option<Enemy>, ram: &[u8], index: usize) {
-    if let (Some(ours), Some(now)) = (enemy, read_other(ram, index))
-        && [ours.doing, now.doing] == [Doing::BreakIn; 2]
-    {
-        ours.visible = now.visible;
-        ours.done |= now.done & 1 << 2;
-    }
 }
 
 /// Whether an object that we do not have breaks in this step: it goes away, or begins to do something else.
@@ -329,6 +325,9 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
     let mut called = false;
     let mut last = None;
     let (mut player, mut enemies) = (Tally::default(), Tally::default());
+    let mut progress: Option<Progress> = None;
+    let mut fades = None;
+    let mut wrong = 0;
     // The record before was a part of a step.
     let mut used = None;
     loop {
@@ -341,9 +340,35 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         }
         if ram[MODE] != PLAYING {
             (world, last) = (None, None);
+            if let Some(progress) = progress.take() {
+                progress.print();
+                wrong += progress.wrong;
+            }
             continue;
         }
+        let round = word(&ram, ROUND);
+        if known.as_ref().is_none_or(|known| known.ground.round != round) {
+            known = Some(Known {
+                players: Rules::read(rom, ram[PLAYER + 0x50])?,
+                enemies: enemy::Rules::read(rom)?,
+                ground: Ground::read(rom, round)?,
+            });
+        }
         let count = word(&ram, COUNT);
+        if let Some(known) = &known
+            && ram[FADE_IN] != 0
+            && ram[DONE] == 1
+            && fades != Some(count)
+        {
+            fades = Some(count);
+            match &mut progress {
+                Some(progress) => progress.fade(&ram, &known.ground),
+                None if round < ROUNDS_LIKE_THE_FIRST => {
+                    progress = Progress::new(rom, &ram, &known.ground)?;
+                }
+                None => {}
+            }
+        }
         let camera = CAMERA.map(|at| word(&ram, at) as i16);
         let around = |ground, obstacles, now: &[u8]| Around {
             ground,
@@ -358,15 +383,17 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
         // Each step waits twice for the picture: when the players have acted, and when the other objects have.
         if ram[DONE] == PLAYERS_DONE && last != Some((count, PLAYERS_DONE)) {
             let follows = last == Some((count.wrapping_sub(1), 1));
+            // Sometimes the second part ends just when the picture does, and is not recorded.
+            let half = last == Some((count.wrapping_sub(1), PLAYERS_DONE));
             last = Some((count, PLAYERS_DONE));
             let object = &ram[PLAYER..PLAYER + 0x80];
-            let round = word(&ram, ROUND);
-            if known.as_ref().is_none_or(|known| known.ground.round != round) {
-                known = Some(Known {
-                    players: Rules::read(rom, object[0x50])?,
-                    enemies: enemy::Rules::read(rom)?,
-                    ground: Ground::read(rom, round)?,
-                });
+            if let Some(progress) = &mut progress {
+                if half {
+                    progress.pass(&ram);
+                    progress.stage.loader.unpack();
+                } else {
+                    progress.first(&before, &ram, count);
+                }
             }
             let Some(Known { players, ground, .. }) = &known else { continue };
             let theirs = read(&ram);
@@ -407,14 +434,12 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             let acted = read(&before);
             let Ok(theirs) = read(&ram).and_then(|theirs| acted.map(|_| theirs)) else {
                 (world, playing) = (None, false);
+                if let Some(progress) = &mut progress {
+                    progress.pass(&ram);
+                }
                 continue;
             };
-            let ours = world.get_or_insert(World {
-                player: theirs,
-                others: [None; OBJECTS],
-                thrown: [None; 5],
-                random: 0,
-            });
+            let ours = world.get_or_insert(World::new(theirs));
             if let Ok(acted) = acted {
                 ours.player = acted
             }
@@ -456,23 +481,33 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     *other = now;
                 }
             }
+            ours.stage = match &progress {
+                Some(progress) => progress.stage.clone(),
+                None => Progress::stage_of(&before),
+            };
             let obstacles = obstacles(&before);
             let around = around(ground, &obstacles, &before);
             let acting: Vec<bool> = ours.others.iter().map(is_ours).collect();
             let foreigners: Vec<bool> =
                 ours.others.iter().map(|other| other.is_some() && !is_ours(other)).collect();
-            // It goes away when it opens.
-            let behind = |index| shutter(&before, index).or_else(|| shutter(&ram, index));
             for (index, foreigner) in foreigners.iter().enumerate() {
                 // Those that have just been made act in this same step.
                 if is_ours(&ours.others[index]) {
-                    if behind(index).is_some_and(|shutter| shutter < index) {
-                        open(&mut ours.others[index], &ram, index);
-                    }
                     ours.act(index, players, rules, &around);
                 } else {
                     let boxes = ours.others[index].map(|other| other.boxes);
-                    let now = read_other(&ram, index);
+                    let mut now = read_other(&ram, index);
+                    // Those that we do not have count for the round too.
+                    if *foreigner
+                        && let Some(lost) = read_other(&before, index)
+                        && (0x20..0x2B).contains(&lost.kind)
+                        && lost.kind != THROWN_KIND
+                        && now.is_none_or(|now| now.kind != lost.kind)
+                    {
+                        ours.lose(rules, round, &lost);
+                        // The round may have put another one there.
+                        now = None;
+                    }
                     if *foreigner && now.is_some() {
                         ours.cast_shadow(index);
                     }
@@ -483,6 +518,13 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                             doing: Doing::Foreign,
                             ..other
                         });
+                    // One that has just been made acts too, if it is after the one that made it.
+                    if !*foreigner
+                        && let Some(new) = &mut ours.others[index]
+                        && std::mem::take(&mut new.shadow)
+                    {
+                        ours.cast_shadow(index);
+                    }
                     // It may have touched the player.
                     if theirs.other == Some(index as Slot) {
                         let player = &mut ours.player;
@@ -495,11 +537,6 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             }
             // They are drawn after the police goes.
             ours.draw(rules, &Around { police: read_police(&ram), ..around });
-            for (index, other) in ours.others.iter_mut().enumerate() {
-                if behind(index).is_some_and(|shutter| shutter > index) {
-                    open(other, &ram, index);
-                }
-            }
             // The objects that are not ours choose too, and then ours find other random numbers.
             let theirs_random = long(&ram, RANDOM) as u32;
             let mut later = ours.random;
@@ -509,23 +546,57 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     enemy::random(&mut later);
                     later == theirs_random
                 });
-            if [&before, &ram].map(|ram| word(ram, SCRIPT)) == STOPS {
+            // The round puts these ones, and not another object.
+            let mut put = [false; OBJECTS];
+            if progress.is_some() && ours.stage.phase == Phase::Next {
+                for index in 0..ENEMIES {
+                    put[index] =
+                        ours.others[index].is_some() && !foreigners[index] && !acting[index];
+                    if put[index] {
+                        ours.others[index] = None;
+                    }
+                }
+            }
+            let stops = match &mut progress {
+                Some(progress) => {
+                    progress.stage = ours.stage.clone();
+                    progress.second(&ram, count, &mut ours.others, ground)
+                }
+                None => [&before, &ram].map(|ram| word(ram, SCRIPT)) == STOPS,
+            };
+            if stops {
                 ours.come_back(&around);
             }
             // Those of the original make others too.
             let made = |index: &usize| {
                 let new = [ours.others[*index], read_other(&ram, *index)];
-                !foreigners.contains(&true) && new.iter().any(is_ours)
+                let comes = progress.is_some()
+                    && new.iter().flatten().any(|new| new.doing == Doing::Arrive);
+                (!foreigners.contains(&true) || comes) && new.iter().any(is_ours)
             };
             let compared: Vec<usize> =
-                (0..OBJECTS).filter(|index| acting[*index] || made(index)).collect();
+                (0..OBJECTS).filter(|index| acting[*index] || put[*index] || made(index)).collect();
             for index in compared {
                 let now = read_other(&ram, index);
                 let was = read_other(&before, index).map_or(Doing::Foreign, |enemy| enemy.doing);
                 let what = format!("enemy {index}, step {count}: {was:?} foreign {foreign}");
+                if let (None, Some(ours), Some(now)) =
+                    (&progress, &mut ours.others[index], read_other(&ram, index))
+                    && was == Doing::Arrive
+                {
+                    // The program does not find the cells of an enemy that is not in its lists.
+                    ours.attributes = now.attributes;
+                }
+                // What something leaves is not read for the things that we do not have.
+                if let (Some(ours), Some(now)) = (&mut ours.others[index], &now)
+                    && now.doing == Doing::Foreign
+                {
+                    ours.drop = now.drop;
+                }
                 // Another object may have taken its place.
-                let now =
-                    now.filter(|now| ours.others[index].is_some() || now.doing != Doing::Foreign);
+                let now = now.filter(|now| {
+                    ours.others[index].is_some() || now.doing != Doing::Foreign || put[index]
+                });
                 if others_chose && ours.others[index] != now {
                     enemies.wait("another object chose first");
                 } else if ours.others[index] != now && was == Doing::Fly && breaks(&before, &ram) {
@@ -551,6 +622,10 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
     }
     player.print("the player");
     enemies.print("the enemies");
-    let wrong = player.wrong + enemies.wrong;
+    if let Some(progress) = progress {
+        progress.print();
+        wrong += progress.wrong;
+    }
+    wrong += player.wrong + enemies.wrong;
     if player.steps > 0 && wrong == 0 { Ok(()) } else { Err("it is not the same".into()) }
 }

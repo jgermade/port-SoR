@@ -5,12 +5,12 @@
 //! [`Enemy::second_timer`] is what its holder says, see [`order`].
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, set_whole, whole,
+    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, set_whole, shutter, whole,
 };
 use crate::{
     DataError,
     ground::Floor,
-    player::{ENERGY, Fighter, Slot},
+    player::{ENERGY, Fighter, Slot, one_more},
     rom::Rom,
 };
 use core::ops::Range;
@@ -180,12 +180,12 @@ impl Things {
 
 /// The animations of the shadows go with the others.
 pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
-    ANIMATIONS.into_iter().chain([(SHADOW, SHADOWS)])
+    ANIMATIONS.into_iter().chain([(SHADOW, SHADOWS), (shutter::KIND, shutter::ANIMATIONS)])
 }
 
 /// Whether a kind is one of those that are here.
 pub fn is_thing(kind: u8) -> bool {
-    kind != BROKEN && tables().any(|(of, _)| of == kind)
+    kind != BROKEN && kind != shutter::KIND && tables().any(|(of, _)| of == kind)
 }
 
 /// Whether a kind is something that is taken to use it.
@@ -693,8 +693,8 @@ impl Enemy {
         match self.kind {
             BEEF => player.energy = ENERGY,
             APPLE => player.energy = (player.energy + SOME).min(ENERGY),
-            LIFE => player.lives = player.lives.wrapping_add(1),
-            CALL => player.calls = player.calls.wrapping_add(1),
+            LIFE => player.lives = one_more(player.lives),
+            CALL => player.calls = one_more(player.calls),
             GOLD => rules.things.reward(POINTS_OF_GOLD, player),
             _ => rules.things.reward(POINTS_OF_MONEY, player),
         }
@@ -872,7 +872,7 @@ pub(super) mod tests {
             self, Around, ONE, Pad, State, button,
             tests::{around, fighter},
         },
-        world::{OBJECTS, World},
+        world::World,
     };
 
     pub const NOTHING: Pad = Pad { held: 0, pressed: 0 };
@@ -892,7 +892,8 @@ pub(super) mod tests {
         pub fn new() -> Self {
             let mut player = fighter();
             player.place[X] = 200 * ONE;
-            let world = World { player, others: [None; OBJECTS], thrown: [None; 5], random: 1 };
+            let mut world = World::new(player);
+            world.random = 1;
             let mut rules = enemy::tests::rules();
             let mut hands = [[10, -40, 0]; FRAMES];
             hands[1][2] = 1;

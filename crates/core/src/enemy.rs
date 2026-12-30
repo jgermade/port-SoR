@@ -6,6 +6,7 @@
 mod armed;
 mod holder;
 mod leaper;
+pub mod shutter;
 pub mod thing;
 mod thrower;
 mod whipper;
@@ -18,6 +19,7 @@ use crate::{
     police,
     rom::Rom,
     sprite::Animation,
+    stage::{Looks, Stage},
 };
 use alloc::vec::Vec;
 
@@ -42,6 +44,14 @@ pub mod kind {
 const ANIMATIONS: u32 = 0x2_7032;
 const FIRST_KIND: u8 = 0x20;
 const LAST_KIND: u8 = 0x26;
+/// By kind and color: the energy, and how much it hurts.
+const ENERGIES: u32 = 0x2_6FCE;
+/// By kind and color: the points that it gives.
+const POINTS: u32 = 0x2_7010;
+/// Where they stop from the player.
+const DISTANCES: u32 = 0x9484;
+/// The kinds that these tables have.
+const ALL_KINDS: usize = 11;
 /// How much each direction advances across and along, in 1/65536.
 const DIRECTIONS: u32 = 0x2_705E;
 /// The state that an enemy decides, by behavior. Some kinds have such a table.
@@ -91,6 +101,8 @@ pub enum Who {
 /// What an enemy is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doing {
+    /// Waiting to be in the picture.
+    Arrive,
     /// Choosing what to do. Some kinds go to the player meanwhile.
     Decide,
     /// Hit.
@@ -173,6 +185,14 @@ pub enum Doing {
     Reel,
     /// Begging on the floor.
     Beg,
+    /// A piece of a shutter that has just been put there.
+    Shut,
+    /// A piece of a shutter that goes up when the first one says it.
+    RollUp,
+    /// The first one of a shutter, waiting for the player.
+    LookOut,
+    /// What is left of a shutter.
+    Open,
     /// Behind a shutter, until the player comes.
     BreakIn,
     /// Going near the player with a weapon.
@@ -213,7 +233,8 @@ pub enum Doing {
 
 impl Doing {
     /// The values that all the kinds share.
-    const SHARED: [(u8, Self); 7] = [
+    const SHARED: [(u8, Self); 8] = [
+        (0, Self::Arrive),
         (1, Self::Decide),
         (2, Self::Hurt),
         (3, Self::Down),
@@ -289,6 +310,7 @@ impl Doing {
                 (0xB, Self::Reel),
                 (0xC, Self::Beg),
             ],
+            shutter::KIND => shutter::DOINGS,
             kind => thing::own(kind),
         }
     }
@@ -296,11 +318,12 @@ impl Doing {
     /// What a value of the program is for a kind of enemy. All is foreign for the kinds that are not here.
     pub fn from_code(kind: u8, code: u8) -> Self {
         let own = Self::own(kind);
-        let mut all = own.iter().chain(if own.is_empty() || thing::is_thing(kind) {
-            &[][..]
-        } else {
-            &Self::SHARED
-        });
+        let mut all =
+            own.iter().chain(if own.is_empty() || !(FIRST_KIND..=LAST_KIND).contains(&kind) {
+                &[][..]
+            } else {
+                &Self::SHARED
+            });
         all.find(|(value, _)| *value == code).map_or(Self::Foreign, |(_, doing)| *doing)
     }
 }
@@ -314,6 +337,10 @@ pub struct Rules {
     /// By kind, from [`FIRST_KIND`] on.
     actions: Vec<Vec<Option<Action>>>,
     things: thing::Things,
+    pub(crate) looks: Looks,
+    energies: [[[u8; 3]; 2]; ALL_KINDS],
+    given: [[u8; 3]; ALL_KINDS],
+    distances: [u8; 16],
     /// By kind.
     of_things: Vec<(u8, Vec<Option<Action>>)>,
     boxes: Vec<Option<Volume>>,
@@ -380,6 +407,7 @@ impl Rules {
                 break;
             }
         }
+        let array3 = |address| rom.array::<3>(address).ok_or(DataError { address });
         let array = |address| rom.array(address).ok_or(DataError { address });
         // Words: a state, and the bits of what it has done.
         let states = |address| {
@@ -398,6 +426,22 @@ impl Rules {
         Ok(Self {
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             things: thing::Things::read(rom)?,
+            looks: Looks::read(rom)?,
+            energies: {
+                let mut all = [[[0; 3]; 2]; ALL_KINDS];
+                for (at, energies) in (ENERGIES..).step_by(3).zip(all.as_flattened_mut()) {
+                    *energies = array3(at)?;
+                }
+                all
+            },
+            given: {
+                let mut all = [[0; 3]; ALL_KINDS];
+                for (at, points) in (POINTS..).step_by(3).zip(&mut all) {
+                    *points = array3(at)?;
+                }
+                all
+            },
+            distances: rom.array(DISTANCES).ok_or(DataError { address: DISTANCES })?,
             of_things: thing::tables()
                 .map(|(kind, table)| Ok((kind, all_actions(table)?)))
                 .collect::<Result<_, _>>()?,
@@ -529,6 +573,12 @@ pub struct Enemy {
     pub puffs: u8,
     /// Which of the amounts of points it gives when it goes away.
     pub points: u8,
+    /// Its variant: other colors, and more energy.
+    pub color: u8,
+    /// Which of the distances it stops from the player, along and across.
+    pub distances: u8,
+    /// Its colors and where its cells are, as the video chip needs them.
+    pub attributes: u16,
 }
 
 /// What an enemy finds when it acts.
@@ -542,6 +592,7 @@ pub(crate) struct Scene<'a> {
     pub index: Slot,
     pub thrown: &'a mut [Option<Slot>; 5],
     pub random: &'a mut u32,
+    pub stage: &'a mut Stage,
 }
 
 const X: usize = 0;
@@ -626,6 +677,9 @@ impl Enemy {
             solid: false,
             puffs: 0,
             points: 0,
+            color: 0,
+            distances: 0,
+            attributes: 0,
         }
     }
 
@@ -730,8 +784,12 @@ impl Enemy {
         if thing::is_thing(self.kind) {
             return self.act_as_thing(rules, scene);
         }
+        if self.kind == shutter::KIND {
+            return self.act_as_shutter(rules, scene);
+        }
         let armed = matches!(self.kind, kind::KNIFER | kind::BATTER);
         match self.doing {
+            Doing::Arrive => self.arrive(rules, scene),
             Doing::Decide if self.kind == kind::BATTER => self.come_armed(rules, scene),
             Doing::Down if armed => {
                 self.be_disarmed(scene);
@@ -806,6 +864,51 @@ impl Enemy {
             _ => {}
         }
         true
+    }
+
+    /// Waiting to be in the picture, or to be left behind by it.
+    fn arrive(&mut self, rules: &Rules, scene: &mut Scene) {
+        const BEHIND: u8 = 0x80;
+        const HARDEST: u8 = 3;
+        self.visible = false;
+        self.locate(scene.around);
+        let camera = scene.around.camera[0];
+        let x = whole(self.place[X]);
+        let near = (0x70..0x1D0).contains(&self.screen[0]);
+        let comes = match (scene.around.ground.round == LAST, self.behavior & BEHIND != 0) {
+            (false, true) => camera as u16 >= x as u16,
+            (true, false) => camera.wrapping_add(324) < x,
+            _ => near,
+        };
+        if !comes {
+            return;
+        }
+        (self.visible, self.behavior) = (true, self.behavior & !BEHIND);
+        let place = usize::from(self.kind - FIRST_KIND);
+        let color = usize::from(self.color % 3);
+        let far = |place: u8| rules.distances[usize::from(place)];
+        self.distance = [far(self.distances >> 4).into(), (far(self.distances & 15) as i8).into()];
+        let more = if scene.stage.level == HARDEST { 4 } else { 0 };
+        let [energy, strength] = rules.energies[place].map(|all| all[color] + more);
+        (self.energy, self.strength) = (energy.into(), strength);
+        self.points = rules.given[place][color];
+        self.attributes = scene.stage.attributes(&rules.looks, self.kind, self.color);
+        self.doing = Doing::Decide;
+        self.begin(rules, STAND, false);
+        // Some hide until the player is near.
+        let hides = [(kind::COMMON, 4), (kind::LEAPER, 3), (kind::WHIPPER, 1)];
+        self.visible = !hides.contains(&(self.kind, self.behavior & 15));
+    }
+
+    /// Where it is in the picture.
+    fn locate(&mut self, around: &Around) {
+        const ORIGIN: i16 = 128;
+        let [x, depth, height] = self.place.map(whole);
+        self.screen = [
+            x.wrapping_add(ORIGIN).wrapping_sub(around.camera[0]) as u16,
+            (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(around.camera[1])
+                as u16,
+        ];
     }
 
     /// Waiting for the fire of the police. Those that it does not touch look at the player for a while.
@@ -1562,6 +1665,7 @@ impl Enemy {
             self.blinks.0 = self.blinks.0.wrapping_sub(1);
             if self.blinks.0 == 0 {
                 rules.things.reward(self.points, scene.player);
+                scene.stage.lose(&rules.looks, scene.around.ground.round, self.kind, self.color);
                 return false;
             }
             self.visible = !self.visible;
@@ -1955,7 +2059,10 @@ impl Enemy {
         // With one animation the program lets it go through a floor that is this much above.
         // It compares without the sign, so above the picture it goes through as well.
         const DEEP: u16 = 14;
-        self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0x1_2000).min(FASTEST);
+        // It looks at the sign of the lower half only, so what goes up faster than 128 pixels falls at once.
+        let speed = self.speed[HEIGHT].wrapping_add(0x1_2000);
+        let clamps = speed & 0x80_0000 == 0 && speed as u32 >= FASTEST as u32;
+        self.speed[HEIGHT] = if clamps { FASTEST } else { speed };
         self.place[HEIGHT] = self.place[HEIGHT].wrapping_add(self.speed[HEIGHT]);
         let (floor, level) = self.floor(scene.around, [0; 3]);
         let height = whole(self.place[HEIGHT]);
@@ -1995,10 +2102,6 @@ impl Enemy {
     /// Draws it, which is when the frames advance. Says whether it is still there: the program removes what is far.
     pub(crate) fn draw(&mut self, rules: &Rules, around: &Around) -> bool {
         const ORIGIN: i16 = 128;
-        // What has just been made, by an object that comes after it, waits for the next step.
-        if !self.visible || self.doing == Doing::Appear {
-            return true;
-        }
         let [x, depth, height] = self.place.map(whole);
         let x = x.wrapping_add(ORIGIN).wrapping_sub(around.camera[0]);
         let y =
@@ -2083,6 +2186,10 @@ pub(crate) mod tests {
         Rules {
             actions: vec![(0..32).map(action).collect(); 7],
             things: thing::Things::default(),
+            looks: Looks::default(),
+            energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],
+            given: [[0; 3]; ALL_KINDS],
+            distances: [32; 16],
             of_things: thing::tables()
                 .map(|(kind, _)| (kind, (0..11).map(|place| action(2 * place)).collect()))
                 .collect(),
@@ -2137,6 +2244,53 @@ pub(crate) mod tests {
         // The picture goes to look at the police, and comes back.
         let police = Some(police::Police::default());
         assert!(enemy(2000).draw(&rules, &Around { police, ..around }));
+    }
+
+    #[test]
+    fn what_goes_up_too_fast_falls() {
+        let ground = crate::ground::Ground::flat(Floor::Air, 200);
+        let after = |speed: i32| {
+            let mut world = crate::world::World::new(crate::player::tests::fighter());
+            let falling =
+                Enemy { doing: Doing::Down, done: 0x1B, speed: [0, 0, speed], ..enemy(100) };
+            world.others[0] = Some(falling);
+            let around = crate::player::tests::around(&ground);
+            world.act(0, &crate::player::tests::rules(0), &rules(), &around);
+            world.others[0].unwrap().speed[HEIGHT]
+        };
+        assert_eq!([0, 15 * ONE, 40 * ONE].map(after), [0x1_2000, 16 * ONE, 16 * ONE]);
+        assert_eq!([-100 * ONE, -254 * ONE].map(after), [-100 * ONE + 0x1_2000, 16 * ONE]);
+    }
+
+    #[test]
+    fn an_enemy_waits_to_be_in_the_picture_and_then_has_what_its_kind_has() {
+        let ground = crate::ground::Ground::flat(Floor::Still, 160);
+        let arrives = |behavior: u8, x: i32, camera: i16, level: u8| {
+            let mut world = crate::world::World::new(crate::player::tests::fighter());
+            world.stage.level = level;
+            let new = Enemy {
+                behavior,
+                distances: 0x12,
+                color: 1,
+                ..Enemy::new(kind::COMMON, Doing::Arrive)
+            };
+            world.others[0] = Some(Enemy { place: [x * ONE, 0, 0], ..new });
+            let around = Around { camera: [camera, 0], ..crate::player::tests::around(&ground) };
+            world.act(0, &crate::player::tests::rules(0), &rules(), &around);
+            world.others[0].unwrap()
+        };
+        let waits = arrives(0, 400, 0, 0);
+        assert_eq!((waits.doing, waits.visible, waits.screen[0]), (Doing::Arrive, false, 528));
+        let enemy = arrives(0, 300, 0, 0);
+        assert_eq!((enemy.doing, enemy.visible), (Doing::Decide, true));
+        assert_eq!((enemy.energy, enemy.strength, enemy.distance), (9, 8, [32, 32]));
+        // More in the hardest level, some hide, and others wait until the picture leaves them behind.
+        assert_eq!((arrives(0, 300, 0, 3).energy, arrives(4, 300, 0, 0).visible), (13, false));
+        assert_eq!(arrives(0x81, 300, 299, 0).doing, Doing::Arrive);
+        assert_eq!(
+            (arrives(0x81, 300, 300, 0).doing, arrives(0x81, 300, 300, 0).behavior),
+            (Doing::Decide, 1)
+        );
     }
 
     #[test]

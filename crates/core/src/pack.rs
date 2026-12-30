@@ -74,6 +74,70 @@ pub fn bytes(rom: &Rom, address: u32) -> Result<Vec<u8>, DataError> {
     }
 }
 
+/// Unpacks pictures of cells: runs of equal pixels with codes of several lengths. The program does it at `$0081A4`, and
+/// at `$008510` little by little.
+pub fn tiles(rom: &Rom, address: u32) -> Result<Vec<u8>, DataError> {
+    /// The codes from here on are not in the table: the run follows them.
+    const LOOSE: u8 = 0xFC;
+    let mut source = Source { rom, address };
+    let wrong = DataError { address };
+    let header = source.word()?;
+    let (mixed, size) = (header & 0x8000 != 0, usize::from(header & 0x7FFF) * 32);
+    // For each value of the next 8 bits: length of the code, how many pixels, and which.
+    let mut codes = [(0, 0, 0); 256];
+    let mut pixel = 0;
+    loop {
+        let byte = source.byte()?;
+        if byte == 0xFF {
+            break;
+        }
+        if byte & 0x80 != 0 {
+            pixel = byte & 15;
+            continue;
+        }
+        let (count, length) = (byte >> 4, byte & 15);
+        let code = usize::from(source.byte()?);
+        let room = 1 << 8_u32.checked_sub(length.into()).ok_or(wrong)?;
+        let places = codes.get_mut(code * room..(code + 1) * room).ok_or(wrong)?;
+        places.fill((length, count + 1, pixel));
+    }
+    let (mut bits, mut left) = (0_u32, 0);
+    let mut out = Vec::with_capacity(size);
+    let mut half = None;
+    while out.len() < size {
+        while left < 16 {
+            // After the end there is nothing that matters.
+            bits = bits << 8 | u32::from(source.byte().unwrap_or(0));
+            left += 8;
+        }
+        let next = (bits >> (left - 8)) as u8;
+        let (length, count, pixel) = if next >= LOOSE {
+            let run = (bits >> (left - 13)) as u8;
+            (13, (run >> 4 & 7) + 1, run & 15)
+        } else {
+            codes[usize::from(next)]
+        };
+        if length == 0 {
+            return Err(DataError { address: source.address });
+        }
+        left -= u32::from(length);
+        for _ in 0..count {
+            match half.take() {
+                None => half = Some(pixel),
+                Some(first) => out.push(first << 4 | pixel),
+            }
+        }
+    }
+    out.truncate(size);
+    if mixed {
+        // Each line has only what changes from the one above.
+        for i in 4..out.len() {
+            out[i] ^= out[i - 4];
+        }
+    }
+    Ok(out)
+}
+
 /// Unpacks words that are cells of the video chip with their attributes, as the program does at `$0082D6`.
 pub fn cells(rom: &Rom, address: u32) -> Result<Vec<u16>, DataError> {
     let mut source = Source { rom, address };
@@ -142,6 +206,28 @@ mod tests {
     use super::*;
     use crate::rom::tests::made_up;
     use alloc::vec;
+
+    #[test]
+    fn unpacks_cells_with_codes_of_several_lengths() {
+        // One cell. Code 0, of one bit, is a run of 8 pixels 2, and code 10, of two bits, is one pixel 5.
+        let table = [0, 1, 0x82, 0x71, 0, 0x85, 0x02, 0b10, 0xFF];
+        // Six runs of 8, then eight loose fives, and a run of 8 pixels 7 that is not in the table: 111111 111 0111.
+        let bits = [0b0000_0010, 0b1010_1010, 0b1010_1011, 0b1111_1110, 0b1110_0000];
+        let cell = tiles(&made_up(&[&table[..], &bits].concat()), 0).unwrap();
+        assert_eq!(
+            (&cell[..24], &cell[24..28], &cell[28..]),
+            (&[0x22; 24][..], &[0x55; 4][..], &[0x77; 4][..])
+        );
+        // With the other way, each line is mixed with the one above.
+        let mixed = [0x80, 1, 0x82, 0x71, 0, 0xFF, 0, 0];
+        let cell = tiles(&made_up(&mixed), 0).unwrap();
+        assert_eq!(
+            (&cell[..4], &cell[4..8], &cell[8..12]),
+            (&[0x22; 4][..], &[0; 4][..], &[0x22; 4][..])
+        );
+        // No code has more than 8 bits.
+        assert!(tiles(&made_up(&[0, 1, 0x09, 0, 0xFF]), 0).is_err());
+    }
 
     #[test]
     fn unpacks_bytes() {

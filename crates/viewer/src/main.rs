@@ -2,6 +2,7 @@
 
 mod compare;
 mod html;
+mod progress;
 mod simulate;
 mod sound;
 

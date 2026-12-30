@@ -14,6 +14,9 @@ those bits in what says how they behave, for what they seldom do.
 THINGS=STEPS changes the RAM so that something appears near the player every so many steps: weapons, what gives
 energy and the like, and barrels with one of them inside.
 
+BOT=SEED has the first player go to the enemies and hit them, so that rounds end; the buttons of the script count until
+the game begins. They have nine lives.
+
 ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
 what is heard.
 
@@ -23,6 +26,7 @@ project: the license of Genesis Plus GX is not a free one, and that of BlastEm i
 
 import ctypes as c
 import os
+import random
 import struct
 import sys
 import tempfile
@@ -45,6 +49,7 @@ SOUND_ORDERS = 0xF00A  # Three bytes.
 ASK = 0x1069E  # The routine that puts something there.
 CODE = 0x20000  # Where the code of the game ends, more or less.
 READS = 0xFB08  # The game counts here how many times it has read the pads.
+LIVES = 0xFF20
 DONE = 0xFA00  # 1 when a step has ended.
 
 
@@ -121,7 +126,8 @@ def main():
     core.retro_get_system_info(c.byref(info))
     if info.name.decode() not in BUTTONS:
         sys.exit(f"the buttons of {info.name.decode()} are not known")
-    events = read_inputs(inputs, PAD | BUTTONS[info.name.decode()])
+    buttons = PAD | BUTTONS[info.name.decode()]
+    events = read_inputs(inputs, buttons)
     orders = None
     if "ORDERS" in os.environ:
         orders = [(int(at), int(order, 16)) for at, order in
@@ -139,6 +145,7 @@ def main():
     behavior = int(os.environ.get("BEHAVIOR") or "0", 0)
     things = int(os.environ.get("THINGS") or "0")
     put = 0
+    dice, alone = random.Random(int(os.environ["BOT"])) if "BOT" in os.environ else None, set()
     sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
@@ -156,6 +163,9 @@ def main():
             swapped[::2], swapped[1::2] = ram[1::2], ram[::2]
             return swapped
 
+        def work_byte(at):
+            return c.string_at(memory + (at ^ 1), 1)[0]
+
         def put_thing(ram):
             nonlocal put
             place = next((at for at in THING_PLACES if not ram[at]), None)
@@ -171,10 +181,28 @@ def main():
             for at, byte in new.items() | {(0, kind)}:
                 c.memset(memory + (place + at ^ 1), byte, 1)
 
+        def play_alone(ram):
+            """Chooses the buttons that go down for the next step."""
+            word = lambda at: int.from_bytes(ram[at:at + 2])
+            x, depth = word(PLAYER + 0x10), word(PLAYER + 0x14)
+            enemies = [(abs(word(at + 0x10) - x) + 2 * abs(word(at + 0x14) - depth), at)
+                       for at in range(ENEMIES, ENEMIES + COUNT * SIZE, SIZE)
+                       if ram[at + 1] & 1 == 0 and (ram[at] in range(0x20, 0x2B) or ram[at] in range(0x55, 0x5D))]
+            if not enemies or dice.random() < 0.1:
+                return dice.choice([{"right"}, {"right"}, {"right", "up"}, {"right", "down"}, {"c", "right"}])
+            _, at = min(enemies)
+            far, across = word(at + 0x10) - x, word(at + 0x14) - depth
+            keys = {"right" if far > 0 else "left"} if abs(far) > 40 or dice.random() < 0.2 else set()
+            if abs(across) > 6:
+                keys.add("down" if across > 0 else "up")
+            elif abs(far) < 60 and dice.random() < 0.4:
+                keys.add(dice.choice("bbbbbc"))
+            return keys
+
         def look():
             """Writes the RAM. The cores ask for the inputs at the start of the vertical blank, before the
             game notices it: at that moment the step that ends there is complete, as in MAME."""
-            nonlocal section, reads, steps
+            nonlocal section, reads, steps, alone
             ram = work_ram()
             count = int.from_bytes(ram[READS:READS + 2])
             if things and ram[DONE] and count != steps and count % things == 0:
@@ -182,6 +210,11 @@ def main():
                 put_thing(ram)
                 ram = work_ram()
             steps = count if ram[DONE] else steps
+            if dice and ram[MODE] == PLAYING and ram[DONE] == 1:
+                alone = {buttons[key] for key in play_alone(ram)}
+            elif dice and ram[MODE] != PLAYING:
+                alone = set()
+                c.memset(memory + (LIVES ^ 1), 9, 1)
             out.write(ram)
             if start_round is not None and ram[MODE] != PLAYING:
                 # The low byte of the number, in the order of this computer.
@@ -221,6 +254,8 @@ def main():
             return command == 10  # The format of the picture, which is not looked at.
 
         def pressed(port, device, _index, button):
+            if dice and memory and work_byte(MODE) == PLAYING:
+                return int(device & 0xFF == 1 and port == 0 and button in alone)
             return int(device & 0xFF == 1 and any(
                 first <= reads + 1 <= last and (section, port, button) == (part, who, what)
                 for part, first, last, who, what in events))

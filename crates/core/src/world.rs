@@ -5,6 +5,7 @@
 use crate::{
     enemy::{self, Doing, Enemy, Scene, Who, thing},
     player::{Around, Fighter, Pad, Rules, Slot},
+    stage::Stage,
 };
 
 /// How many objects there are, without the players.
@@ -21,9 +22,26 @@ pub struct World {
     pub thrown: [Option<Slot>; 5],
     /// What the random numbers come from.
     pub random: u32,
+    /// How the round goes.
+    pub stage: Stage,
+    /// Which ones are drawn in this step. The program notes it when each one ends, and what others do to it later, or
+    /// what is put in a place that has already passed, waits for the next step.
+    listed: [bool; OBJECTS],
 }
 
 impl World {
+    /// A player alone.
+    pub fn new(player: Fighter) -> Self {
+        Self {
+            player,
+            others: [None; OBJECTS],
+            thrown: [None; 5],
+            random: 0,
+            stage: Stage::default(),
+            listed: [false; OBJECTS],
+        }
+    }
+
     /// The first part.
     pub fn move_player(&mut self, rules: &Rules, pad: Pad, around: &Around) {
         self.player.step(rules, pad, around, &mut self.others);
@@ -40,6 +58,7 @@ impl World {
 
     /// What an object does in the second part.
     pub fn act(&mut self, index: usize, players: &Rules, rules: &enemy::Rules, around: &Around) {
+        self.listed[index] = false;
         let Some(mut enemy) = self.others[index].take() else { return };
         let mut scene = Scene {
             around,
@@ -49,8 +68,10 @@ impl World {
             index: index as Slot,
             thrown: &mut self.thrown,
             random: &mut self.random,
+            stage: &mut self.stage,
         };
         if enemy.act(rules, &mut scene) {
+            self.listed[index] = enemy.visible;
             self.others[index] = Some(enemy);
         }
         self.cast_shadow(index);
@@ -60,6 +81,11 @@ impl World {
     pub fn cast_shadow(&mut self, index: usize) {
         let whose = Who::Other(index as Slot);
         thing::cast_shadow(&mut self.others, &mut self.player, whose);
+    }
+
+    /// What the program does when an enemy dies, for one that is not of ours.
+    pub fn lose(&mut self, rules: &enemy::Rules, round: u16, enemy: &Enemy) {
+        self.stage.lose(&rules.looks, round, enemy.kind, enemy.color);
     }
 
     /// After the second part, when the picture stops at the end of a street: nobody stays behind.
@@ -72,9 +98,9 @@ impl World {
 
     /// The end of the second part: the frames of the enemies advance when they are drawn.
     pub fn draw(&mut self, rules: &enemy::Rules, around: &Around) {
-        for slot in &mut self.others {
+        for (slot, listed) in self.others.iter_mut().zip(self.listed) {
             *slot = slot.take().and_then(|mut enemy| {
-                let stays = enemy.doing == Doing::Foreign || enemy.draw(rules, around);
+                let stays = !listed || enemy.doing == Doing::Foreign || enemy.draw(rules, around);
                 stays.then_some(enemy)
             });
         }
@@ -102,7 +128,7 @@ mod tests {
         for (other, x) in others.iter_mut().zip(enemies) {
             *other = Some(enemy::tests::enemy(*x));
         }
-        World { player: fighter(), others, thrown: [None; 5], random: 1 }
+        World { others, random: 1, ..World::new(fighter()) }
     }
 
     fn step(world: &mut World, pad: Pad) {
@@ -348,7 +374,7 @@ mod tests {
         let police = Some(Police { line: 0, ends: false, view: 0 });
         for (around, stays) in [(Around { police, ..calm }, true), (calm, false)] {
             let mut world = world(&[100]);
-            world.draw(&enemy::tests::rules(), &around);
+            world.move_enemies(&rules(0), &enemy::tests::rules(), &around);
             assert_eq!(world.others[0].is_some(), stays);
         }
     }

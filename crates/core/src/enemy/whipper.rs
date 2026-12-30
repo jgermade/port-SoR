@@ -1,7 +1,8 @@
 //! The enemy of kind `$26`: it comes near, and hits from far with a whip. When it is hit, it may stay on the floor and beg.
 
 use super::{
-    DEPTH, Doing, Enemy, FALLING, HEIGHT, HITTING, Rules, STAND, Scene, Who, X, set_whole, whole,
+    DEPTH, Doing, Enemy, FALLING, HEIGHT, HITTING, Rules, STAND, Scene, Who, X, set_whole, shutter,
+    whole,
 };
 use crate::{ground::Floor, player::State};
 
@@ -68,6 +69,8 @@ impl Enemy {
             self.begin_to_player(rules, STAND, scene.player);
             self.animation = STAND | 2;
             set_whole(&mut self.place[DEPTH], 0);
+            shutter::close(self, scene);
+            self.no_shadow = true;
             let [x, height] = [X, HEIGHT].map(|i| whole(self.place[i]));
             set_whole(&mut self.place[X], x + 32);
             set_whole(&mut self.place[HEIGHT], height - 18);
@@ -84,7 +87,7 @@ impl Enemy {
         let (floor, level) = self.floor(scene.around, [0; 3]);
         if floor != Floor::Air {
             set_whole(&mut self.place[HEIGHT], level as i16);
-            self.behavior = 0;
+            (self.behavior, self.no_shadow) = (0, false);
             self.go(Doing::Decide);
         }
     }

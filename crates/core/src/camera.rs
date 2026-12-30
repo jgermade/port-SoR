@@ -1,0 +1,134 @@
+//! Which part of a round is in the picture. The program does it at `$018AF8`.
+
+use crate::{
+    player::{ONE, set_whole, whole},
+    rom::Rom,
+    round::ROUNDS,
+    stage::Stage,
+};
+
+/// Offsets from here to where the picture stops in each segment. The last round goes to the left, and has its own.
+const STOPS: u32 = 0x1_95D8;
+const STOPS_BACK: u32 = STOPS + 14;
+/// Segments with a stop, at most.
+const COUNT: usize = 7;
+/// The last round goes to the left.
+const LAST: u16 = ROUNDS - 1;
+/// Between these places of the screen, plus 128, the player moves without the picture.
+const MIDDLE: [i32; 2] = [0x110 * ONE, 0x130 * ONE];
+/// The most that it advances in a step.
+const FASTEST: i32 = 3 * ONE;
+
+/// Where the picture stops in a round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stops([u16; COUNT]);
+
+impl Stops {
+    /// Reads those of a round, from 0 on.
+    pub fn read(rom: &Rom, round: u16) -> Result<Self, crate::DataError> {
+        let start = if round == LAST { STOPS_BACK } else { STOPS };
+        let mut all = [0; COUNT];
+        for (address, stop) in (start..).step_by(2).zip(&mut all) {
+            *stop = rom.u16(address).ok_or(crate::DataError { address })?;
+        }
+        Ok(Self(all))
+    }
+}
+
+/// The part of the street that is in the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Camera {
+    /// Its left and upper sides, with 16 bits of fraction.
+    pub place: [i32; 2],
+    /// Between these places along the street.
+    pub limits: [i32; 2],
+    /// Steps that the picture shakes.
+    pub shakes: u8,
+}
+
+impl Camera {
+    /// Its left and upper sides, in pixels.
+    pub fn pixels(&self) -> [i16; 2] {
+        self.place.map(whole)
+    }
+
+    /// How far it can still go. The program compares words.
+    pub fn ahead(&self) -> u16 {
+        (whole(self.limits[1]) as u16).wrapping_sub(whole(self.limits[0]) as u16)
+    }
+
+    /// Follows the player, who was drawn at some place of the screen, plus 128. Says whether the picture can begin to
+    /// go on, which is when the arrow appears.
+    pub fn follow(&mut self, stops: &Stops, stage: &mut Stage, seen: u16) -> bool {
+        let goes_on = core::mem::take(&mut stage.goes_on);
+        if goes_on {
+            stage.segment += 1;
+            let stop = stops.0.get(usize::from(stage.segment)).copied().unwrap_or(u16::MAX);
+            set_whole(&mut self.limits[1], stop as i16);
+        }
+        // It never goes back.
+        self.limits[0] = self.place[0];
+        if self.shakes > 0 {
+            self.shakes -= 1;
+            let moved = if self.shakes % 2 == 1 { 3 } else { -3 };
+            let y = whole(self.place[1]).wrapping_add(moved);
+            set_whole(&mut self.place[1], y);
+        }
+        let seen = i32::from(seen) << 16;
+        let far = match seen {
+            seen if seen < MIDDLE[0] => seen - MIDDLE[0],
+            seen if seen >= MIDDLE[1] => seen - MIDDLE[1],
+            _ => 0,
+        };
+        let moved = self.place[0] + far.clamp(-FASTEST, FASTEST);
+        self.place[0] = moved.min(self.limits[1]).max(self.limits[0]);
+        goes_on
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STOPS: Stops = Stops([100, 900, 0xFFFF, 0, 0, 0, 0]);
+
+    fn camera(x: i32) -> Camera {
+        Camera { place: [x * ONE, 0], limits: [0, 100 * ONE], shakes: 0 }
+    }
+
+    #[test]
+    fn follows_the_player_who_leaves_the_middle() {
+        let moved = |seen| {
+            let mut camera = camera(50);
+            camera.follow(&STOPS, &mut Stage::default(), seen);
+            camera.pixels()[0]
+        };
+        assert_eq!([0x110, 0x12F, 0x130, 0x132, 0x150].map(moved), [50, 50, 50, 52, 53]);
+        // It never goes back.
+        assert_eq!(moved(0x80), 50);
+    }
+
+    #[test]
+    fn stops_until_the_street_goes_on() {
+        let (mut camera, mut stage) = (camera(99), Stage::default());
+        for _ in 0..2 {
+            assert!(!camera.follow(&STOPS, &mut stage, 0x180));
+            assert_eq!(camera.pixels()[0], 100);
+        }
+        assert_eq!(camera.ahead(), 0);
+        stage.goes_on = true;
+        assert!(camera.follow(&STOPS, &mut stage, 0x180));
+        assert_eq!((camera.pixels()[0], stage.segment, stage.goes_on), (103, 1, false));
+        assert_eq!(camera.ahead(), 800);
+    }
+
+    #[test]
+    fn shakes_and_comes_back() {
+        let (mut camera, mut stage) = (Camera { shakes: 4, ..camera(0) }, Stage::default());
+        let ys = [0; 5].map(|_| {
+            camera.follow(&STOPS, &mut stage, 0x110);
+            camera.pixels()[1]
+        });
+        assert_eq!(ys, [3, 0, 3, 0, 0]);
+    }
+}

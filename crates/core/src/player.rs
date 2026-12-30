@@ -624,6 +624,19 @@ pub(crate) fn set_whole(value: &mut i32, pixels: i16) {
     *value = i32::from(pixels) << 16 | *value & 0xFFFF;
 }
 
+/// The program counts lives and calls in decimal, with a digit in each half of the byte. After 99 comes 0.
+pub(crate) fn one_more(count: u8) -> u8 {
+    match count {
+        0x99.. => 0,
+        _ if count & 0xF == 9 => count + 7,
+        _ => count + 1,
+    }
+}
+
+fn one_less(count: u8) -> u8 {
+    if count & 0xF == 0 { count.wrapping_sub(7) } else { count - 1 }
+}
+
 impl Fighter {
     /// Whether they are so far down that a life is lost. The program looks at it before anything else in a step.
     pub fn has_fallen(&self) -> bool {
@@ -832,7 +845,9 @@ impl Fighter {
         self.bounces = 0;
         self.change(rules, State::Die);
         self.speed[HEIGHT] = -9 * ONE;
-        self.lives = self.lives.saturating_sub(1);
+        if self.lives != 0 {
+            self.lives = one_less(self.lives);
+        }
     }
 
     fn act(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
@@ -1862,6 +1877,12 @@ pub(crate) mod tests {
 
     fn press(button: u8) -> Pad {
         Pad { held: button, pressed: button }
+    }
+
+    #[test]
+    fn counts_the_lives_in_decimal() {
+        assert_eq!([0, 9, 0x19, 0x99].map(one_more), [1, 0x10, 0x20, 0]);
+        assert_eq!([1, 0x10, 0x20].map(one_less), [0, 9, 0x19]);
     }
 
     #[test]
