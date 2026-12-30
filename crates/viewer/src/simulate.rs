@@ -311,7 +311,7 @@ fn read_police_object(object: &[u8], common: Enemy) -> Enemy {
 
 /// Those of the end of a round use the bytes of the others for other things.
 fn read_boss(object: &[u8], common: Enemy) -> Enemy {
-    let own = object[0] == boss::KIND;
+    let own = boss::is_boss(object[0]);
     let kept = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| match word(object, at) {
         0 => None,
@@ -335,6 +335,7 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
             attacker: who(0x70),
             partner: slot(word(object, 0x6E)),
             falling: object[0x7B],
+            dodges: own && object[0x6D] != 0,
             warned: own && object[0x56] & 1 != 0,
             still: if own && object[0x30] == 0xA {
                 [word(object, 0x54), object[0x76].into()]

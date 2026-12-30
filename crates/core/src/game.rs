@@ -337,6 +337,11 @@ impl Game {
         Ok(())
     }
 
+    /// The round, from 0.
+    pub fn round(&self) -> u16 {
+        self.ground.round
+    }
+
     /// Begins the round after this one, if this one has finished and there are more.
     pub fn next(self) -> Result<Option<Self>, DataError> {
         const LAST: u16 = 7;
@@ -380,14 +385,14 @@ impl Game {
     /// Finds the one of the end of the round, and its energy.
     fn watch_boss(&mut self) {
         let is_boss = |other: &Option<Enemy>| {
-            other.is_some_and(|enemy| enemy.kind == boss::KIND && enemy.doing != Doing::Arrive)
+            other.is_some_and(|enemy| boss::is_boss(enemy.kind) && enemy.doing != Doing::Arrive)
         };
         let others = &self.world.others;
         if self.world.stage.flags & flag::LAST != 0
             && let Some(slot) =
                 self.boss.map(|(slot, _)| slot).or_else(|| others.iter().position(is_boss))
         {
-            let left = others[slot].filter(|enemy| enemy.kind == boss::KIND);
+            let left = others[slot].filter(|enemy| boss::is_boss(enemy.kind));
             self.boss = Some((slot, left.map_or(0, |enemy| enemy.energy)));
         }
     }

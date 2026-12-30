@@ -20,7 +20,7 @@ const PIECE: usize = 16;
 const CELL_BYTES: usize = 0x97 * 128;
 
 /// One of the two planes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plane {
     /// In blocks.
     pub width: usize,

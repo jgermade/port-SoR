@@ -5,6 +5,7 @@
 
 mod armed;
 pub mod boss;
+pub mod clawed;
 mod holder;
 mod juggler;
 mod leaper;
@@ -899,8 +900,10 @@ impl Enemy {
             return self.act_as_shutter(rules, scene);
         }
         match self.kind {
-            boss::KIND => return self.act_as_boss(rules, scene),
+            kind if boss::is_boss(kind) => return self.act_as_boss(rules, scene),
             boss::BOOMERANG => return self.act_as_boomerang(rules, scene),
+            clawed::CLAWS => return self.act_as_claws(scene),
+            clawed::ECHO => return self.act_as_echo(),
             _ => {}
         }
         let kind = self.kind;
@@ -2348,11 +2351,12 @@ pub(crate) mod tests {
             boxes[usize::from(i)] = volume(range(-40, 80));
         }
         Rules {
-            actions: vec![(0..32).map(action).collect(); 7],
+            actions: vec![(0..32).map(action).collect(); 9],
             tables: Vec::new(),
             things: thing::Things::default(),
             looks: Looks::default(),
             boss: boss::tests::tables(),
+            juggler: juggler::tests::tables(),
             police: police::Tables::default(),
             energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],
             given: [[0; 3]; ALL_KINDS],
@@ -2468,6 +2472,6 @@ pub(crate) mod tests {
         assert_eq!(Doing::from_code(kind::COMMON, 0x0D), Doing::Foreign);
         assert_eq!(Doing::from_code(kind::LEAPER, 3), Doing::Down);
         assert_eq!(Doing::from_code(kind::WHIPPER, 0x0A), Doing::BreakIn);
-        assert_eq!(Doing::from_code(0x27, 7), Doing::Foreign);
+        assert_eq!(Doing::from_code(0x29, 7), Doing::Foreign);
     }
 }

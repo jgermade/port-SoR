@@ -180,3 +180,50 @@ impl Count {
         Ok(given)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rom::tests::made_up;
+
+    /// With one call left, 3 units of time and the second level. Says the points, the time, the pictures and the sounds.
+    fn play(skips_at: Option<u32>) -> (u32, u8, u32, usize) {
+        let rom = made_up(&[0; 0x8_0000]);
+        let mut screen = Screen::blank();
+        let mut count = Count::new(1, 3, 1);
+        assert!(count.begins() && count.is_black());
+        let (mut points, mut time, mut sounds) = (0, 0, 0);
+        for picture in 1..2000 {
+            let mut orders = Orders::default();
+            let skips = skips_at.is_some_and(|at| picture >= at);
+            let given = count.step(&rom, 1, skips, &mut screen, &mut orders).unwrap();
+            assert!(!count.begins());
+            assert_eq!(count.is_black(), picture <= u32::from(BLACK));
+            assert!(!given.skipped || skips);
+            (points, time) = (points + given.points, time + given.time);
+            sounds += orders.iter().count();
+            if given.ends {
+                return (points, time, picture, sounds);
+            }
+        }
+        panic!("it does not end");
+    }
+
+    #[test]
+    fn gives_the_points_for_the_round_the_time_and_the_level() {
+        let (points, time, _, sounds) = play(None);
+        assert_eq!((points, time, sounds), (20_000 + 300 + 10_000, 3, 303));
+    }
+
+    #[test]
+    fn who_skips_it_has_the_same_points() {
+        let (all, _, pictures, _) = play(None);
+        // It cannot be skipped before the texts are there.
+        for at in [1, 200] {
+            let (points, _, fewer, _) = play(Some(at));
+            assert_eq!(points, all);
+            assert!(fewer < pictures);
+        }
+        assert_eq!(play(Some(1)).3, 0);
+    }
+}

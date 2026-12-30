@@ -4,12 +4,15 @@
 use port_sor_core::{
     game::{Game, Moment, Setup},
     palette::rgb,
-    player::Pad,
+    player::{Pad, button},
     rom::{self, Rom},
     sound::Sound,
 };
 
 pub mod exports;
+
+/// The rounds that can be played.
+pub const ROUNDS: u16 = 2;
 
 /// Everything that the page sees.
 #[derive(Default)]
@@ -71,18 +74,43 @@ impl Player {
         let Some(game) = &mut self.game else { return 0 };
         let pressed = held & !self.held;
         self.held = held;
-        if let Err(error) = game.step(Pad { held, pressed }) {
+        let mut pad = Pad { held, pressed };
+        // The page keeps START for the pause, so any other button skips the count of the points.
+        if matches!(game.moment, Moment::Counting(_))
+            && pressed & (button::A | button::B | button::C) != 0
+        {
+            pad.held |= button::START;
+        }
+        if let Err(error) = game.step(pad) {
             self.fail(error.to_string());
             return 0;
         }
         let pictures = match game.moment {
             Moment::Playing => 2,
             Moment::Coming(_) | Moment::Late(_) | Moment::Leaving(_) | Moment::Counting(_) => 1,
-            Moment::Over | Moment::Finished => 0,
+            Moment::Finished => return self.go_on(),
+            Moment::Over => 0,
         };
         self.ask();
         self.draw();
         pictures
+    }
+
+    /// Begins the next round. Says for how many pictures its first picture stays.
+    fn go_on(&mut self) -> u8 {
+        match self.game.take().map(Game::next) {
+            Some(Ok(Some(game))) if game.round() < ROUNDS => self.game = Some(game),
+            Some(Err(error)) => {
+                self.fail(error.to_string());
+                return 0;
+            }
+            _ => {
+                self.fail("Well done! The other rounds are not here yet.".into());
+                return 0;
+            }
+        }
+        self.ask();
+        u8::from(self.draw())
     }
 
     /// Gives the sound what the game asks for.
@@ -119,6 +147,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use port_sor_core::count::Count;
 
     const SETUP: Setup = Setup {
         round: 0,
@@ -141,5 +170,37 @@ mod tests {
         assert_eq!(player.step(0), 0);
         player.play();
         assert!(player.samples.is_empty() && player.picture.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(not(has_sor1), ignore = "needs the user's ROM in roms/sor1.zip")]
+    fn goes_from_a_round_to_the_next_until_there_are_no_more() {
+        let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
+        let mut player = Player { file, ..Player::default() };
+        assert!(player.load() && player.start(SETUP));
+        for round in 1..=ROUNDS {
+            let game = player.game.as_mut().unwrap();
+            assert_eq!(game.round() + 1, round);
+            // The points are counted, and a button that is held skips it only when it goes down.
+            game.moment = Moment::Counting(Count::new(1, 0x30, 1));
+            let score = game.world.player.score;
+            let mut pictures = 0;
+            while player
+                .game
+                .as_ref()
+                .is_some_and(|game| matches!(game.moment, Moment::Counting(_)))
+            {
+                pictures += 1;
+                let held = if pictures > 200 && round == 2 { button::B } else { 0 };
+                let stays = player.step(held);
+                assert_eq!(stays, u8::from(player.game.is_some()));
+            }
+            assert_eq!(pictures > 600, round == 1, "{pictures}");
+            if round < ROUNDS {
+                assert!(player.game.as_ref().unwrap().world.player.score > score);
+            }
+        }
+        assert!(player.game.is_none() && !player.message.is_empty());
+        assert_eq!(player.step(0), 0);
     }
 }

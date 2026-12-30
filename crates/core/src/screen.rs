@@ -224,6 +224,31 @@ impl Screen {
         Ok(())
     }
 
+    /// Without any round.
+    #[cfg(test)]
+    pub(crate) fn blank() -> Self {
+        let video = Video {
+            memory: vec![0; 0x1_0000],
+            colors: [0; COLORS],
+            columns: [0; 40],
+            registers: REGISTERS,
+        };
+        Self {
+            video,
+            goal: [0; COLORS],
+            planes: [Plane::default(), Plane::default()],
+            round: 0,
+            cycles: Vec::new(),
+            enemies: [NO_COLORS; 3],
+            kept: [0; COLORS],
+            unpacking: None,
+            calling: (0, false),
+            animations: BTreeMap::new(),
+            covers: [[0; 4]; 2],
+            letters: [Vec::new(), Vec::new()],
+        }
+    }
+
     /// The picture without the street and all that is in it, but with the bar, and with other cells and colors.
     pub(crate) fn clear_street(
         &mut self,

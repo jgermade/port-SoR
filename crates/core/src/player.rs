@@ -45,6 +45,7 @@ const DAMAGE: u32 = 0x423C;
 const OVER: u32 = 0x4C3E;
 /// The same, over the one of the end of the first round.
 const OVER_BOSS: u32 = 0x4B6E;
+const OVER_CLAWED: u32 = 0x4BAA;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
@@ -408,7 +409,7 @@ pub struct Rules {
     edges: Vec<u8>,
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
-    over_boss: [[[i8; 2]; FRAMES]; 2],
+    over_boss: [[[[i8; 2]; FRAMES]; 2]; 2],
     /// The same, from the enemy that throws the player.
     thrown: [[i8; 2]; FRAMES],
     /// Along and across, for each state.
@@ -484,7 +485,10 @@ impl Rules {
             ends: list(ENDS)?,
             edges: list(EDGES)?,
             over: [over(OVER, 6)?, over(OVER, 24)?],
-            over_boss: [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
+            over_boss: [
+                [over(OVER_CLAWED, 6)?, over(OVER_CLAWED, 24)?],
+                [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
+            ],
             thrown: over(OVER, 14)?,
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
@@ -1643,7 +1647,9 @@ impl Fighter {
             return;
         };
         let path = match (self.animation & !3, self.passing_back) {
-            (OVER_ENEMY, back) if enemy.kind == boss::KIND => &rules.over_boss[usize::from(back)],
+            (OVER_ENEMY, back) if boss::is_boss(enemy.kind) => {
+                &rules.over_boss[usize::from(enemy.kind == boss::KIND)][usize::from(back)]
+            }
             (OVER_ENEMY, back) => &rules.over[usize::from(back)],
             (THROWN, _) => &rules.thrown,
             _ => return,
@@ -1988,7 +1994,7 @@ pub(crate) mod tests {
             ends: vec![0x11; codes / 2],
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
-            over_boss: [[[30, -20]; FRAMES]; 2],
+            over_boss: [[[[30, -20]; FRAMES]; 2]; 2],
             thrown: [[0; 2]; FRAMES],
             // The first hit has it 30 pixels ahead and 50 up.
             sparks: core::array::from_fn(|place| (place == 4).then_some([[30, -50]; 3])),

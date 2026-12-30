@@ -57,6 +57,8 @@ pub mod noise {
     pub const BOSS_CRY: u8 = 0xDA;
     /// Its boomerang is thrown, or comes back.
     pub const BOOMERANG: u8 = 0xB5;
+    /// Claws go through the air.
+    pub const CLAWS: u8 = 0xB4;
     /// The player hits the boomerang.
     pub const BOOMERANG_FALLS: u8 = 0xB7;
     /// The car of the police comes, and stops.

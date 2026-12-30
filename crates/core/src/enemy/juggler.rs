@@ -718,3 +718,68 @@ impl Enemy {
         self.aim(rules, scene.around, goal, 0x400);
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{super::thing::tests::Street, *};
+    use crate::player::Pad;
+
+    const NOTHING: Pad = Pad { held: 0, pressed: 0 };
+
+    pub fn tables() -> Tables {
+        Tables {
+            after_jump: [8; 4],
+            jump_paces: [0x200; 4],
+            jump_speeds: [-8; 4],
+            depths: [40; 8],
+            returns: [0; 4],
+        }
+    }
+
+    /// The player is at 200, and the enemy does this from the first step on.
+    fn street(x: i32, doing: Doing) -> Street {
+        let mut street = Street::new();
+        street.world.others[0] = Some(Enemy { kind: KIND, doing, ..super::super::tests::enemy(x) });
+        street.step(NOTHING);
+        street
+    }
+
+    #[test]
+    fn it_has_two_axes_that_go_round() {
+        let mut street = street(400, Doing::Approach);
+        assert!(street.until(|world| {
+            let axes = world.others.iter().flatten().filter(|other| other.kind == AXE);
+            axes.filter(|axe| axe.doing == Doing::Carried).count() == 2
+        }));
+        // They do not stay without who has them.
+        street.world.others[0] = None;
+        assert!(street.until(|world| world.others.iter().flatten().all(|other| other.kind != AXE)));
+    }
+
+    #[test]
+    fn it_throws_axes_from_a_side() {
+        let mut street = street(400, Doing::Throw);
+        assert!(street.until(|world| world.others.iter().flatten().any(|other| other.kind == AXE)));
+        assert!(street.until(|world| world.others[0].unwrap().doing != Doing::Throw));
+    }
+
+    #[test]
+    fn what_it_throws_hits_the_player() {
+        let full = Street::new().world.player.energy;
+        let mut street = street(400, Doing::Throw);
+        let actions = street.rules.actions.last_mut().unwrap();
+        for boxes in actions.iter_mut().flatten() {
+            boxes.1.iter_mut().flatten().for_each(|boxes| boxes[0] = super::super::tests::ATTACK);
+        }
+        assert!(street.until(|world| { world.player.energy < full }));
+    }
+
+    #[test]
+    fn it_jumps_and_comes_down() {
+        let mut street = street(400, Doing::Hop);
+        let floor = 160 * ONE;
+        assert!(street.world.others[0].unwrap().place[HEIGHT] < floor);
+        assert!(street.until(|world| world.others[0].unwrap().doing != Doing::Hop));
+        assert!(street.world.others[0].unwrap().place[HEIGHT] >= floor);
+    }
+}

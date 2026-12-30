@@ -37,7 +37,7 @@
   #pad { width: 150px; height: 150px; border: 1px solid var(--line); border-radius: 50%; background:
     radial-gradient(circle at 50% 50%, #3a3833 0 18%, transparent 19%); }
   #buttons { display: flex; gap: 10px; }
-  #buttons div { width: 68px; height: 68px; border: 1px solid var(--line); border-radius: 50%; display: grid; place-content: center; text-align: center; font-size: 13px; color: var(--dim); }
+  #buttons div { width: 60px; height: 60px; border: 1px solid var(--line); border-radius: 50%; display: grid; place-content: center; text-align: center; font-size: 13px; color: var(--dim); }
   .down { border-color: var(--hot) !important; color: var(--hot) !important; }
   @media (hover: none) and (pointer: coarse) {
     #touch { display: flex; } #keys { display: none; }
@@ -48,7 +48,7 @@
 <body>
 <form id="menu">
   <h1>port-SoR</h1>
-  <p>Round 1 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
+  <p>Rounds 1 and 2 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
   <input type="file" id="file" aria-label="ROM">
   <fieldset><legend>Player</legend>
     <label><input type="radio" name="character" value="0" checked><span>Axel</span></label>
@@ -61,6 +61,10 @@
     <label><input type="radio" name="level" value="2"><span>Hard</span></label>
     <label><input type="radio" name="level" value="3"><span>Hardest</span></label>
   </fieldset>
+  <fieldset><legend>Round</legend>
+    <label><input type="radio" name="round" value="0" checked><span>1</span></label>
+    <label><input type="radio" name="round" value="1"><span>2</span></label>
+  </fieldset>
   <button id="begin" disabled>Play</button>
   <p id="error" role="alert"></p>
 </form>
@@ -69,8 +73,8 @@
     <canvas id="picture" width="320" height="224"></canvas>
     <div id="notice" hidden><strong id="title"></strong><button id="again"></button></div>
   </div>
-  <p id="keys"><kbd>←↑↓→</kbd> walk · <kbd>X</kbd> hit · <kbd>C</kbd> jump · <kbd>Enter</kbd> pause · or a gamepad</p>
-  <div id="touch"><div id="pad"></div><div id="buttons"><div data-bit="16">hit</div><div data-bit="32">jump</div></div></div>
+  <p id="keys"><kbd>←↑↓→</kbd> walk · <kbd>X</kbd> hit · <kbd>C</kbd> jump · <kbd>Z</kbd> police · <kbd>Enter</kbd> pause · or a gamepad</p>
+  <div id="touch"><div id="pad"></div><div id="buttons"><div data-bit="64">police</div><div data-bit="16">hit</div><div data-bit="32">jump</div></div></div>
 </main>
 <script type="module">
 const WASM = "WASM_IN_BASE64";
@@ -197,8 +201,8 @@ function over() {
 }
 
 function begin() {
-  const { character, level } = Object.fromEntries(new FormData($("menu")));
-  if (!core.start(0, +character, +level, 3, Date.now() >>> 0)) return $("error").textContent = message();
+  const { character, level, round } = Object.fromEntries(new FormData($("menu")));
+  if (!core.start(+round, +character, +level, 3, Date.now() >>> 0)) return $("error").textContent = message();
   $("menu").hidden = true;
   $("game").hidden = false;
   notice(null);

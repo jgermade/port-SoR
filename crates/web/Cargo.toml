@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
+# It says whether the ROMs of the tests are there.
+build = "../core/build.rs"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

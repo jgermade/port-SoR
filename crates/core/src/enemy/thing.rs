@@ -5,8 +5,8 @@
 //! [`Enemy::second_timer`] is what its holder says, see [`order`].
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, boss, set_whole, shutter,
-    whole,
+    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, boss, clawed, set_whole,
+    shutter, whole,
 };
 use crate::{
     DataError,
@@ -231,6 +231,9 @@ pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
         (shutter::KIND, shutter::ANIMATIONS),
         (boss::KIND, boss::ANIMATIONS),
         (boss::BOOMERANG, boss::ANIMATIONS),
+        (clawed::KIND, clawed::ANIMATIONS),
+        (clawed::CLAWS, clawed::ANIMATIONS),
+        (clawed::ECHO, clawed::ANIMATIONS),
     ])
 }
 
@@ -713,6 +716,7 @@ impl Enemy {
             }
             BOTTLE if self.contact != 0 && !self.broken => {
                 self.broken = true;
+                scene.orders.ask(noise::BREAK);
                 for (x, up) in [(3, -6), (4, -7), (-4, -7)] {
                     let Some(place) = free(scene.others, Some(scene.index), PIECES) else { break };
                     let mut shard = Self::put(SHARD, self.place);
@@ -1338,6 +1342,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_wind_brings_papers_and_moves_the_lamps() {
+        let mut street = Street::new();
+        street.rules.things.winds = [10, -1, 0, 0, 0, 0];
+        street.rules.things.gust =
+            [[0, 20, 100, 0], [10, 30, 90, 1], [20, 40, 80, 0], [30, 50, 70, 1]];
+        street.put(60, WIND, 0);
+        street.put(41, LAMP, 200);
+        street.world.others[41].as_mut().unwrap().behavior = 1;
+        assert!(street.until(|world| world.stage.wind));
+        street.step(NOTHING);
+        assert!(street.count(PAPER) > 0);
+        assert!(street.world.others[41].unwrap().animated);
+        // It ends, and there is no other one.
+        assert!(street.until(|world| !world.stage.wind));
+        assert!(street.until(|world| {
+            world.others.iter().flatten().all(|other| ![PAPER, WIND].contains(&other.kind))
+        }));
+        assert!(!street.world.others[41].unwrap().animated);
+    }
+
+    #[test]
+    fn a_drip_falls_again_and_again() {
+        let mut street = Street::new();
+        street.put(41, DRIP, 200);
+        for _ in 0..2 {
+            assert!(street.until(|world| world.others[41].unwrap().doing == Doing::Drop));
+            assert!(street.until(|world| world.others[41].unwrap().doing == Doing::Burst));
+        }
+        assert_eq!(whole(street.world.others[41].unwrap().place[X]), 200);
+    }
+
+    #[test]
+    fn a_cone_is_in_the_way_until_somebody_hits_it() {
+        let mut street = Street::new();
+        street.put(41, CONE, 215);
+        (0..3).for_each(|_| street.step(NOTHING));
+        assert!(street.world.others[41].unwrap().solid);
+        street.world.orders = Orders::default();
+        street.step(HIT);
+        assert!(street.until(|world| world.others[41].is_none_or(|cone| !cone.solid)));
+        assert!(street.world.orders.iter().any(|sound| sound == noise::CONE));
+        assert!(street.until(|world| world.others[41].is_none()));
+    }
+
+    #[test]
     fn what_can_be_taken_gives_something() {
         let taken = |kind| {
             let mut street = Street::new();
@@ -1460,6 +1509,7 @@ pub(super) mod tests {
         assert_eq!(street.world.player.state, State::Swing);
         assert!(street.until(|world| world.others[40].unwrap().broken));
         assert_eq!(street.count(SHARD), 3);
+        assert!(street.world.orders.iter().any(|sound| sound == noise::BREAK));
         assert!(street.until(|world| world.player.state == State::ArmedStand));
         street.step(HIT);
         assert_eq!(street.world.player.state, State::Stab);

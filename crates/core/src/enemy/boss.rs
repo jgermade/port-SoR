@@ -1,10 +1,12 @@
-//! The enemy at the end of the first round, and its boomerang.
+//! The enemy at the end of the first round, and its boomerang, and what those of other rounds share with it.
 //!
-//! The program has four of these enemies, which share most of their code; only this one is here. Its states are at
-//! `$016CE4`, and those of the boomerang at `$017262`. When it is alone it follows plans: it goes round the player, throws
+//! The program has four of these enemies, which share most of their code; two are here, and the other one is in
+//! [`super::clawed`]. The states of the first one are at `$016CE4`, and those of the boomerang at `$017262`. When it is alone it follows plans: it goes round the player, throws
 //! the boomerang, and waits for it to come back.
 
-use super::{DEPTH, Doing, Enemy, HEIGHT, LAST, Rules, STAND, Scene, Touch, Who, X, noise, thing};
+use super::{
+    DEPTH, Doing, Enemy, HEIGHT, LAST, Rules, STAND, Scene, Touch, Who, X, clawed, noise, thing,
+};
 use crate::{
     DataError,
     player::{Contact, ONE, Slot, set_whole, whole},
@@ -21,7 +23,7 @@ pub(super) const ANIMATIONS: u32 = 0x2_E8B4;
 
 /// The first of the four kinds that share the tables, which have a value for each one.
 const FIRST: u8 = 0x55;
-const PLACE: u32 = (KIND - FIRST) as u32;
+const HERE: usize = 2;
 const STRENGTHS: u32 = 0x1_7F26;
 const ENERGIES: u32 = 0x1_7F2A;
 const POINTS: u32 = 0x1_6564;
@@ -37,11 +39,11 @@ const IN_HANDS_SIZE: usize = 0x54;
 const HANDS: u32 = 0x1_73A0;
 
 /// Its cells and colors.
-const LOOKS: u16 = 0x225C;
+pub(super) const LOOKS: u16 = 0x225C;
 /// The furthest place across the street.
 const EDGE: i32 = 0x70;
 /// The boomerang takes one of the places before this one.
-const PLACES: usize = 49;
+pub(super) const PLACES: usize = 49;
 
 /// Places in the table of animations.
 const STRIKE: u8 = 4;
@@ -82,42 +84,61 @@ mod plan {
     pub const COME_IN: u8 = 9;
 }
 
-/// What the ROM says about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Tables {
+/// What is not the same for each of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Values {
     strength: u8,
     energy: u8,
     points: u8,
     held_at: [(u8, i8); 5],
     moved: [[i8; 2]; 5],
+}
+
+impl Values {
+    fn read(rom: &Rom, place: u32) -> Result<Self, DataError> {
+        let byte = |address| rom.u8(address).ok_or(DataError { address });
+        let mut held_at = HELD_AT.map(|(message, _)| (message, 0));
+        for (held, (_, address)) in held_at.iter_mut().zip(HELD_AT) {
+            held.1 = byte(address + place)? as i8;
+        }
+        let mut moved = [[0; 2]; 5];
+        for (at, moved) in (MOVED + 2 * place..).step_by(8).zip(&mut moved) {
+            *moved = [byte(at)? as i8, byte(at + 1)? as i8];
+        }
+        Ok(Self {
+            strength: byte(STRENGTHS + place)?,
+            energy: byte(ENERGIES + place)?,
+            points: byte(POINTS + place)?,
+            held_at,
+            moved,
+        })
+    }
+}
+
+/// What the ROM says about them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Tables {
+    /// From [`FIRST`] on.
+    values: [Values; HERE],
     in_hands: [u8; IN_HANDS_SIZE],
     hands: [[u8; 4]; 14],
 }
 
 impl Tables {
     pub fn read(rom: &Rom) -> Result<Self, DataError> {
-        let byte = |address| rom.u8(address).ok_or(DataError { address });
-        let mut held_at = HELD_AT.map(|(message, _)| (message, 0));
-        for (held, (_, address)) in held_at.iter_mut().zip(HELD_AT) {
-            held.1 = byte(address + PLACE)? as i8;
-        }
-        let mut moved = [[0; 2]; 5];
-        for (at, moved) in (MOVED + 2 * PLACE..).step_by(8).zip(&mut moved) {
-            *moved = [byte(at)? as i8, byte(at + 1)? as i8];
-        }
         let mut hands = [[0; 4]; 14];
         for (address, hand) in (HANDS..).step_by(4).zip(&mut hands) {
             *hand = rom.array(address).ok_or(DataError { address })?;
         }
         Ok(Self {
-            strength: byte(STRENGTHS + PLACE)?,
-            energy: byte(ENERGIES + PLACE)?,
-            points: byte(POINTS + PLACE)?,
-            held_at,
-            moved,
+            values: [Values::read(rom, 0)?, Values::read(rom, 1)?],
             in_hands: rom.array(IN_HANDS).ok_or(DataError { address: IN_HANDS })?,
             hands,
         })
+    }
+
+    fn of(&self, kind: u8) -> &Values {
+        &self.values[usize::from(kind.wrapping_sub(FIRST)) % HERE]
     }
 
     /// Where the boomerang is while its owner does something, if it is seen.
@@ -168,13 +189,15 @@ pub struct Memory {
     pub warned: bool,
     /// Steps until the fire of the police hurts it, and until it is on the floor.
     pub still: [u16; 2],
+    /// Nothing hurts it now, because it is avoiding who jumps to it.
+    pub dodges: bool,
 }
 
 /// What the values of the program are for each kind.
 pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
     use Doing::*;
     match kind {
-        KIND => &[
+        KIND | clawed::KIND => &[
             (0, Arrive),
             (1, Decide),
             (2, Hit),
@@ -187,14 +210,20 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
             (9, Choke),
             (0xA, Stop),
         ],
+        clawed::CLAWS | clawed::ECHO => &[(0, Carried)],
         BOOMERANG => &[(0, Carried), (1, Fly), (2, ComeBack), (3, Bounce)],
         _ => &[],
     }
 }
 
-/// Whether a kind is one of these two.
+/// Whether a kind is one of these enemies, or of what they have.
 pub fn is_here(kind: u8) -> bool {
-    matches!(kind, KIND | BOOMERANG)
+    is_boss(kind) || matches!(kind, BOOMERANG | clawed::CLAWS | clawed::ECHO)
+}
+
+/// Whether a kind is one of these enemies.
+pub fn is_boss(kind: u8) -> bool {
+    matches!(kind, KIND | clawed::KIND)
 }
 
 /// Whether the rest of the step is still to be done.
@@ -214,8 +243,14 @@ impl Enemy {
             self.fall_over(rules, scene.around.ground.round != LAST, 3);
             return true;
         }
+        let clawed = self.kind == clawed::KIND;
+        if clawed {
+            self.stop_dodging();
+        }
         match self.doing {
             Doing::Arrive => self.begin_as_boss(rules, scene),
+            Doing::Decide if clawed => self.plan_with_claws(rules, scene),
+            Doing::Hit if clawed => self.strike_with_claws(rules, scene),
             Doing::Decide => self.plan(rules, scene),
             Doing::Hit => self.punch_as_boss(rules, scene),
             Doing::Hurt => self.fly_back(rules, scene),
@@ -280,7 +315,7 @@ impl Enemy {
         const HARD: u8 = 2;
         const HARDEST: u8 = 3;
         let level = scene.stage.level;
-        let (mut strength, mut energy) = (rules.boss.strength, rules.boss.energy);
+        let Values { mut strength, mut energy, .. } = *rules.boss.of(self.kind);
         match level {
             EASIEST => strength /= 2,
             HARD.. => strength *= 2,
@@ -301,6 +336,9 @@ impl Enemy {
         (self.energy, self.strength, self.boss.strength) = (energy.into(), strength, strength);
         self.boss.floor = self.place[HEIGHT];
         self.attributes = LOOKS;
+        if self.kind == clawed::KIND {
+            self.speed[X] = -ONE;
+        }
         self.doing = Doing::Decide;
         self.begin(rules, STAND, false);
     }
@@ -314,23 +352,23 @@ impl Enemy {
         self.slide_on();
     }
 
-    fn stand_still(&mut self) {
+    pub(super) fn stand_still(&mut self) {
         self.speed = [0; 3];
     }
 
     /// Begins an animation looking at the player.
-    fn turn(&mut self, rules: &Rules, animation: u8) {
+    pub(super) fn turn(&mut self, rules: &Rules, animation: u8) {
         self.begin(rules, animation, self.boss.side[X]);
     }
 
     /// Goes on with what it does alone.
-    fn be_alone(&mut self, rules: &Rules) {
+    pub(super) fn be_alone(&mut self, rules: &Rules) {
         self.doing = Doing::Decide;
         self.turn(rules, STAND);
     }
 
     /// Moves without leaving the street.
-    fn slide_on(&mut self) {
+    pub(super) fn slide_on(&mut self) {
         self.place[X] = self.place[X].wrapping_add(self.speed[X]);
         let depth = self.place[DEPTH].wrapping_add(self.speed[DEPTH]);
         self.place[DEPTH] = depth.clamp(0, EDGE * ONE);
@@ -344,16 +382,23 @@ impl Enemy {
     }
 
     /// How far a place is, along or across.
-    fn see(&mut self, i: usize, place: i16) {
+    pub(super) fn see(&mut self, i: usize, place: i16) {
         let far = place.wrapping_sub(whole(self.place[i]));
         (self.boss.side[i], self.boss.far[i]) = (far < 0, far.unsigned_abs());
     }
 
-    fn see_player(&mut self, scene: &Scene) {
+    pub(super) fn see_player(&mut self, scene: &Scene) {
         for i in [X, DEPTH] {
             self.see(i, whole(scene.player.place[i]));
         }
         self.animation = self.animation & !2 | u8::from(self.boss.side[X]) << 1;
+    }
+
+    /// Whether the player cannot be hit now.
+    pub(super) fn see_whether_barred(&mut self, scene: &Scene) {
+        self.boss.barred = scene.player.hurt
+            || scene.player.safe.is_some()
+            || matches!(scene.player.state as u8, 0x5A..=0x5F);
     }
 
     fn attacker_x(&self, scene: &Scene) -> i16 {
@@ -367,7 +412,7 @@ impl Enemy {
     }
 
     /// What it has in common in most of what it does. `None` if that is all in this step.
-    fn suffer_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> Option<Touch> {
+    pub(super) fn suffer_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> Option<Touch> {
         if self.take_damage(rules, scene) == ENDS || self.obey(rules, scene) == ENDS {
             return None;
         }
@@ -377,7 +422,7 @@ impl Enemy {
     /// Loses what the step before says.
     fn take_damage(&mut self, rules: &Rules, scene: &mut Scene) -> Goes {
         let damage = core::mem::take(&mut self.boss.damage);
-        if damage == 0 {
+        if damage == 0 || self.boss.dodges {
             return GOES;
         }
         self.stand_still();
@@ -480,7 +525,8 @@ impl Enemy {
 
     /// Goes to the hands of the player.
     fn be_put_by(&mut self, rules: &Rules, scene: &Scene, message: u8) {
-        let far = rules.boss.held_at.iter().find(|(of, _)| *of == message).map_or(0, |held| held.1);
+        let held_at = &rules.boss.of(self.kind).held_at;
+        let far = held_at.iter().find(|(of, _)| *of == message).map_or(0, |held| held.1);
         let far = i32::from(far) * ONE;
         let left = scene.player.animation & 2 != 0;
         let ahead = matches!(message, 1 | 7);
@@ -502,6 +548,9 @@ impl Enemy {
             Touch::Hits => scene.player.message = 0,
             Touch::Near => self.boss.hold |= hold::NEAR,
             Touch::Thrown(false) => self.boss.hold &= !hold::NEAR,
+            Touch::Struck if self.boss.dodges && self.timer == 0 => {
+                (scene.player.contact, scene.player.message) = (Contact::None, 0);
+            }
             Touch::Struck => {
                 if self.timer == 0 {
                     (self.boss.damage, self.boss.attacker) =
@@ -511,6 +560,15 @@ impl Enemy {
             Touch::Thrown(true) if self.timer == 0 => {
                 let Some(Who::Other(slot)) = self.toucher else { return Some(touch) };
                 let Some(other) = scene.others[usize::from(slot)] else { return Some(touch) };
+                if self.boss.dodges {
+                    if let Some(other) = scene.others[usize::from(slot)]
+                        .as_mut()
+                        .filter(|it| thing::is_thing(it.kind))
+                    {
+                        other.contact = 0;
+                    }
+                    return Some(touch);
+                }
                 let weapon = usize::from(slot) >= thing::HANDS.start;
                 if weapon && other.kind == thing::kind::PEPPER {
                     if self.place[HEIGHT] == self.boss.floor {
@@ -534,9 +592,7 @@ impl Enemy {
     /// What it does alone.
     fn plan(&mut self, rules: &Rules, scene: &mut Scene) {
         self.struck &= super::struck::DOWN;
-        self.boss.barred = scene.player.hurt
-            || scene.player.safe.is_some()
-            || matches!(scene.player.state as u8, 0x5A..=0x5F);
+        self.see_whether_barred(scene);
         self.see_player(scene);
         if self.suffer_as_boss(rules, scene).is_none() {
             return;
@@ -746,7 +802,7 @@ impl Enemy {
     }
 
     /// Keeps some distance across the street from who is near.
-    fn avoid(&mut self) {
+    pub(super) fn avoid(&mut self) {
         let speed = match self.boss.far[1] {
             _ if self.boss.side[DEPTH] => -4,
             0..8 => -4,
@@ -927,7 +983,7 @@ impl Enemy {
         let last = scene.stage.flags & flag::LAST != 0;
         if self.timer == HIDDEN {
             if self.boss.attacker == Some(Who::Player) {
-                rules.things.reward(rules.boss.points, scene.player);
+                rules.things.reward(rules.boss.of(self.kind).points, scene.player);
             }
             if !last {
                 scene.stage.lose(&rules.looks, scene.around.ground.round, self.kind, self.color);
@@ -950,7 +1006,7 @@ impl Enemy {
 
     /// Goes where a throw puts it.
     fn be_moved(&mut self, rules: &Rules, moment: usize, looks_away: bool, sign: i16) {
-        let [along, up] = rules.boss.moved[moment].map(i16::from);
+        let [along, up] = rules.boss.of(self.kind).moved[moment].map(i16::from);
         if looks_away {
             self.animation |= 2;
         }
@@ -1230,7 +1286,8 @@ pub(super) mod tests {
         }
         let held_at = HELD_AT.map(|(message, _)| (message, 20));
         let moved = [[4, 8]; 5];
-        Tables { strength: 16, energy: 10, points: 3, held_at, moved, in_hands, hands }
+        let values = [Values { strength: 16, energy: 10, points: 3, held_at, moved }; HERE];
+        Tables { values, in_hands, hands }
     }
 
     /// The player is at 200, and the end of the round has come.

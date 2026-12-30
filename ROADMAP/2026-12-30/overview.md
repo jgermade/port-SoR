@@ -113,14 +113,17 @@ Sending it to a device goes with the playable round.)*
 - [x] Web version.
 - [x] The sounds that the actions ask for.
 - [x] The boss, alone, and the end of the round until the picture is black.
-- [ ] The scene of the police, and that of the points after the round.
+- [x] The scene of the police, and that of the points after the round.
 - [ ] Desktop version.
 
 **Done when:** round 1 can be played from start to end on both.
 
 ### 5. Complete game
 
-- [ ] How Adam and Blaze play, two players, the other rounds, bosses, screens and both endings.
+- [x] Round 2: its scenery, the enemy with axes (kind `$27`) and its boss (kind `$55`), for one player.
+- [ ] Rounds 3 to 8, with their bosses.
+- [ ] Two players.
+- [ ] The other screens and both endings.
 
 ### 6. Widescreen and mods
 
