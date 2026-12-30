@@ -111,7 +111,9 @@ Sending it to a device goes with the playable round.)*
 - [x] The camera and the program of the round. (Of rounds 1 to 6.)
 - [x] Time and HUD, and the picture of a round played with the buttons alone.
 - [x] Web version.
-- [ ] Boss, the end of the round, the scene of the police, and the sounds that the actions ask for.
+- [x] The sounds that the actions ask for.
+- [x] The boss, alone, and the end of the round until the picture is black.
+- [ ] The scene of the police, and that of the points after the round.
 - [ ] Desktop version.
 
 **Done when:** round 1 can be played from start to end on both.

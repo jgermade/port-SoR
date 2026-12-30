@@ -66,7 +66,8 @@ fn the_first_round_is_played() {
     let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
     let rom = Rom::load(&file).unwrap();
     let sums = [0, 1, 2].map(|player| {
-        let setup = game::Setup { round: 0, player, level: 1, lives: 3, random: 0, steps: 0 };
+        let setup =
+            game::Setup { round: 0, player, level: 1, lives: 3, random: 0, steps: 0, score: 0 };
         let mut game = game::Game::new(rom.clone(), setup).unwrap();
         let mut sum = 0xCBF2_9CE4_8422_2325_u64;
         let mut sounds = 0;

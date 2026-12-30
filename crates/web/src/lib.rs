@@ -16,7 +16,7 @@ pub mod exports;
 pub struct Player {
     /// Where the page leaves the ROM.
     pub file: Vec<u8>,
-    /// What went wrong, for the person who plays.
+    /// What went wrong, or how the round ended, for the person who plays.
     pub message: String,
     /// The last picture: red, green, blue and an opaque byte.
     pub picture: Vec<u8>,
@@ -53,6 +53,7 @@ impl Player {
         match game {
             Ok((game, sound)) => {
                 (self.game, self.sound) = (Some(game), Some(sound));
+                self.message.clear();
                 self.ask();
                 self.draw()
             }
@@ -76,9 +77,17 @@ impl Player {
         }
         let pictures = match game.moment {
             Moment::Playing => 2,
-            Moment::Coming(_) | Moment::Late(_) => 1,
-            Moment::Over => 0,
+            Moment::Coming(_) | Moment::Late(_) | Moment::Leaving(_) => 1,
+            Moment::Over | Moment::Finished => 0,
         };
+        if let Some(bonuses) = game.bonuses() {
+            let score = game.world.player.score;
+            let total = score + bonuses.iter().sum::<u32>();
+            let [clear, time, level] = bonuses;
+            self.message = format!(
+                "Round clear!\nScore {score}\nClear bonus {clear}\nTime bonus {time}\nLevel bonus {level}\nTotal {total}"
+            );
+        }
         self.ask();
         self.draw();
         pictures
@@ -119,7 +128,8 @@ impl Player {
 mod tests {
     use super::*;
 
-    const SETUP: Setup = Setup { round: 0, player: 0, level: 1, lives: 3, random: 0, steps: 0 };
+    const SETUP: Setup =
+        Setup { round: 0, player: 0, level: 1, lives: 3, random: 0, steps: 0, score: 0 };
 
     #[test]
     fn says_what_is_wrong_with_a_file() {

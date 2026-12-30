@@ -11,7 +11,7 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, seven kinds of enemies and the weapons act, the program of rounds 1 to 6, the sound, round 1 without its boss in a web page, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, seven kinds of enemies, the first boss and the weapons act, the program of rounds 1 to 6, the sound, round 1 in a web page, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|

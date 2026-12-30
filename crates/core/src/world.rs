@@ -120,6 +120,7 @@ impl World {
     /// A player comes back, and all the enemies that are standing fall.
     pub(crate) fn knock_all(&mut self) {
         const ENEMIES: usize = 32;
+        self.stage.checks = true;
         let held = self.player.held.map(usize::from);
         let enemies = self.others.iter_mut().enumerate().take(ENEMIES);
         for (_, enemy) in enemies.filter(|(index, _)| Some(*index) != held) {

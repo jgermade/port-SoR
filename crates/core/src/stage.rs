@@ -7,6 +7,7 @@ use crate::{
     DataError,
     enemy::{Doing, Enemy, kind},
     ground::Ground,
+    orders::{Orders, noise},
     pack,
     player::set_whole,
     rom::Rom,
@@ -21,7 +22,9 @@ const STARTS: u32 = 0x1_C1C4;
 /// How far one third of a segment is from the next one, and where the first one is.
 const THIRDS: u32 = 0x1_C1BC;
 /// What is loaded for the end of a round, 6 bytes for each: colors, and the list of cells.
-const LAST: u32 = 0x1_C378;
+pub(crate) const LAST: u32 = 0x1_C378;
+/// The number of the colors of the one of the end, which are not with the others.
+pub(crate) const LAST_COLORS: u8 = 15;
 /// Lists of cells to load.
 const CELLS: u32 = 0x8672;
 const CELL_LISTS: usize = 0x1F;
@@ -291,6 +294,14 @@ pub struct Stage {
     pub goes_on: bool,
     /// Something heavy has fallen, and the picture will shake.
     pub shaken: bool,
+    /// The one of the end of the round has no energy, and the time does not count.
+    pub beaten: bool,
+    /// The round has ended.
+    pub ends: bool,
+    /// A player has come back, and the program looks whether somebody is left.
+    pub checks: bool,
+    /// What it asks the sound for.
+    pub orders: Orders,
     /// The level, from 0.
     pub level: u8,
     /// What is being loaded.
@@ -348,6 +359,11 @@ impl Stage {
         }
     }
 
+    /// Nobody else comes, because the round ends.
+    pub(crate) fn wait_for_end(&mut self) {
+        self.go(Phase::Clear);
+    }
+
     fn end_segment(&mut self) {
         self.flags = 0;
         self.go(Phase::Next);
@@ -396,17 +412,28 @@ impl Stage {
             Phase::Gather => self.gather(rules, others),
             Phase::Choose => self.choose(rules),
             Phase::Load => self.bring(rules, others, ground, camera),
-            Phase::Clear | Phase::Other => {}
+            Phase::Clear => {
+                let left = |other: &Option<Enemy>| other.is_some_and(|enemy| enemy.is_common());
+                if core::mem::take(&mut self.checks)
+                    && self.flags & flag::LAST == 0
+                    && !others.iter().take(ENEMIES).any(left)
+                {
+                    self.end_segment();
+                }
+            }
+            Phase::Other => {}
             Phase::Last => {
                 if self.flags & flag::LAST == 0 {
                     self.flags |= flag::LAST;
-                    self.colors[0] = 15;
+                    self.colors[0] = LAST_COLORS;
                     (self.sets[LAST_SET], self.steps) = (rules.last, 32);
                     self.loader.ask(rules, rules.last);
+                    self.orders.ask(noise::HUSH);
                 }
                 if self.loader.queue.is_empty() {
                     self.steps -= 1;
                     if self.steps == 0 {
+                        self.orders.ask(noise::BOSS_MUSIC);
                         self.go(Phase::Prepare);
                     }
                 }
@@ -860,6 +887,25 @@ mod tests {
         street.until(Phase::Walk);
         assert!(street.stage.goes_on);
         assert_eq!(street.stage.sets, [0, 1, 3, 0, 0]);
+    }
+
+    #[test]
+    fn a_player_who_comes_back_to_an_empty_street_goes_on() {
+        let after = |flags, enemies| {
+            let mut street = stopped();
+            street.others.iter_mut().skip(enemies).for_each(|other| *other = None);
+            street.stage.wait_for_end();
+            street.stage.flags = flags;
+            street.step(0);
+            assert_eq!(street.stage.phase, Phase::Clear);
+            street.stage.checks = true;
+            street.step(0);
+            street.stage.phase
+        };
+        assert_eq!(after(0, 0), Phase::Next);
+        // Somebody is left, or the one of the end was there.
+        assert_eq!(after(0, 1), Phase::Clear);
+        assert_eq!(after(flag::LAST, 0), Phase::Clear);
     }
 
     #[test]

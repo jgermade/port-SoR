@@ -51,6 +51,16 @@ pub mod noise {
     pub const WHIPPER: u8 = 0xD5;
     /// The other enemies die, by the parity of where they are.
     pub const CRY: [u8; 2] = [0xD8, 0xD9];
+    /// The enemy of the end of the round dies.
+    pub const BOSS_CRY: u8 = 0xDA;
+    /// Its boomerang is thrown, or comes back.
+    pub const BOOMERANG: u8 = 0xB5;
+    /// The player hits the boomerang.
+    pub const BOOMERANG_FALLS: u8 = 0xB7;
+    /// The music goes away before the end of the round, and then this one comes.
+    pub const HUSH: u8 = 0xE0;
+    /// See [`HUSH`].
+    pub const BOSS_MUSIC: u8 = 0x87;
     /// The music goes away.
     pub const FAREWELL: u8 = 0xE1;
     /// The music of each round, from 0 on.

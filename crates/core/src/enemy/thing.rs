@@ -5,7 +5,8 @@
 //! [`Enemy::second_timer`] is what its holder says, see [`order`].
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, set_whole, shutter, whole,
+    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, boss, set_whole, shutter,
+    whole,
 };
 use crate::{
     DataError,
@@ -190,12 +191,20 @@ impl Things {
 
 /// The animations of the shadows go with the others.
 pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
-    ANIMATIONS.into_iter().chain([(SHADOW, SHADOWS), (shutter::KIND, shutter::ANIMATIONS)])
+    ANIMATIONS.into_iter().chain([
+        (SHADOW, SHADOWS),
+        (shutter::KIND, shutter::ANIMATIONS),
+        (boss::KIND, boss::ANIMATIONS),
+        (boss::BOOMERANG, boss::ANIMATIONS),
+    ])
 }
 
 /// Whether a kind is one of those that are here.
 pub fn is_thing(kind: u8) -> bool {
-    kind != BROKEN && kind != shutter::KIND && tables().any(|(of, _)| of == kind)
+    !boss::is_here(kind)
+        && kind != BROKEN
+        && kind != shutter::KIND
+        && tables().any(|(of, _)| of == kind)
 }
 
 /// Whether the cells of a kind go from [`COMMON_CELLS`] on.

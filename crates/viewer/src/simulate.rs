@@ -5,7 +5,7 @@ use crate::{
     progress::Progress,
 };
 use port_sor_core::{
-    enemy::{self, Doing, Enemy, Who, kind, thing},
+    enemy::{self, Doing, Enemy, Who, boss, kind, thing},
     ground::Ground,
     orders::Orders,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
@@ -54,6 +54,8 @@ const ALONE: [usize; 4] = [0xFA1F, 0xFA0D, 0xFA14, 0xFA15];
 /// Times that the first player can call them.
 const CALLS: usize = 0xFF21;
 const LIVES: usize = 0xFF20;
+/// A player has come back, and the one of the end of the round falls.
+const KNOCKED: usize = 0xFA53;
 const SCORE: usize = 0xFF09;
 
 fn long(data: &[u8], at: usize) -> i32 {
@@ -145,7 +147,7 @@ pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
 }
 
 /// Six digits.
-fn score(ram: &[u8]) -> u32 {
+pub fn score(ram: &[u8]) -> u32 {
     ram[SCORE..][..3]
         .iter()
         .fold(0, |sum, two| sum * 100 + u32::from(two >> 4) * 10 + u32::from(two & 15))
@@ -166,6 +168,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let pair = |at: usize| [word(object, at), word(object, at + 2)];
     let thing = thing::is_thing(object[0]);
     let enemy = (0x20..0x2B).contains(&object[0]) && object[0] != police::KIND;
+    let is_boss = boss::is_here(object[0]);
     let only = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| match word(object, at) {
         0 => None,
@@ -173,7 +176,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     };
     let arrow = object[0] == thing::kind::ARROW;
     let armed = matches!(object[0], kind::KNIFER | kind::BATTER);
-    (object[0] != 0).then(|| Enemy {
+    let all = (object[0] != 0).then(|| Enemy {
         kind: object[0],
         doing: if object[0] == police::KIND {
             Doing::Police
@@ -231,8 +234,72 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         behind: object[1] & 0x80 != 0,
         in_front: object[1] & 0x10 != 0,
         on_screen: object[1] & 2 != 0,
-        attributes: if enemy || object[0] == enemy::shutter::KIND { word(object, 0x0E) } else { 0 },
-    })
+        attributes: if enemy || is_boss || object[0] == enemy::shutter::KIND {
+            word(object, 0x0E)
+        } else {
+            0
+        },
+        boss: boss::Memory::default(),
+    });
+    if is_boss { all.map(|common| read_boss(ram, object, common)) } else { all }
+}
+
+/// Those of the end of a round use the bytes of the others for other things.
+fn read_boss(ram: &[u8], object: &[u8], common: Enemy) -> Enemy {
+    let own = object[0] == boss::KIND;
+    let kept = |has: bool, at: usize| if has { object[at] } else { 0 };
+    let who = |at: usize| match word(object, at) {
+        0 => None,
+        pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
+    };
+    Enemy {
+        boss: boss::Memory {
+            strength: object[0x4A],
+            floor: long(object, 0x4C),
+            far: [word(object, 0x50), word(object, 0x52)],
+            side: [object[0x60] != 0, object[0x61] != 0],
+            hold: object[0x66],
+            plan: object[0x67],
+            wait: object[0x78],
+            coming: kept(own, 0x5C),
+            near: object[0x6A] & 1 != 0,
+            barred: object[0x77] != 0,
+            weave: object[0x6B],
+            bounces: object[0x63],
+            damage: object[0x6C],
+            attacker: who(0x70),
+            partner: slot(word(object, 0x6E)),
+            falling: object[0x7B],
+            knocked: own && ram[KNOCKED] != 0,
+        },
+        timer: object[0x62],
+        animation: common.animation,
+        strength: object[0x34],
+        struck: object[0x37],
+        toucher: common.toucher,
+        place: common.place,
+        speed: common.speed,
+        screen: common.screen,
+        boxes: common.boxes,
+        energy: common.energy,
+        visible: common.visible,
+        animated: common.animated,
+        frame: common.frame,
+        steps: common.steps,
+        left_steps: common.left_steps,
+        stays: common.stays,
+        shadow: common.shadow,
+        no_shadow: common.no_shadow,
+        behind: common.behind,
+        in_front: common.in_front,
+        on_screen: common.on_screen,
+        solid: common.solid,
+        attributes: common.attributes,
+        done: common.done,
+        behavior: common.behavior,
+        drop: kept(own, 0x41),
+        ..Enemy::new(object[0], common.doing)
+    }
 }
 
 /// Whether an object that we do not have breaks in this step: it goes away, or begins to do something else.
@@ -378,6 +445,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 }
                 None => {}
             }
+            // What is there from another round does not count.
+            before.copy_from_slice(&ram);
         }
         let camera = CAMERA.map(|at| word(&ram, at) as i16);
         let around = |ground, obstacles, now: &[u8]| Around {
@@ -505,6 +574,10 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 if is_ours(&ours.others[index]) {
                     ours.act(index, players, rules, &around);
                 } else {
+                    if ours.others[index].is_none() {
+                        // Nothing acts, but what was there will not be drawn.
+                        ours.act(index, players, rules, &around);
+                    }
                     let boxes = ours.others[index].map(|other| other.boxes);
                     let mut now = read_other(&ram, index);
                     // Those that we do not have count for the round too.
@@ -609,6 +682,12 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 });
                 if others_chose && ours.others[index] != now {
                     enemies.wait("another object chose first");
+                } else if progress.is_none()
+                    && index < ENEMIES
+                    && ours.others[index].is_none()
+                    && now.is_some_and(|now| now.doing == Doing::Arrive)
+                {
+                    enemies.wait("the round puts it");
                 } else if ours.others[index] != now && was == Doing::Fly && breaks(&before, &ram) {
                     enemies.wait("a weapon broke an object that is not ours");
                 } else {

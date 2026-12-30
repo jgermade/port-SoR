@@ -6,7 +6,7 @@ use crate::{
     DataError,
     camera::{Camera, Stops},
     enemy::{
-        self, Doing, Enemy,
+        self, Doing, Enemy, boss,
         thing::{kind::ARROW, show_sign},
     },
     ground::Ground,
@@ -15,7 +15,7 @@ use crate::{
     rom::Rom,
     round::Round,
     screen::Screen,
-    stage::{self, Stage},
+    stage::{self, Stage, flag},
     video::Unsupported,
     world::{OBJECTS, World},
 };
@@ -52,6 +52,8 @@ pub struct Setup {
     pub random: u32,
     /// The program counts steps from the start of the round, and some things look at the low bits.
     pub steps: u16,
+    /// The points of the rounds before.
+    pub score: u32,
 }
 
 /// What a game is waiting for.
@@ -63,6 +65,10 @@ pub enum Moment {
     Playing,
     /// The time is over, and nothing moves for these steps.
     Late(u16),
+    /// The round has ended, and the picture goes to black with these steps left.
+    Leaving(u16),
+    /// The picture is black: the next thing is the points of the round.
+    Finished,
     /// There are no lives left.
     Over,
 }
@@ -95,6 +101,8 @@ pub struct Game {
     seen_time: u8,
     /// The points that are seen: those that there were after the part of the player.
     score: u32,
+    /// The one of the end of the round, and the energy that is seen.
+    boss: Option<(usize, i16)>,
     screen: Screen,
     /// What the last step has asked the sound for.
     pub orders: Orders,
@@ -123,6 +131,12 @@ fn time_for(round: u16, segment: u16) -> u8 {
     }
 }
 
+/// The points for another life, after some others.
+fn life_points(extra: u8) -> u32 {
+    let [first, more] = LIFE_POINTS;
+    first + more * u32::from(extra)
+}
+
 /// One less, in decimal.
 fn less(count: u8) -> u8 {
     if count & 0xF == 0 { count.wrapping_sub(7) } else { count - 1 }
@@ -147,6 +161,7 @@ impl Game {
         };
         let stage = Stage::start(&round, level, &mut others, &ground, start[0]);
         let mut fighter = Fighter::new(setup.lives);
+        fighter.score = setup.score;
         fighter.come_in(&players, start[0]);
         let screen = Screen::new(&rom, number, map, &stage)?;
         let mut world = World::new(fighter);
@@ -164,9 +179,11 @@ impl Game {
             time: (time_for(number, 0), TIME_STEPS),
             steps: setup.steps,
             seen: 0,
-            extra: 0,
-            score: 0,
+            extra: (0..EXTRA_LIVES).take_while(|extra| setup.score >= life_points(*extra)).count()
+                as u8,
+            score: setup.score,
             seen_time: time_for(number, 0),
+            boss: None,
             screen,
             orders: Orders::default(),
             rom,
@@ -185,6 +202,7 @@ impl Game {
         self.orders = Orders::default();
         self.advance(pad)?;
         self.orders.add(core::mem::take(&mut self.world.orders));
+        self.orders.add(core::mem::take(&mut self.world.stage.orders));
         if self.moment == Moment::Over {
             return Ok(());
         }
@@ -198,7 +216,17 @@ impl Game {
 
     fn advance(&mut self, pad: Pad) -> Result<(), DataError> {
         match self.moment {
-            Moment::Over => return Ok(()),
+            Moment::Over | Moment::Finished => return Ok(()),
+            Moment::Leaving(left) => {
+                self.steps = self.steps.wrapping_add(1);
+                self.screen.darken(left);
+                self.unpack()?;
+                self.moment = Moment::Leaving(left - 1);
+                if left == 1 {
+                    self.orders.ask(noise::FAREWELL);
+                    self.moment = Moment::Finished;
+                }
+            }
             Moment::Coming(left) => {
                 self.steps = self.steps.wrapping_add(1);
                 self.program(true)?;
@@ -222,7 +250,10 @@ impl Game {
             }
             Moment::Playing => {
                 self.steps = self.steps.wrapping_add(1);
-                self.pass_time();
+                if !self.world.stage.beaten {
+                    self.pass_time();
+                }
+                self.watch_boss();
                 self.screen.call_second();
                 self.screen.cycle();
                 let obstacles = obstacles(&self.world.others);
@@ -234,7 +265,9 @@ impl Game {
                 self.unpack()?;
                 self.world.stage.loader.begin();
                 self.program(false)?;
-                if self.time == (0, TIME_STEPS) {
+                if self.world.stage.ends {
+                    self.moment = Moment::Leaving(FADE);
+                } else if self.time == (0, TIME_STEPS) && !self.world.stage.beaten {
                     self.moment = Moment::Late(LATE);
                 }
             }
@@ -252,6 +285,18 @@ impl Game {
         &self.screen
     }
 
+    /// The points that the round gives when it has ended: for ending it with calls left, for the time that is left, and
+    /// for the level. The program adds them at `$018240`, in a scene that is not here.
+    pub fn bonuses(&self) -> Option<[u32; 3]> {
+        const EACH: u32 = 10_000;
+        const TIME: u32 = 100;
+        (self.moment == Moment::Finished).then(|| {
+            let calls = u32::from(self.world.player.calls);
+            let time = u32::from(self.time.0 >> 4) * 10 + u32::from(self.time.0 & 0xF);
+            [(calls + 1) * EACH, time * TIME, u32::from(self.level) * EACH]
+        })
+    }
+
     /// The time that there is for a part of the round.
     fn set_time(&mut self, segment: u16) {
         self.seen_time = time_for(self.ground.round, segment);
@@ -267,6 +312,21 @@ impl Game {
             if *time == 0 {
                 self.orders.ask(noise::FAREWELL);
             }
+        }
+    }
+
+    /// Finds the one of the end of the round, and its energy.
+    fn watch_boss(&mut self) {
+        let is_boss = |other: &Option<Enemy>| {
+            other.is_some_and(|enemy| enemy.kind == boss::KIND && enemy.doing != Doing::Arrive)
+        };
+        let others = &self.world.others;
+        if self.world.stage.flags & flag::LAST != 0
+            && let Some(slot) =
+                self.boss.map(|(slot, _)| slot).or_else(|| others.iter().position(is_boss))
+        {
+            let left = others[slot].filter(|enemy| enemy.kind == boss::KIND);
+            self.boss = Some((slot, left.map_or(0, |enemy| enemy.energy)));
         }
     }
 
@@ -319,9 +379,8 @@ impl Game {
             return Ok(());
         }
         self.world.move_player(&self.players, pad, &around);
-        let [first, more] = LIFE_POINTS;
         let player = &mut self.world.player;
-        if self.extra < EXTRA_LIVES && player.score >= first + more * u32::from(self.extra) {
+        if self.extra < EXTRA_LIVES && player.score >= life_points(self.extra) {
             self.extra += 1;
             player.gain_life();
             self.orders.ask(noise::LIFE);
@@ -375,6 +434,9 @@ impl Game {
     fn show(&mut self, moment: Moment) -> Result<(), DataError> {
         self.screen.move_planes(&self.camera);
         self.screen.write_bar(&self.rom, &self.world.player, self.score, self.seen_time);
+        if let Some((_, energy)) = self.boss {
+            self.screen.write_boss(&self.rom, energy)?;
+        }
         let number = self.players.number();
         let letters = match moment {
             Moment::Coming(_) => self.screen.letters[0].clone(),

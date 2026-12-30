@@ -8,7 +8,7 @@ use crate::{
     boxes::{BoxNumber, Owner, Volume},
     cast,
     enemy::{
-        Doing, Enemy, Who, struck,
+        Doing, Enemy, Who, boss, struck,
         thing::{self, kind, order},
     },
     ground::{Floor, Ground},
@@ -43,6 +43,8 @@ const EDGES: u32 = 0x45D4;
 const DAMAGE: u32 = 0x423C;
 /// Where the player is over an enemy, by animation.
 const OVER: u32 = 0x4C3E;
+/// The same, over the one of the end of the first round.
+const OVER_BOSS: u32 = 0x4B6E;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
@@ -406,6 +408,7 @@ pub struct Rules {
     edges: Vec<u8>,
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
+    over_boss: [[[i8; 2]; FRAMES]; 2],
     /// The same, from the enemy that throws the player.
     thrown: [[i8; 2]; FRAMES],
     /// Along and across, for each state.
@@ -440,8 +443,8 @@ impl Rules {
         let list =
             |at| (0..u32::from(STATES) / 2).map(|i| byte(at + i)).collect::<Result<Vec<_>, _>>();
         // The high bit says that there is something there.
-        let over = |entry: u32| {
-            let list = OVER + (word(OVER + entry)? & 0x7FFF);
+        let over = |table: u32, entry: u32| {
+            let list = table + (word(table + entry)? & 0x7FFF);
             let list = list + u32::from(byte(list + u32::from(number))?);
             let mut all = [[0; 2]; FRAMES];
             for (frame, moved) in (0..).zip(&mut all) {
@@ -480,8 +483,9 @@ impl Rules {
             messages: list(MESSAGES)?,
             ends: list(ENDS)?,
             edges: list(EDGES)?,
-            over: [over(6)?, over(24)?],
-            thrown: over(14)?,
+            over: [over(OVER, 6)?, over(OVER, 24)?],
+            over_boss: [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
+            thrown: over(OVER, 14)?,
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
                 .collect::<Result<_, _>>()?,
@@ -749,7 +753,8 @@ impl Fighter {
         let x = whole(self.place[X]) as u16;
         let other = self.other.and_then(|other| others[usize::from(other)].as_ref());
         let there = other.map_or(0, |other| whole(other.place[X]) as u16);
-        let ahead = if self.left { x >= there } else { there >= x };
+        // The program means to compare with the other one on both sides, but on the left it does it with the animation.
+        let ahead = if self.left { x >= u16::from((self.animation / 2) & !1) } else { there >= x };
         // The hit to the back is for the other side.
         if !ahead && self.animation & !3 != BACK_ATTACK {
             return;
@@ -1633,6 +1638,7 @@ impl Fighter {
             return;
         };
         let path = match (self.animation & !3, self.passing_back) {
+            (OVER_ENEMY, back) if enemy.kind == boss::KIND => &rules.over_boss[usize::from(back)],
             (OVER_ENEMY, back) => &rules.over[usize::from(back)],
             (THROWN, _) => &rules.thrown,
             _ => return,
@@ -1977,6 +1983,7 @@ pub(crate) mod tests {
             ends: vec![0x11; codes / 2],
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
+            over_boss: [[[30, -20]; FRAMES]; 2],
             thrown: [[0; 2]; FRAMES],
             // The first hit has it 30 pixels ahead and 50 up.
             sparks: core::array::from_fn(|place| (place == 4).then_some([[30, -50]; 3])),
@@ -2219,11 +2226,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_hit_shines_ahead_only() {
+    fn a_hit_shines_ahead_only_when_looking_to_the_right() {
         assert_eq!(spark(false, 130), Some([130, 60, 110]));
         assert_eq!(spark(true, 70), Some([70, 60, 110]));
         assert_eq!(spark(false, 70), None);
-        assert_eq!(spark(true, 130), None);
+        assert_eq!(spark(true, 130), Some([70, 60, 110]));
     }
 
     #[test]

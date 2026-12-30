@@ -12,7 +12,7 @@ use crate::{
     rom::Rom,
     round::{BLOCK, Plane, Round},
     sprite::Animation,
-    stage::Stage,
+    stage::{self, Stage},
     video::{HEIGHT, Unsupported, Video, WIDTH},
     world::World,
 };
@@ -49,6 +49,16 @@ const TALL_DIGITS: u16 = 0x6C0;
 /// The cell of the energy that is neither full nor empty, and its lines.
 const PART: u16 = 0x6DA;
 const PARTS: u32 = 0x4F2C;
+/// The bar of the one of the end of a round: its name; the cells of a full piece, of the one that is neither full nor
+/// empty and of an empty one; those of all the pieces when it has more than that; the lines of the second one; and
+/// the frame. The energy fits in it four times.
+const BOSS_NAME: u32 = 0x1_197E;
+const BOSS_CELLS: [u16; 3] = [0x86BE, 0x86FC, 0x87F2];
+const BOSS_FULL: [(u16, u16); 2] = [(0x61, 0x86FB), (0x51, 0x86FA)];
+const BOSS_PARTS: u32 = 0x1_1930;
+const BOSS_FRAME: [u16; 3] = [0x86D6, 0x86D7, 0x8ED6];
+/// The register with the lines that the bar has.
+const BAR_LINES: usize = 0x12;
 /// Colors of the enemies, by number.
 const ENEMY_COLORS: u32 = 0x1_FACC;
 /// Colors that change with time, by round.
@@ -266,6 +276,11 @@ impl Screen {
                 continue;
             }
             self.enemies[place] = number;
+            if number == stage::LAST_COLORS {
+                let list = long_at(rom, stage::LAST + 6 * u32::from(self.round))?;
+                palette::load(rom, list, &mut self.video.colors)?;
+                continue;
+            }
             let mut list =
                 ENEMY_COLORS + u32::from(word_at(rom, ENEMY_COLORS + 2 * u32::from(number))?);
             if place < 2 {
@@ -286,6 +301,16 @@ impl Screen {
             let more = (*color >> shift & 0xF) + 2;
             if more <= goal >> shift & 0xF {
                 *color = *color & !(0xF << shift) | more << shift;
+            }
+        }
+    }
+
+    /// The picture goes to black, in the same way.
+    pub fn darken(&mut self, left: u16) {
+        let Some(shift) = [Some(0), Some(4), Some(8), None][usize::from(left & 3)] else { return };
+        for color in &mut self.video.colors {
+            if *color >> shift & 0xF >= 2 {
+                *color -= 2 << shift;
             }
         }
     }
@@ -378,6 +403,49 @@ impl Screen {
                 self.put(at + 4 * i, &line);
             }
         }
+    }
+
+    /// Puts the energy of the one of the end of the round under that of the player, in a line that is not there before.
+    pub fn write_boss(&mut self, rom: &Rom, energy: i16) -> Result<(), DataError> {
+        const ROW: usize = WINDOW + 128 * 3;
+        const NEXT: usize = ROW + 128;
+        const NAME_AT: usize = 17;
+        const WIDE: usize = WIDTH / 8;
+        if self.video.registers[BAR_LINES] == REGISTERS[BAR_LINES] {
+            self.video.registers[BAR_LINES] += 1;
+            self.video.memory.copy_within(ROW..ROW + 2 * WIDE, NEXT);
+            let [left, middle, right] = BOSS_FRAME;
+            for i in 0..WIDE {
+                let side = if i == 0 { left } else { right };
+                let cell = if (1..WIDE - 1).contains(&i) { middle } else { side };
+                self.put_word(ROW + 2 * i, cell);
+            }
+            for (i, address) in (BOSS_NAME..).step_by(2).enumerate().take(10) {
+                self.put_word(ROW + 2 * (NAME_AT + i), word_at(rom, address)?);
+            }
+        }
+        let energy = 4 * energy.max(0) as u16;
+        let (full, part) = (usize::from(energy / 8), u32::from(energy % 8));
+        let more = BOSS_FULL.iter().find(|(least, _)| energy >= *least);
+        for i in 0..10 {
+            let [whole, some, empty] = BOSS_CELLS;
+            let cell = match more {
+                Some((_, cell)) => *cell,
+                None if i < full => whole,
+                None if i == full => some,
+                None => empty,
+            };
+            self.put_word(ROW + 2 * (1 + i), cell);
+        }
+        if more.is_none() {
+            let address = BOSS_PARTS + 4 * part;
+            let line = rom.array::<4>(address).ok_or(DataError { address })?;
+            let at = usize::from(BOSS_CELLS[1] & 0x7FF) * 32;
+            for i in 0..8 {
+                self.put(at + 4 * i, &if i < 3 { [0x22; 4] } else { line });
+            }
+        }
+        Ok(())
     }
 
     /// Makes the list of sprites. The player's cells go with it.

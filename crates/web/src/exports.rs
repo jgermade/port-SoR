@@ -32,7 +32,7 @@ exports! {
     fn load() -> bool { |player| player.load() }
     /// Begins a round. Lives are in decimal.
     fn start(round: u16, character: u8, level: u8, lives: u8, random: u32) -> bool { |player| {
-        player.start(Setup { round, player: character, level, lives, random, steps: 0 })
+        player.start(Setup { round, player: character, level, lives, random, steps: 0, score: 0 })
     } }
     /// A step: see [`Player::step`].
     fn step(held: u8) -> u8 { |player| player.step(held) }

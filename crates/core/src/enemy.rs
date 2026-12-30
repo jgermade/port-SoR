@@ -4,6 +4,7 @@
 //! `$00B236` says what each kind does. They choose with random numbers and with the count of steps.
 
 mod armed;
+pub mod boss;
 mod holder;
 mod leaper;
 pub mod shutter;
@@ -234,6 +235,18 @@ pub enum Doing {
     Puff,
     /// Broken.
     Break,
+    /// On the floor after falling, or without energy. For [`boss`].
+    Sprawl,
+    /// Thrown over the player.
+    Overturned,
+    /// Lifted from behind, and thrown on its head.
+    Lifted,
+    /// Thrown to the front.
+    Rolled,
+    /// In a cloud of pepper.
+    Choke,
+    /// The boomerang comes back.
+    ComeBack,
     /// Not an enemy: what waits for the fire. See [`crate::police`].
     Police,
     /// Something that is not here. Others touch it, but it does not act.
@@ -321,6 +334,7 @@ impl Doing {
                 (0xC, Self::Beg),
             ],
             shutter::KIND => shutter::DOINGS,
+            kind if boss::is_here(kind) => boss::own(kind),
             kind => thing::own(kind),
         }
     }
@@ -349,6 +363,7 @@ pub struct Rules {
     /// By kind, from [`FIRST_KIND`] on.
     actions: Vec<Vec<Option<Action>>>,
     things: thing::Things,
+    boss: boss::Tables,
     pub(crate) looks: Looks,
     energies: [[[u8; 3]; 2]; ALL_KINDS],
     given: [[u8; 3]; ALL_KINDS],
@@ -444,6 +459,7 @@ impl Rules {
                 .collect::<Result<_, _>>()?,
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             things: thing::Things::read(rom)?,
+            boss: boss::Tables::read(rom)?,
             looks: Looks::read(rom)?,
             energies: {
                 let mut all = [[[0; 3]; 2]; ALL_KINDS];
@@ -618,6 +634,8 @@ pub struct Enemy {
     pub on_screen: bool,
     /// Its colors and where its cells are, as the video chip needs them.
     pub attributes: u16,
+    /// What only the enemies of the end of a round have.
+    pub boss: boss::Memory,
 }
 
 /// What an enemy finds when it acts.
@@ -724,6 +742,7 @@ impl Enemy {
             in_front: false,
             on_screen: false,
             attributes: 0,
+            boss: boss::Memory::default(),
         }
     }
 
@@ -750,20 +769,33 @@ impl Enemy {
     /// Falls because a player comes back.
     pub(crate) fn fall_back(&mut self) {
         const THROWN: u8 = 3;
-        const COMING: u8 = 6;
-        let coming = Doing::from_code(self.kind, COMING);
-        if !self.visible
-            || self.attributes == 0
-            || !self.is_common()
-            || self.doing == coming
-            || self.is_coming()
-        {
+        // Those of the end of a round find it when they act.
+        self.boss.knocked = self.kind == boss::KIND;
+        if !self.can_be_felled() {
             return;
         }
         (self.doing, self.done, self.part) = (Doing::from_code(self.kind, THROWN), 1, 0);
         set_whole(&mut self.speed[X], 4);
         set_whole(&mut self.speed[HEIGHT], -7);
         (self.animated, self.animation, self.frame) = (true, FALLING | 2, 0);
+    }
+
+    fn can_be_felled(&self) -> bool {
+        const DYING: u8 = 6;
+        self.visible
+            && self.attributes != 0
+            && self.is_common()
+            && self.doing != Doing::from_code(self.kind, DYING)
+            && !self.is_coming()
+    }
+
+    /// Dies because the one of the end of the round has died.
+    fn fall_dead(&mut self) {
+        if self.can_be_felled() {
+            self.struck |= struck::LET_GO;
+            self.energy = -1;
+            self.go(Doing::Down);
+        }
     }
 
     /// Sets a bit of what it has done. Says whether it was not set.
@@ -849,6 +881,11 @@ impl Enemy {
         }
         if self.kind == shutter::KIND {
             return self.act_as_shutter(rules, scene);
+        }
+        match self.kind {
+            boss::KIND => return self.act_as_boss(rules, scene),
+            boss::BOOMERANG => return self.act_as_boomerang(rules, scene),
+            _ => {}
         }
         let armed = matches!(self.kind, kind::KNIFER | kind::BATTER);
         match self.doing {
@@ -2264,7 +2301,7 @@ pub(crate) mod tests {
     use alloc::vec;
 
     const BODY: u8 = 1;
-    const ATTACK: u8 = 2;
+    pub(super) const ATTACK: u8 = 2;
 
     /// Every animation has 10 frames of 2 steps, and those of hitting reach 40 pixels in the last ones.
     pub(crate) fn rules() -> Rules {
@@ -2285,11 +2322,12 @@ pub(crate) mod tests {
             tables: Vec::new(),
             things: thing::Things::default(),
             looks: Looks::default(),
+            boss: boss::tests::tables(),
             energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],
             given: [[0; 3]; ALL_KINDS],
             distances: [32; 16],
             of_things: thing::tables()
-                .map(|(kind, _)| (kind, (0..11).map(|place| action(2 * place)).collect()))
+                .map(|(kind, _)| (kind, (0..36).map(|place| action(2 * place)).collect()))
                 .collect(),
             boxes,
             directions: vec![[0x8000, 0x8000]; 64],

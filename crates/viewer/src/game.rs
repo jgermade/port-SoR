@@ -2,7 +2,7 @@
 
 use crate::{
     compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, Scene, word},
-    simulate::{read, read_other},
+    simulate::{read, read_other, score},
 };
 use port_sor_core::{
     enemy::Doing,
@@ -49,6 +49,7 @@ fn begin(rom: &Rom, ram: &[u8]) -> Result<Game, Box<dyn Error>> {
         lives: ram[LIVES],
         random: u32::from(word(ram, RANDOM)) << 16 | u32::from(word(ram, RANDOM + 2)),
         steps: word(ram, COUNT),
+        score: score(ram),
     };
     println!("{setup:x?}");
     Ok(Game::new(rom.clone(), setup)?)
@@ -133,36 +134,41 @@ fn orders(ram: &[u8], before: u16) -> Orders {
 /// Ours, without those that the original does not note: it writes the music and the end of the time by itself.
 fn noted(ours: &Orders) -> Orders {
     let mut all = Orders::default();
-    let written = |number: &u8| (0x81..0xA0).contains(number) || *number == noise::TIME_OVER;
+    let written = |number: &u8| {
+        (0x81..0xA0).contains(number) || [noise::TIME_OVER, noise::HUSH].contains(number)
+    };
     ours.iter().filter(|number| !written(number)).for_each(|number| all.ask(number));
     all
 }
 
-/// The moments with a picture, by the step that the program has counted.
+/// The moments with a picture, by how many times a round has begun, and the step that the program has counted.
 struct Pictures {
-    all: BTreeMap<u16, Vec<Scene>>,
+    all: BTreeMap<(usize, u16), Vec<Scene>>,
     seen: u32,
     different: u32,
 }
 
 impl Pictures {
     fn read(path: Option<&str>) -> Result<Self, Box<dyn Error>> {
-        let mut all: BTreeMap<u16, Vec<Scene>> = BTreeMap::new();
+        let mut all: BTreeMap<_, Vec<Scene>> = BTreeMap::new();
+        let (mut played, mut last) = (0, 0);
         if let Some(path) = path {
             let mut file = BufReader::new(File::open(path)?);
             while let Some(scene) = Scene::read(&mut file)? {
                 if scene.ram[MODE] == PLAYING {
                     // What a step leaves is seen just after it.
                     let shown = word(&scene.ram, COUNT).wrapping_sub(1);
-                    all.entry(shown).or_default().push(scene);
+                    played += usize::from(shown < last);
+                    last = shown;
+                    all.entry((played, shown)).or_default().push(scene);
                 }
             }
         }
         Ok(Self { all, seen: 0, different: 0 })
     }
 
-    fn compare(&mut self, game: &Game) -> Result<(), Box<dyn Error>> {
-        for scene in self.all.get(&game.steps).into_iter().flatten() {
+    fn compare(&mut self, played: usize, game: &Game) -> Result<(), Box<dyn Error>> {
+        for scene in self.all.get(&(played, game.steps)).into_iter().flatten() {
             let picture = game.draw().map_err(|error| error.0)?;
             let ours: Vec<u8> = picture.into_iter().flat_map(rgb).collect();
             let theirs = scene.picture.chunks(3);
@@ -210,6 +216,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
     let mut ram = vec![0; RAM];
     let mut game: Option<Game> = None;
     let mut pad = Pad::default();
+    let mut played = 0;
     let mut missing = BTreeMap::new();
     let (mut same, mut told, mut last) = (0, 0, None);
     let (mut asked, mut sounds) = (0, 0);
@@ -229,6 +236,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         last = Some(count);
         let Some(ours) = &mut game else {
             game = Some(begin(&rom, &ram)?);
+            played += 1;
             asked = word(&ram, ORDERS);
             continue;
         };
@@ -237,7 +245,7 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
             ours.step(pad)?;
             noted(&ours.orders).iter().for_each(|number| heard.ask(number));
         }
-        pictures.compare(ours)?;
+        pictures.compare(played - 1, ours)?;
         let mut all = differences(ours, &ram, &mut missing);
         // Without notes there is nothing to compare.
         if word(&ram, ORDERS) != 0 {
