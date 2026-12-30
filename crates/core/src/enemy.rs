@@ -73,10 +73,10 @@ const DECISIONS: [(u8, u32); 5] = [
 /// Steps that they walk along, and how: speed and steps of each frame.
 const WANDER_STEPS: u32 = 0x1_033A;
 const WANDER: u32 = 0xDD68;
-/// Places around the player, how to go there, for how long, and what to do then.
+/// Places around the player.
 const CIRCLE_GOALS: u32 = 0x1_031A;
-const CIRCLE_PACES: u32 = 0x1_0342;
-const CIRCLE_NEXT: u32 = 0x1_0352;
+/// For how long they go there, how, and what they do then: most of them, and who has axes.
+const CIRCLES: [[u32; 3]; 2] = [[WANDER_STEPS, 0x1_0342, 0x1_0352], [0x1_02F2, 0x1_02FA, 0x1_030A]];
 /// Steps that they look at the player.
 const WATCH_STEPS: u32 = 0xE322;
 /// Where an enemy that is thrown goes, by player and frame: `$99` ends each list.
@@ -142,6 +142,8 @@ pub enum Doing {
     KeepAway,
     /// Running to the player.
     Charge,
+    /// Going to a place around the player, while the axes go round.
+    Surround,
     /// Hitting three times.
     Flurry,
     /// Waiting until the player is near.
@@ -393,13 +395,21 @@ pub struct Rules {
     /// Speed in 1/256 of a pixel, and steps of each frame.
     wander: [(u16, [u8; 2]); 4],
     circle_goals: [[i8; 2]; 16],
-    circle_paces: [(u16, [u8; 2]); 4],
-    circle_next: [u8; 8],
+    circles: [Circling; 2],
     watch_steps: [u8; 4],
     thrown_over: [[[u8; 3]; PATH]; 3],
     thrown_back: [[[u8; 3]; PATH]; 3],
     /// When the player throws the one who was holding them.
     thrown_off: [[[u8; 3]; PATH]; 3],
+}
+
+/// How an enemy goes to a place around the player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Circling {
+    steps: [u8; 8],
+    paces: [(u16, [u8; 2]); 4],
+    /// What it does then, as the program has it.
+    next: [u8; 8],
 }
 
 impl Rules {
@@ -461,10 +471,15 @@ impl Rules {
         for (list, (_, address)) in decisions.iter_mut().zip(DECISIONS) {
             list.1 = states(address)?;
         }
-        let circle_next = rom
-            .array::<16>(CIRCLE_NEXT)
-            .map(|all| core::array::from_fn(|i| all[2 * i]))
-            .ok_or(DataError { address: CIRCLE_NEXT })?;
+        let mut circles = [Circling::default(); 2];
+        for (circle, [times, how, next]) in circles.iter_mut().zip(CIRCLES) {
+            let next = rom.array::<16>(next).ok_or(DataError { address: next })?;
+            *circle = Circling {
+                steps: rom.array(times).ok_or(DataError { address: times })?,
+                paces: paces(how)?,
+                next: core::array::from_fn(|i| next[2 * i]),
+            };
+        }
         Ok(Self {
             tables: (FIRST_KIND..=LAST_KIND)
                 .map(|kind| {
@@ -508,8 +523,7 @@ impl Rules {
                     rom.array(CIRCLE_GOALS).ok_or(DataError { address: CIRCLE_GOALS })?;
                 core::array::from_fn(|i| [all[2 * i] as i8, all[2 * i + 1] as i8])
             },
-            circle_paces: paces(CIRCLE_PACES)?,
-            circle_next,
+            circles,
             watch_steps: array(WATCH_STEPS)?,
             thrown_over: path(THROWN_OVER)?,
             thrown_back: path(THROWN_BACK)?,
@@ -1169,28 +1183,31 @@ impl Enemy {
     }
 
     fn circle(&mut self, rules: &Rules, scene: &mut Scene) {
+        let juggles = self.kind == juggler::KIND;
+        let circle = &rules.circles[usize::from(juggles)];
         if self.first(0) {
             self.animated = true;
             self.begin_to_player(rules, STAND, scene.player);
             self.frame = 1;
             let chosen = usize::from(random(scene.random) & 15);
-            self.timer = rules.wander_steps[usize::from(scene.around.steps as u8 & 7)];
+            self.timer = circle.steps[usize::from(scene.around.steps as u8 & 7)];
             self.go_beside(scene.player);
             let [x, depth] = rules.circle_goals[chosen].map(i16::from);
             self.goal = [self.goal[0].wrapping_add(x), self.goal[1].wrapping_add(depth)];
-            let (pace, [steps, left]) =
-                rules.circle_paces[usize::from(whole(self.place[X]) as u8 & 3)];
+            let (pace, [steps, left]) = circle.paces[usize::from(whole(self.place[X]) as u8 & 3)];
             self.pace = pace;
             self.set_steps(steps, left);
             self.head_for_goal(rules, scene.around);
         }
-        if self.is_touched(rules, scene).is_none() || self.hit_if_near(rules, scene.player) {
+        if self.is_touched(rules, scene).is_none()
+            || !juggles && self.hit_if_near(rules, scene.player)
+        {
             return;
         }
         if self.frame != 1 {
             self.done |= 1 << 3;
         } else if self.has_done(3) {
-            let next = rules.circle_next[usize::from(scene.around.steps as u8 & 7)];
+            let next = circle.next[usize::from(scene.around.steps as u8 & 7)];
             return self.go(Doing::from_code(self.kind, next));
         }
         self.walk(scene);
@@ -2370,8 +2387,7 @@ pub(crate) mod tests {
             wander_steps: [20; 8],
             wander: [(0x200, [6, 1]); 4],
             circle_goals: [[0; 2]; 16],
-            circle_paces: [(0x200, [6, 1]); 4],
-            circle_next: [0xC; 8],
+            circles: [Circling { steps: [20; 8], paces: [(0x200, [6, 1]); 4], next: [0xC; 8] }; 2],
             watch_steps: [8; 4],
             thrown_over: [[[0, 0, PATH_END]; PATH]; 3],
             thrown_back: [[[0, 0, PATH_END]; PATH]; 3],

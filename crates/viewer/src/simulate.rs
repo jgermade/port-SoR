@@ -54,8 +54,9 @@ const CAMERA_STATE: usize = 0xE000;
 const CAMERA_BEFORE: usize = 0xE08C;
 const CAR_MADE: usize = 0xFA1D;
 const HEARD: usize = 0xFA51;
-/// Where the picture is.
+/// Where the picture is, and where it was in the step before.
 const SEEN: usize = 0xE002;
+const WAS_SEEN: usize = 0xE01E;
 /// There is wind.
 const WIND: usize = 0xFA54;
 /// They do not come if one of these is not 0. The last ones are only for the lift.
@@ -598,7 +599,14 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             let mut foreign = false;
             let called = std::mem::take(&mut called);
             for (index, other) in ours.others.iter_mut().enumerate() {
-                let now = read_other(&before, index);
+                let mut now = read_other(&before, index);
+                if let Some(wind) = &mut now
+                    && wind.kind == thing::kind::WIND
+                    && wind.doing != Doing::Appear
+                {
+                    // The picture has moved in this step, and the wind has not seen it yet.
+                    wind.pace = word(&before, WAS_SEEN);
+                }
                 if !is_ours(&now) {
                     if now.is_none() && is_ours(other) {
                         println!("enemy {index}, step {count}: gone\n  ours   {other:x?}");
@@ -617,7 +625,11 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     // The player only leaves messages.
                     let mut told = *other;
                     if let (Some(told), Some(now)) = (&mut told, now) {
-                        told.struck = now.struck
+                        told.struck = now.struck;
+                        if called && told.kind == thing::kind::WIND {
+                            // The picture is already where the scene begins.
+                            told.pace = now.pace;
+                        }
                     }
                     if told != now && called {
                         // The player who calls changes them all.
@@ -744,7 +756,8 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 let what = format!("enemy {index}, step {count}: {was:?} foreign {foreign}");
                 if let (None, Some(ours), Some(now)) =
                     (&progress, &mut ours.others[index], read_other(&ram, index))
-                    && was == Doing::Arrive
+                    // An axe is made and has its cells in the same step.
+                    && (was == Doing::Arrive || was == Doing::Foreign && now.kind == enemy::kind::JUGGLER + 1)
                 {
                     // The program does not find the cells of an enemy that is not in its lists.
                     ours.attributes = now.attributes;
@@ -770,7 +783,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                 } else if progress.is_none()
                     && index < ENEMIES
                     && ours.others[index].is_none()
-                    && now.is_some_and(|now| now.doing == Doing::Arrive)
+                    && now.is_some_and(|now| matches!(now.doing, Doing::Arrive | Doing::Appear))
                 {
                     enemies.wait("the round puts it");
                 } else if ours.others[index] != now && was == Doing::Fly && breaks(&before, &ram) {

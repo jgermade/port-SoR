@@ -2,7 +2,7 @@
 # Compares, step by step, what a player and the enemies do in our engine and in BlastEm: random play with the three
 # players in the eight rounds of the first game. All the enemies of a game are of one of the kinds that we have; ENEMY=0x22
 # chooses that one, and ENEMY= leaves them alone. With ENEMY=0x25 or 0x26, BEHAVIOR=0x10 has them do what
-# they seldom do, and with 0x20 or 0x23, BEHAVIOR=1. Weapons, barrels and the like appear near the player in some of the
+# they seldom do, with 0x27 BEHAVIOR=2 or 3, and with 0x20 or 0x23, BEHAVIOR=1. Weapons, barrels and the like appear near the player in some of the
 # games; THINGS=STEPS says how often in all of them.
 # In six more games, one in each of the first rounds, a player goes alone against the enemies of the round, twice as long;
 # there the camera and the program of the round are compared too.
@@ -29,8 +29,8 @@ one() { # PLAYER ROUND
         return
     fi
     # Each game has its own script, and one of the kinds of enemies that we have.
-    kinds=(0x22 0x21 0x24 0x25 0x26 0x20 0x23)
-    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 7))]} || export ENEMY=$kind
+    kinds=(0x22 0x21 0x24 0x25 0x26 0x20 0x23 0x27)
+    [ "$kind" = all ] && export ENEMY=${kinds[$(((seed + $2 + ${#1}) % 8))]} || export ENEMY=$kind
     # In half of them the player goes nearer to the enemies, and in other half calls the police.
     close=$(((seed + $2) % 2)); close=${close#0}
     police=$(((seed + $2 / 2) % 2)); police=${police#0}

@@ -77,7 +77,7 @@ pub(super) const DOINGS: &[(u8, Doing)] = &[
     (0xF, Doing::Hop),
     (0x10, Doing::Watch),
     (0x11, Doing::Fall),
-    (0x12, Doing::Charge),
+    (0x12, Doing::Surround),
 ];
 /// And for the axes. Nothing is shared.
 pub(super) const DOINGS_OF_AXES: &[(u8, Doing)] = &[
@@ -111,11 +111,11 @@ impl Enemy {
                 self.wander(rules, scene);
                 self.lose_axes_if_hurt();
             }
-            Doing::Charge => {
+            Doing::Surround => {
                 if !self.has_done(0) {
                     self.take_axes(scene);
                 }
-                self.charge(rules, scene);
+                self.circle(rules, scene);
                 self.lose_axes_if_hurt();
             }
             Doing::Circle => self.go_around_juggling(rules, scene),
@@ -781,5 +781,17 @@ pub(super) mod tests {
         assert!(street.world.others[0].unwrap().place[HEIGHT] < floor);
         assert!(street.until(|world| world.others[0].unwrap().doing != Doing::Hop));
         assert!(street.world.others[0].unwrap().place[HEIGHT] >= floor);
+    }
+
+    #[test]
+    fn it_goes_around_the_player_as_its_own_lists_say() {
+        let mut street = Street::new();
+        street.rules.circles[1].next = [8; 8];
+        let enemy = Enemy { kind: KIND, doing: Doing::Surround, ..super::super::tests::enemy(230) };
+        street.world.others[0] = Some(enemy);
+        // The others would hit who is so near.
+        assert!(street.until(|world| world.others[0].unwrap().doing != Doing::Surround));
+        assert_eq!(street.doing(0), Some(Doing::Circle));
+        assert!(street.count(AXE) > 0);
     }
 }
