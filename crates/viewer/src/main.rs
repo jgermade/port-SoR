@@ -1,6 +1,7 @@
 //! Command-line tools to look at what the core reads from a ROM.
 
 mod compare;
+mod game;
 mod html;
 mod progress;
 mod simulate;
@@ -36,6 +37,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["sprites", rom, steps] => compare::sprites(&load(rom)?, steps)?,
         ["backgrounds", rom, scenes] => compare::backgrounds(&load(rom)?, scenes)?,
         ["play", rom, steps] => simulate::play(&load(rom)?, steps)?,
+        ["game", rom, steps] => game::follow(load(rom)?, steps, None)?,
+        ["game", rom, steps, scenes] => game::follow(load(rom)?, steps, Some(scenes))?,
         ["pictures", rom, scenes] => compare::pictures(&load(rom)?, scenes)?,
         ["chip", writes] => sound::chip(writes)?,
         ["driver", rom, turns] => sound::driver(&load(rom)?, turns)?,

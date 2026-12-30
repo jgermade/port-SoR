@@ -66,7 +66,7 @@ fn slot(pointer: u16) -> Option<Slot> {
 }
 
 /// The player in a step of the original, or why it is not something that we do.
-fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
+pub fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
     let object = &ram[PLAYER..PLAYER + 0x80];
     let has = |at: usize, bit: u8| object[at] >> bit & 1 != 0;
     if object[0] != 1 || has(0x59, 4) || SCENES.iter().any(|at| ram[*at] != 0) {
@@ -113,6 +113,8 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         },
         other: slot(word(object, 0x7E)),
         message: object[0x7D],
+        behind: has(1, 7),
+        in_front: has(1, 4),
         held: slot(word(object, 0x4C)),
         hold_steps: object[0x63],
         knee: state_or(0x61, State::Knee3),
@@ -167,6 +169,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         0 => None,
         pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
     };
+    let arrow = object[0] == thing::kind::ARROW;
     let armed = matches!(object[0], kind::KNIFER | kind::BATTER);
     (object[0] != 0).then(|| Enemy {
         kind: object[0],
@@ -192,7 +195,8 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         toucher: who(0x3E),
         behavior: object[0x40],
         goal: pair(0x60).map(|word| word as i16),
-        pace: word(object, 0x64),
+        // The arrow has where the picture was.
+        pace: word(object, if arrow { 0x52 } else { 0x64 }),
         distance: pair(0x66).map(|word| word as i16),
         part: object[if thing { 0x56 } else { 0x4A }],
         grip: object[0x4B],
@@ -212,7 +216,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         no_shadow: object[1] & 0x40 != 0,
         armed: armed && object[0x48] & 8 != 0,
         weapon: if armed { slot(word(object, 0x6A)) } else { None },
-        holder: if thing { who(0x52) } else { None },
+        holder: if thing && !arrow { who(0x52) } else { None },
         contact: only(thing, 0x7C),
         broken: object[0] == thing::kind::BOTTLE && object[0x54] != 0,
         drop: only(thing, 0x41),
@@ -221,6 +225,9 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         points: only(!thing, 0x39),
         color: only(enemy, 0x49),
         distances: only(enemy, 0x41),
+        behind: object[1] & 0x80 != 0,
+        in_front: object[1] & 0x10 != 0,
+        on_screen: object[1] & 2 != 0,
         attributes: if enemy || object[0] == enemy::shutter::KIND { word(object, 0x0E) } else { 0 },
     })
 }

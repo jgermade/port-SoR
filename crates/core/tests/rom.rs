@@ -2,6 +2,8 @@
 //! They hold no data taken from the ROMs, only checksums and addresses.
 
 use port_sor_core::{
+    game,
+    player::{Pad, button},
     rom::{Game, Rom},
     sound::Sound,
 };
@@ -54,4 +56,32 @@ fn the_first_game_sounds() {
     }
     assert!(loudest[0] < 1000 && loudest[1..].iter().all(|most| *most > 3000), "{loudest:?}");
     assert_eq!(sum, 0xED1F_6EA5_EF3C_B625, "{sum:#x}");
+}
+
+/// What was compared with BlastEm: if this changes, `port-sor-viewer game` with a recording has to say again that it
+/// is right.
+#[test]
+#[cfg_attr(not(has_sor1), ignore = "needs the user's ROM in roms/sor1.zip")]
+fn the_first_round_is_played() {
+    let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
+    let rom = Rom::load(&file).unwrap();
+    let sums = [0, 1, 2].map(|player| {
+        let setup = game::Setup { round: 0, player, level: 1, lives: 3, random: 0, steps: 0 };
+        let mut game = game::Game::new(rom.clone(), setup).unwrap();
+        let mut sum = 0xCBF2_9CE4_8422_2325_u64;
+        for step in 0..1500 {
+            // To the right, with a hit now and then.
+            let pressed = if step % 8 == 0 { button::B } else { 0 };
+            let held = pressed | if step % 200 < 100 { button::RIGHT } else { 0 };
+            game.step(Pad { held, pressed }).unwrap();
+            if step % 50 == 0 {
+                for color in game.draw().unwrap() {
+                    sum = (sum ^ u64::from(color)).wrapping_mul(0x100_0000_01B3);
+                }
+            }
+        }
+        sum
+    });
+    let right = [0x868B_8F5F_4611_A7A3, 0x4589_B610_7218_D437, 0x2548_A1EA_C278_E1BF];
+    assert_eq!(sums, right, "{sums:#x?}");
 }

@@ -10,7 +10,7 @@ use super::{
 use crate::{
     DataError,
     ground::Floor,
-    player::{ENERGY, Fighter, Slot, one_more},
+    player::{Around, ENERGY, Fighter, Slot, one_more},
     rom::Rom,
 };
 use core::ops::Range;
@@ -39,6 +39,10 @@ pub mod kind {
     pub const BEEF: u8 = 0x47;
     /// What is under something that is in the air.
     pub const SHADOW: u8 = 0x4A;
+    /// It says that the street goes on.
+    pub const ARROW: u8 = 0x48;
+    /// Where a hit has touched somebody.
+    pub const SPARK: u8 = 0x49;
     /// It gives some energy.
     pub const APPLE: u8 = 0x4B;
     /// It gives a life.
@@ -62,6 +66,7 @@ pub mod order {
 
 /// The numbers of the objects where the program looks for a free place, in its order.
 pub(crate) const HANDS: Range<usize> = 32..40;
+const SIGNS: Range<usize> = 48..66;
 const PIECES: Range<usize> = 40..48;
 /// From the last one to the first one.
 const ANY: Range<usize> = 0..48;
@@ -69,7 +74,7 @@ const ANY: Range<usize> = 0..48;
 /// A weapon that was dropped this number of times vanishes.
 const WORN: u8 = 3;
 /// The table of animations of each kind.
-pub(super) const ANIMATIONS: [(u8, u32); 14] = [
+pub(super) const ANIMATIONS: [(u8, u32); 16] = [
     (KNIFE, 0x6_FA06),
     (BOTTLE, 0x6_FC1A),
     (BROKEN, 0x6_FCAE),
@@ -84,10 +89,14 @@ pub(super) const ANIMATIONS: [(u8, u32); 14] = [
     (APPLE, 0x6_F2C0),
     (LIFE, 0x6_F2D0),
     (CALL, 0x6_F2E0),
+    (ARROW, 0x6_F06E),
+    (SPARK, 0x6_F0A2),
 ];
 /// A bottle that is broken has other animations. No object is of this kind.
 pub(super) const BROKEN: u8 = 0xFF;
 const SHADOWS: u32 = 0x6_F0CC;
+/// Where the cells of the shadows, the arrow and the sparks begin.
+pub(super) const COMMON_CELLS: u16 = 0x6E0;
 /// Where a weapon is from the one who has it, by animation and frame: along, up, and its own animation, with a bit that
 /// tells something else.
 const IN_HANDS: u32 = 0x5FC8;
@@ -188,6 +197,11 @@ pub fn is_thing(kind: u8) -> bool {
     kind != BROKEN && kind != shutter::KIND && tables().any(|(of, _)| of == kind)
 }
 
+/// Whether the cells of a kind go from [`COMMON_CELLS`] on.
+pub(super) fn has_common_cells(kind: u8) -> bool {
+    matches!(kind, SHADOW | ARROW | SPARK)
+}
+
 /// Whether a kind is something that is taken to use it.
 pub(crate) fn is_weapon(kind: u8) -> bool {
     (KNIFE..=PEPPER).contains(&kind)
@@ -225,7 +239,8 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
         ],
         BARREL => &[(0, Appear), (1, Lie), (2, Drop), (3, Break), (4, Vanish)],
         SHARD => &[(0, Appear), (1, Drop)],
-        SHADOW => &[(0, Appear), (1, Lie)],
+        SHADOW | SPARK => &[(0, Appear), (1, Lie)],
+        ARROW => &[(0, Appear), (1, Show), (2, Shown), (3, Hidden), (4, Rest)],
         kind if is_prize(kind) => &[(0, Appear), (1, Drop), (2, Lie)],
         _ => &[],
     }
@@ -247,6 +262,10 @@ pub(crate) fn free(
 pub(crate) fn cast_shadow(others: &mut [Option<Enemy>], player: &mut Fighter, whose: Who) {
     const LAST: Slot = 48;
     let place = free(others, None, HANDS);
+    let in_front = match whose {
+        Who::Player => player.in_front,
+        Who::Other(slot) => others[usize::from(slot)].is_some_and(|other| other.in_front),
+    };
     let has_it = match whose {
         Who::Player => &mut player.shadow,
         Who::Other(slot) => match &mut others[usize::from(slot)] {
@@ -256,8 +275,15 @@ pub(crate) fn cast_shadow(others: &mut [Option<Enemy>], player: &mut Fighter, wh
     };
     if let Some(place) = place.filter(|_| !*has_it) {
         *has_it = true;
-        let shadow = Enemy { toucher: Some(whose), ..Enemy::new(SHADOW, Doing::Appear) };
+        let shadow = Enemy { toucher: Some(whose), in_front, ..Enemy::new(SHADOW, Doing::Appear) };
         others[place] = Some(shadow);
+    }
+}
+
+/// Puts something that only is seen, if there is a place.
+pub(crate) fn show_sign(others: &mut [Option<Enemy>], sign: Enemy) {
+    if let Some(place) = free(others, None, SIGNS) {
+        others[place] = Some(sign);
     }
 }
 
@@ -291,6 +317,61 @@ impl Enemy {
         }
     }
 
+    /// A spark, which is there for one frame.
+    fn shine(&mut self, rules: &Rules) -> bool {
+        if self.doing == Doing::Appear {
+            self.show(rules, 0);
+            self.frame = u8::from(self.timer != 0);
+            self.doing = Doing::Lie;
+            return true;
+        }
+        self.left_steps = self.left_steps.wrapping_sub(1);
+        self.left_steps != 0
+    }
+
+    /// The arrow, which blinks until the picture moves.
+    fn point(&mut self, rules: &Rules, around: &Around) -> bool {
+        const TIMES: u8 = 4;
+        const DEPTH_IN_PICTURE: i16 = 113;
+        let last = around.ground.round == LAST;
+        if self.doing == Doing::Appear {
+            (self.in_front, self.on_screen) = (true, true);
+            self.pace = around.camera[0] as u16;
+            let x = if last { 40 } else { 240 };
+            self.place = [x, DEPTH_IN_PICTURE, 0].map(|at| i32::from(at) << 16);
+            self.show(rules, if last { 2 } else { 0 });
+            self.doing = Doing::Show;
+            return true;
+        }
+        if self.doing == Doing::Show {
+            self.timer = TIMES;
+            (self.doing, self.left_steps, self.visible) = (Doing::Shown, 12, true);
+            return true;
+        }
+        self.left_steps = self.left_steps.wrapping_sub(1);
+        if self.left_steps != 0 {
+            return true;
+        }
+        match self.doing {
+            Doing::Shown => {
+                (self.doing, self.left_steps, self.visible) = (Doing::Hidden, 6, false);
+            }
+            Doing::Hidden if self.timer != 0 => {
+                self.timer -= 1;
+                (self.doing, self.left_steps, self.visible) = (Doing::Shown, 12, true);
+            }
+            Doing::Hidden => {
+                self.timer = u8::MAX;
+                if self.pace != around.camera[0] as u16 {
+                    return false;
+                }
+                (self.doing, self.left_steps) = (Doing::Rest, 48);
+            }
+            _ => self.doing = Doing::Show,
+        }
+        true
+    }
+
     fn vanish(&mut self, scene: &mut Scene) -> bool {
         self.stop_being_thrown(scene);
         false
@@ -298,9 +379,17 @@ impl Enemy {
 
     /// What it does in a step. Says whether it is still there.
     pub(super) fn act_as_thing(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        // In some rounds the street has things that would cover them.
+        const COVERED: [bool; 8] = [false, true, false, true, true, true, false, false];
+        if self.doing == Doing::Appear && !has_common_cells(self.kind) && self.kind != BARREL {
+            self.in_front |= COVERED[usize::from(scene.around.ground.round)];
+        }
+        self.behind |= is_weapon(self.kind);
         let stays = match self.kind {
             BARREL => self.barrel(rules, scene),
             SHADOW => return self.be_a_shadow(rules, scene),
+            SPARK => return self.shine(rules),
+            ARROW => return self.point(rules, scene.around),
             SHARD => {
                 if self.doing == Doing::Appear {
                     self.appear(rules, Doing::Drop, 4)
@@ -622,6 +711,7 @@ impl Enemy {
         set_whole(&mut self.place[X], whole(player.place[X]) + x);
         set_whole(&mut self.place[HEIGHT], whole(player.place[HEIGHT]) + i16::from(up));
         set_whole(&mut self.place[DEPTH], whole(player.place[DEPTH]));
+        scene.player.behind |= look < 0;
         if look & 1 == 0 {
             self.stop_being_thrown(scene);
             return true;
@@ -756,7 +846,7 @@ impl Enemy {
             shift(&mut place[HEIGHT], -8);
             let mut piece = Self::put(BARREL, place);
             set_whole(&mut piece.place[X], whole(place[X]) + x);
-            (piece.speed, piece.done) = ([along, 0, up], look);
+            (piece.speed, piece.done, piece.in_front) = ([along, 0, up], look, true);
             scene.others[free] = Some(piece);
         }
     }
@@ -1138,5 +1228,47 @@ pub(super) mod tests {
         street.put(41, APPLE, 32);
         street.step(NOTHING);
         assert_eq!([40, 41].map(|i| street.doing(i).is_some()), [true, false]);
+    }
+
+    #[test]
+    fn a_spark_lasts_one_frame() {
+        let mut street = Street::new();
+        let place = SIGNS.start;
+        show_sign(&mut street.world.others, Enemy::new(SPARK, Doing::Appear));
+        assert_eq!(street.count(SPARK), 1);
+        street.step(NOTHING);
+        assert_eq!(street.doing(place), Some(Doing::Lie));
+        assert!(street.until(|world| world.others[place].is_none()));
+    }
+
+    #[test]
+    fn the_arrow_blinks_until_the_picture_moves() {
+        let mut street = Street::new();
+        let place = SIGNS.start;
+        show_sign(&mut street.world.others, Enemy::new(ARROW, Doing::Appear));
+        let mut seen = alloc::vec::Vec::new();
+        for _ in 0..120 {
+            street.step(NOTHING);
+            let now = street.world.others[place].map(|arrow| arrow.visible);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        }
+        // Five times, and then it waits.
+        assert_eq!(seen.iter().filter(|now| **now == Some(false)).count(), 5, "{seen:?}");
+        // When somebody has walked it does not come back.
+        street.world.others[place].as_mut().unwrap().pace = 5;
+        assert!(street.until(|world| world.others[place].is_none()));
+    }
+
+    #[test]
+    fn some_streets_cover_things() {
+        for (round, covered) in [(0, false), (1, true), (4, true), (6, false)] {
+            let mut street = Street::new();
+            street.ground.round = round;
+            street.put(40, KNIFE, 300);
+            street.step(NOTHING);
+            assert_eq!(street.world.others[40].map(|knife| knife.in_front), Some(covered));
+        }
     }
 }

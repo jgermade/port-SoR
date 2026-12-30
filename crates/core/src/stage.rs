@@ -289,6 +289,8 @@ pub struct Stage {
     pub preparing: i8,
     /// The street goes on: the arrow appears.
     pub goes_on: bool,
+    /// Something heavy has fallen, and the picture will shake.
+    pub shaken: bool,
     /// The level, from 0.
     pub level: u8,
     /// What is being loaded.
@@ -673,6 +675,7 @@ fn list(set: u8, place: usize) -> u8 {
 fn put(entry: &Entry, x: i16, ground: &Ground) -> Enemy {
     /// The rounds where the floor is not in the map, or the objects are in front of it.
     const LIFT: u16 = 6;
+    const IN_FRONT: u16 = 4;
     let depth = i16::from(entry.depth);
     let height = if ground.round == LIFT { 0x88 } else { ground.at(x, depth, 0).1 as i16 };
     let mut object = Enemy::new(entry.kind, Doing::from_code(entry.kind, 0));
@@ -681,6 +684,7 @@ fn put(entry: &Entry, x: i16, ground: &Ground) -> Enemy {
         set_whole(part, value);
     }
     let is_thing = !matches!(entry.kind, kind::KNIFER..=0x2A);
+    object.in_front = ground.round == IN_FRONT;
     object.behavior = entry.behavior;
     if is_thing {
         object.drop = entry.distances;

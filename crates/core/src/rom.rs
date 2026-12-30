@@ -118,7 +118,7 @@ impl fmt::Display for RomError {
 impl core::error::Error for RomError {}
 
 /// The ROM of one of the [`EDITIONS`]. Addresses are those that the 68000 sees.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rom {
     data: Vec<u8>,
     edition: &'static Edition,

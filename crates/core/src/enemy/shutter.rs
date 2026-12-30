@@ -123,6 +123,7 @@ impl Enemy {
             return last;
         }
         if !last {
+            self.behind = true;
             self.place[HEIGHT] += self.speed[HEIGHT];
         }
         true

@@ -27,6 +27,10 @@ pub struct World {
     /// Which ones are drawn in this step. The program notes it when each one ends, and what others do to it later, or
     /// what is put in a place that has already passed, waits for the next step.
     listed: [bool; OBJECTS],
+    /// The frame that is drawn of each one, which advances just after that, and whether it is behind.
+    pub(crate) frames: [Option<(u8, bool)>; OBJECTS],
+    /// Whether the player is behind.
+    pub(crate) player_behind: bool,
 }
 
 impl World {
@@ -39,12 +43,18 @@ impl World {
             random: 0,
             stage: Stage::default(),
             listed: [false; OBJECTS],
+            frames: [None; OBJECTS],
+            player_behind: false,
         }
     }
 
     /// The first part.
     pub fn move_player(&mut self, rules: &Rules, pad: Pad, around: &Around) {
         self.player.step(rules, pad, around, &mut self.others);
+        self.cast_player_shadow();
+    }
+
+    pub(crate) fn cast_player_shadow(&mut self) {
         thing::cast_shadow(&mut self.others, &mut self.player, Who::Player);
     }
 
@@ -96,11 +106,29 @@ impl World {
         }
     }
 
+    /// A player comes back, and all the enemies that are standing fall.
+    pub(crate) fn knock_all(&mut self) {
+        const ENEMIES: usize = 32;
+        let held = self.player.held.map(usize::from);
+        let enemies = self.others.iter_mut().enumerate().take(ENEMIES);
+        for (_, enemy) in enemies.filter(|(index, _)| Some(*index) != held) {
+            if let Some(enemy) = enemy {
+                enemy.fall_back();
+            }
+        }
+    }
+
     /// The end of the second part: the frames of the enemies advance when they are drawn.
     pub fn draw(&mut self, rules: &enemy::Rules, around: &Around) {
-        for (slot, listed) in self.others.iter_mut().zip(self.listed) {
+        self.player_behind = core::mem::take(&mut self.player.behind);
+        let frames = self.listed.into_iter().zip(&mut self.frames);
+        for (slot, (listed, shown)) in self.others.iter_mut().zip(frames) {
+            *shown = None;
             *slot = slot.take().and_then(|mut enemy| {
+                let frame = (enemy.frame, enemy.behind);
                 let stays = !listed || enemy.doing == Doing::Foreign || enemy.draw(rules, around);
+                enemy.behind &= !listed;
+                *shown = (listed && stays).then_some(frame);
                 stays.then_some(enemy)
             });
         }
@@ -516,5 +544,35 @@ mod tests {
         assert!(until(&mut world, |world| !world.player.returning));
         step(&mut world, call);
         assert_eq!(world.player.calls, 0);
+    }
+
+    #[test]
+    fn all_fall_when_a_player_comes_back() {
+        let mut world = world(&[300, 320, 340]);
+        for enemy in world.others.iter_mut().flatten() {
+            (enemy.visible, enemy.attributes) = (true, 1);
+        }
+        world.player.held = Some(1);
+        let hidden = world.others[2].as_mut().unwrap();
+        hidden.visible = false;
+        let before = world.others;
+        world.knock_all();
+        assert_ne!(world.others[0], before[0]);
+        assert_eq!(world.others[0].map(|enemy| enemy.speed), Some([4 << 16, 0, -7 << 16]));
+        assert_eq!(world.others[1..], before[1..]);
+    }
+
+    #[test]
+    fn being_behind_lasts_until_it_is_drawn() {
+        let mut world = world(&[300]);
+        until(&mut world, |world| world.listed[0]);
+        world.others[0].as_mut().unwrap().behind = true;
+        world.player.behind = true;
+        step(&mut world, NOTHING);
+        assert!(world.player_behind && !world.player.behind);
+        assert_eq!(world.frames[0].map(|(_, behind)| behind), Some(true));
+        step(&mut world, NOTHING);
+        assert!(!world.player_behind);
+        assert_eq!(world.frames[0].map(|(_, behind)| behind), Some(false));
     }
 }

@@ -201,15 +201,16 @@ pub fn sprites(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
 }
 
 /// A moment written by `tools/refemu/play.py`.
-struct Scene {
-    number: u32,
-    ram: Vec<u8>,
-    video: Video,
-    picture: Vec<u8>,
+pub struct Scene {
+    pub number: u32,
+    pub ram: Vec<u8>,
+    pub video: Video,
+    pub picture: Vec<u8>,
 }
 
 impl Scene {
-    fn read(file: &mut impl Read) -> Result<Option<Self>, Box<dyn Error>> {
+    /// Reads the next one.
+    pub fn read(file: &mut impl Read) -> Result<Option<Self>, Box<dyn Error>> {
         let mut take = |size: usize| -> std::io::Result<Vec<u8>> {
             let mut data = vec![0; size];
             file.read_exact(&mut data)?;

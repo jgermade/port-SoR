@@ -33,6 +33,11 @@ impl Stops {
         }
         Ok(Self(all))
     }
+
+    /// Where the picture stops in a segment.
+    pub(crate) fn of(&self, segment: u16) -> u16 {
+        self.0.get(usize::from(segment)).copied().unwrap_or(u16::MAX)
+    }
 }
 
 /// The part of the street that is in the picture.
@@ -57,23 +62,26 @@ impl Camera {
         (whole(self.limits[1]) as u16).wrapping_sub(whole(self.limits[0]) as u16)
     }
 
-    /// Follows the player, who was drawn at some place of the screen, plus 128. Says whether the picture can begin to
-    /// go on, which is when the arrow appears.
-    pub fn follow(&mut self, stops: &Stops, stage: &mut Stage, seen: u16) -> bool {
-        let goes_on = core::mem::take(&mut stage.goes_on);
-        if goes_on {
-            stage.segment += 1;
-            let stop = stops.0.get(usize::from(stage.segment)).copied().unwrap_or(u16::MAX);
-            set_whole(&mut self.limits[1], stop as i16);
-        }
-        // It never goes back.
-        self.limits[0] = self.place[0];
+    fn shake(&mut self) {
         if self.shakes > 0 {
             self.shakes -= 1;
             let moved = if self.shakes % 2 == 1 { 3 } else { -3 };
             let y = whole(self.place[1]).wrapping_add(moved);
             set_whole(&mut self.place[1], y);
         }
+    }
+
+    /// Follows the player, who was drawn at some place of the screen, plus 128. Says whether the picture can begin to
+    /// go on, which is when the arrow appears.
+    pub fn follow(&mut self, stops: &Stops, stage: &mut Stage, seen: u16) -> bool {
+        let goes_on = core::mem::take(&mut stage.goes_on);
+        if goes_on {
+            stage.segment += 1;
+            set_whole(&mut self.limits[1], stops.of(stage.segment) as i16);
+        }
+        // It never goes back.
+        self.limits[0] = self.place[0];
+        self.shake();
         let seen = i32::from(seen) << 16;
         let far = match seen {
             seen if seen < MIDDLE[0] => seen - MIDDLE[0],

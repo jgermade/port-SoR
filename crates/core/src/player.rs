@@ -26,6 +26,7 @@ const ANIMATIONS: u32 = 0x2F2C;
 const SPEEDS: u32 = 0x3664;
 /// The upward speed of the jump of each player.
 const JUMPS: u32 = 0x3842;
+const SPARKS: u32 = 0x4710;
 /// Lists with the steps that each frame lasts.
 const DURATIONS: u32 = 0x3A30;
 const DURATION_LISTS: u32 = 36;
@@ -409,6 +410,8 @@ pub struct Rules {
     /// Along and across, for each state.
     speeds: Vec<[i32; 2]>,
     jump: i32,
+    /// Where the sparks are from each player, along and up, by animation.
+    sparks: [Option<[[i8; 2]; 3]>; 40],
     durations: Vec<[u8; FRAMES]>,
 }
 
@@ -456,6 +459,16 @@ impl Rules {
             }
             Ok(steps)
         };
+        let mut sparks = [None; 40];
+        for (at, spark) in (SPARKS..).step_by(2).zip(&mut sparks) {
+            let offset = rom.u16(at).ok_or(DataError { address: at })?;
+            if offset & 0x8000 == 0 {
+                continue;
+            }
+            let address = SPARKS + u32::from(offset & 0x7FFF);
+            let all: [u8; 6] = rom.array(address).ok_or(DataError { address })?;
+            *spark = Some(core::array::from_fn(|i| [all[2 * i] as i8, all[2 * i + 1] as i8]));
+        }
         Ok(Self {
             number,
             actions: (0..PLACES / 2).map(action).collect::<Result<_, _>>()?,
@@ -471,6 +484,7 @@ impl Rules {
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
                 .collect::<Result<_, _>>()?,
+            sparks,
             jump: long(JUMPS + 4 * u32::from(number))? as i32,
             durations: (0..DURATION_LISTS).map(duration).collect::<Result<_, _>>()?,
         })
@@ -545,6 +559,10 @@ pub struct Fighter {
     pub other: Option<Slot>,
     /// How the enemy hurts them, or what they do to the enemy that they hold.
     pub message: u8,
+    /// They are drawn behind those that have the same depth.
+    pub behind: bool,
+    /// They are drawn in front of the street.
+    pub in_front: bool,
     /// The enemy that they hold, or the one who holds them.
     pub held: Option<Slot>,
     /// Steps that they have to walk away to let the enemy go.
@@ -606,6 +624,9 @@ const DEPTH: usize = 1;
 const HEIGHT: usize = 2;
 /// Places of animations.
 const JUMP_ATTACK: u8 = 0x14;
+const BACK_ATTACK: u8 = 0x24;
+const THROW: u8 = 0x68;
+const THROW_OVER: u8 = 0x6C;
 const STANDING_ARMED: u8 = 0x28;
 const WALKING_ARMED: u8 = 0x30;
 const OVER_ENEMY: u8 = 0x7C;
@@ -638,6 +659,122 @@ fn one_less(count: u8) -> u8 {
 }
 
 impl Fighter {
+    /// Whether the street does not cover them: in two whole rounds, and where they would fall from the lift.
+    fn go_in_front(&mut self, ground: &Ground) {
+        const LIFT: u16 = 6;
+        const OUTSIDE: u16 = 0x1000;
+        let [x, depth, height] = self.place.map(whole);
+        self.in_front = match ground.round {
+            3 | 4 => true,
+            LIFT => !self.on_feet && ground.at(x, depth, height).1 == OUTSIDE,
+            _ => false,
+        };
+    }
+
+    /// Someone who has not come into the round yet.
+    pub fn new(lives: u8) -> Self {
+        Self {
+            state: State::Stand,
+            left: false,
+            place: [0; 3],
+            speed: [0; 3],
+            animation: 0,
+            frame: 0,
+            list: 0,
+            left_steps: 0,
+            kept: (0, 0),
+            keep: false,
+            walked: false,
+            keep_speed: false,
+            again: false,
+            series: State::Hit4,
+            series_steps: 0,
+            landed: false,
+            stopped: None,
+            safe: None,
+            attack: None,
+            body: None,
+            energy: ENERGY,
+            contact: Contact::None,
+            other: None,
+            message: 0,
+            behind: false,
+            in_front: false,
+            held: None,
+            hold_steps: 0,
+            knee: State::Knee3,
+            knees: false,
+            passed: false,
+            passing_back: false,
+            hurt: false,
+            bounces: 0,
+            owed: None,
+            can_land: false,
+            on_feet: false,
+            chance: None,
+            thrown_steps: 0,
+            down_steps: 0,
+            damage: 0,
+            knocks: false,
+            struck: 0,
+            calls: 1,
+            returning: false,
+            armed: 0,
+            weapon: None,
+            shadow: false,
+            lives,
+            score: 0,
+        }
+    }
+
+    /// Comes from above, at the start of a round or with another life. Only the lives and the points stay.
+    pub(crate) fn come_in(&mut self, rules: &Rules, camera: i16) {
+        const SAFE: u8 = 48;
+        const DEPTH_IN: i16 = 64;
+        *self = Self { score: self.score, ..Self::new(self.lives) };
+        (self.safe, self.returning) = (Some(SAFE), true);
+        self.place = [camera, DEPTH_IN, 0].map(|at| i32::from(at) << 16);
+        self.speed[HEIGHT] = 3 * ONE / 2;
+        self.change(rules, State::Fall);
+    }
+
+    /// A spark where a hit has touched somebody, unless they are behind.
+    fn spark(&self, rules: &Rules, others: &mut [Option<Enemy>]) {
+        let place = usize::from(self.animation / 4);
+        let offsets = rules.sparks.get(place).copied().flatten();
+        let x = whole(self.place[X]) as u16;
+        let other = self.other.and_then(|other| others[usize::from(other)].as_ref());
+        let there = other.map_or(0, |other| whole(other.place[X]) as u16);
+        let ahead = if self.left { x >= there } else { there >= x };
+        // The hit to the back is for the other side.
+        if !ahead && self.animation & !3 != BACK_ATTACK {
+            return;
+        }
+        let mut spark = Enemy::new(thing::kind::SPARK, Doing::Appear);
+        spark.timer = self.damage_of(rules) >> 4;
+        spark.place = self.place.map(|at| i32::from(whole(at)) << 16);
+        if let Some([along, up]) = offsets.map(|all| all[usize::from(rules.number)]) {
+            let along = i32::from(along) * if self.animation & 2 != 0 { -1 } else { 1 };
+            spark.place[X] += along * ONE;
+            spark.place[HEIGHT] += i32::from(up) * ONE;
+        }
+        thing::show_sign(others, spark);
+    }
+
+    /// How much the frame hurts, and two bits more.
+    fn damage_of(&self, rules: &Rules) -> u8 {
+        let damage = rules.action(self.animation).map(|action| action.damage);
+        damage.and_then(|all| all.get(usize::from(self.frame)).copied()).unwrap_or(0)
+    }
+
+    pub(crate) fn lose_life(&mut self) {
+        self.lives = one_less(self.lives);
+    }
+
+    pub(crate) fn gain_life(&mut self) {
+        self.lives = one_more(self.lives);
+    }
+
     /// Whether they are so far down that a life is lost. The program looks at it before anything else in a step.
     pub fn has_fallen(&self) -> bool {
         const BOTTOM: i16 = 448;
@@ -670,11 +807,16 @@ impl Fighter {
             self.calls -= 1;
             police::call(others);
         }
+        if self.contact == Contact::Landed {
+            self.spark(rules, others);
+        }
+        let shown = (self.state, self.animation, self.frame);
         self.receive(rules, others);
         if let Some(steps) = self.safe {
             self.safe = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
         }
         self.act(rules, pad, around, others);
+        self.go_in_front(around.ground);
         self.speed[HEIGHT] = self.speed[HEIGHT].min(FASTEST_FALL);
         if self.animation & !3 != JUMP_ATTACK || self.stopped.is_none() {
             for (place, speed) in self.place.iter_mut().zip(self.speed) {
@@ -698,8 +840,7 @@ impl Fighter {
                     + if i % 2 == 1 { ranges[i / 2].length } else { 0 }
             }))
         };
-        let damage = rules.action(self.animation).map(|action| action.damage);
-        let damage = damage.and_then(|all| all.get(usize::from(self.frame)).copied()).unwrap_or(0);
+        let damage = self.damage_of(rules);
         (self.damage, self.knocks) = (damage & 0xF, damage & 0x10 != 0);
         let state = self.state as usize / 2;
         // Not all the states have something to tell.
@@ -708,8 +849,23 @@ impl Fighter {
         let ends = rules.ends[state];
         self.hurt &= ends & 0xF0 != 0;
         self.held = self.held.filter(|_| ends & 0xF != 0);
+        if let Some(held) = self.held {
+            match (ends & 0xF, &mut others[usize::from(held)]) {
+                (1, Some(held)) => held.behind = true,
+                _ => self.behind = true,
+            }
+        }
         self.attack = put(boxes[0]);
         self.body = put(boxes[1]).filter(|_| self.safe.is_none());
+        // What they throw has its spark when it touches the floor.
+        let slams = match self.animation & !3 {
+            THROW => self.frame == 0,
+            THROW_OVER => self.frame == if rules.number == BLAZE { 3 } else { 1 },
+            _ => false,
+        };
+        if slams && shown != (self.state, self.animation, self.frame) {
+            self.spark(rules, others);
+        }
         self.contact = Contact::None;
         // The picture goes away without them.
         if around.police.is_none() && !calls {
@@ -1715,7 +1871,7 @@ impl Fighter {
     }
 
     /// The program does this after moving the camera.
-    fn stay_inside(&mut self, around: &Around, at_edges: bool) {
+    pub(crate) fn stay_inside(&mut self, around: &Around, at_edges: bool) {
         const EDGE: i16 = 32;
         const ROOM: i16 = 256;
         let floor = |x: i16| {
@@ -1775,6 +1931,8 @@ pub(crate) mod tests {
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
             thrown: [[0; 2]; FRAMES],
+            // The first hit has it 30 pixels ahead and 50 up.
+            sparks: core::array::from_fn(|place| (place == 4).then_some([[30, -50]; 3])),
             speeds,
             jump: -8 * ONE,
             durations: vec![[2; FRAMES]; 36],
@@ -1826,6 +1984,8 @@ pub(crate) mod tests {
             contact: Contact::None,
             other: None,
             message: 0,
+            behind: false,
+            in_front: false,
             held: None,
             hold_steps: 0,
             knee: State::Knee1,
@@ -1982,5 +2142,56 @@ pub(crate) mod tests {
         assert_eq!(State::from_code(0x81), Some((State::VaultBack, true)));
         assert_eq!(State::from_code(0x78), Some((State::Caught, false)));
         assert_eq!(State::from_code(0x84), None);
+    }
+
+    #[test]
+    fn comes_in_from_above_with_the_same_points() {
+        let mut lost = Fighter { score: 1200, lives: 2, energy: 0, armed: 8, ..fighter() };
+        lost.come_in(&rules(0), 500);
+        assert_eq!((lost.score, lost.lives, lost.energy, lost.armed), (1200, 2, ENERGY, 0));
+        assert_eq!(lost.place.map(whole), [500, 64, 0]);
+        assert_eq!((lost.state, lost.returning, lost.safe), (State::Fall, true, Some(48)));
+        // Lives are decimal.
+        lost.lives = 9;
+        lost.gain_life();
+        assert_eq!(lost.lives, 0x10);
+        lost.lose_life();
+        assert_eq!(lost.lives, 9);
+    }
+
+    /// The spark that a first hit leaves on somebody at this place.
+    fn spark(left: bool, x: i32) -> Option<[i16; 3]> {
+        let hitting =
+            Fighter { left, animation: 0x10 + 2 * u8::from(left), other: Some(0), ..fighter() };
+        let mut others = [None; crate::world::OBJECTS];
+        others[0] = Some(crate::enemy::tests::enemy(x));
+        hitting.spark(&armed_rules(), &mut others);
+        let mut found = others.iter().flatten().filter(|other| other.kind == thing::kind::SPARK);
+        found.next().map(|spark| spark.place.map(whole))
+    }
+
+    #[test]
+    fn a_hit_shines_ahead_only() {
+        assert_eq!(spark(false, 130), Some([130, 60, 110]));
+        assert_eq!(spark(true, 70), Some([70, 60, 110]));
+        assert_eq!(spark(false, 70), None);
+        assert_eq!(spark(true, 130), None);
+    }
+
+    #[test]
+    fn some_rounds_do_not_cover_them() {
+        let mut ground = Ground::flat(Floor::Air, 0x1000);
+        let mut falling = fighter();
+        let mut in_round = |round, on_feet| {
+            ground.round = round;
+            falling.on_feet = on_feet;
+            falling.go_in_front(&ground);
+            falling.in_front
+        };
+        assert_eq!(
+            [0, 3, 4, 5, 6].map(|round| in_round(round, false)),
+            [false, true, true, false, true]
+        );
+        assert!(!in_round(6, true));
     }
 }

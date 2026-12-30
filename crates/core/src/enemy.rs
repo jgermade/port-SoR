@@ -203,6 +203,14 @@ pub enum Doing {
     ThrowWeapon,
     /// A thing that has just been put there. See [`thing`].
     Appear,
+    /// The arrow begins to blink.
+    Show,
+    /// The arrow is there.
+    Shown,
+    /// The arrow is not there.
+    Hidden,
+    /// The arrow has blinked, and waits.
+    Rest,
     /// On the floor.
     Lie,
     /// Falling.
@@ -280,6 +288,7 @@ impl Doing {
                 (0x10, Self::Charge),
                 (0x11, Self::Flurry),
                 (0x12, Self::Ambush),
+                (0x13, Self::BreakIn),
             ],
             kind::THROWER => &[
                 (8, Self::Pause),
@@ -334,6 +343,8 @@ type Action = (u8, Vec<Option<[u8; 2]>>);
 /// What the ROM says about the enemies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {
+    /// Where the animations of each kind are, from [`FIRST_KIND`] on.
+    tables: Vec<u32>,
     /// By kind, from [`FIRST_KIND`] on.
     actions: Vec<Vec<Option<Action>>>,
     things: thing::Things,
@@ -424,6 +435,12 @@ impl Rules {
             .map(|all| core::array::from_fn(|i| all[2 * i]))
             .ok_or(DataError { address: CIRCLE_NEXT })?;
         Ok(Self {
+            tables: (FIRST_KIND..=LAST_KIND)
+                .map(|kind| {
+                    let address = ANIMATIONS + 4 * u32::from(kind - FIRST_KIND);
+                    rom.u32(address).ok_or(DataError { address })
+                })
+                .collect::<Result<_, _>>()?,
             actions: (FIRST_KIND..=LAST_KIND).map(actions).collect::<Result<_, _>>()?,
             things: thing::Things::read(rom)?,
             looks: Looks::read(rom)?,
@@ -472,6 +489,19 @@ impl Rules {
             None => &self.of_things.iter().find(|(of, _)| *of == kind)?.1,
         };
         actions.get(usize::from(animation / 2))?.as_ref()
+    }
+
+    /// Where the animations of an enemy or a thing are, and what is added to its cells.
+    pub(crate) fn drawing(&self, enemy: &Enemy) -> Option<(u32, u16)> {
+        let kind = enemy.look();
+        let table = match kind.checked_sub(FIRST_KIND).filter(|_| kind <= LAST_KIND) {
+            Some(place) => *self.tables.get(usize::from(place))?,
+            None => thing::tables().find(|(of, _)| *of == kind)?.1,
+        };
+        Some((
+            table,
+            if thing::has_common_cells(kind) { thing::COMMON_CELLS } else { enemy.attributes },
+        ))
     }
 
     /// What an enemy does when it decides.
@@ -577,6 +607,12 @@ pub struct Enemy {
     pub color: u8,
     /// Which of the distances it stops from the player, along and across.
     pub distances: u8,
+    /// It is drawn behind those that have the same depth.
+    pub behind: bool,
+    /// It is drawn in front of the street.
+    pub in_front: bool,
+    /// Its place is one of the picture, and not of the street.
+    pub on_screen: bool,
     /// Its colors and where its cells are, as the video chip needs them.
     pub attributes: u16,
 }
@@ -679,6 +715,9 @@ impl Enemy {
             points: 0,
             color: 0,
             distances: 0,
+            behind: false,
+            in_front: false,
+            on_screen: false,
             attributes: 0,
         }
     }
@@ -701,6 +740,25 @@ impl Enemy {
         if self.animation & !2 != FALLING {
             self.go(Doing::Decide);
         }
+    }
+
+    /// Falls because a player comes back.
+    pub(crate) fn fall_back(&mut self) {
+        const THROWN: u8 = 3;
+        const COMING: u8 = 6;
+        let coming = Doing::from_code(self.kind, COMING);
+        if !self.visible
+            || self.attributes == 0
+            || !self.is_common()
+            || self.doing == coming
+            || self.is_coming()
+        {
+            return;
+        }
+        (self.doing, self.done, self.part) = (Doing::from_code(self.kind, THROWN), 1, 0);
+        set_whole(&mut self.speed[X], 4);
+        set_whole(&mut self.speed[HEIGHT], -7);
+        (self.animated, self.animation, self.frame) = (true, FALLING | 2, 0);
     }
 
     /// Sets a bit of what it has done. Says whether it was not set.
@@ -1577,6 +1635,7 @@ impl Enemy {
                         return;
                     }
                     self.done |= 1 << 4;
+                    scene.stage.shaken = true;
                 }
                 self.timer = self.timer.wrapping_sub(1);
                 if self.timer != 0 {
@@ -2066,6 +2125,8 @@ impl Enemy {
         self.place[HEIGHT] = self.place[HEIGHT].wrapping_add(self.speed[HEIGHT]);
         let (floor, level) = self.floor(scene.around, [0; 3]);
         let height = whole(self.place[HEIGHT]);
+        // Where there is a hole the floor is far below.
+        self.in_front |= floor == Floor::Air && level as i16 >= 0x100;
         let lost = if floor == Floor::Air {
             height >= BOTTOM
         } else {
@@ -2103,9 +2164,9 @@ impl Enemy {
     pub(crate) fn draw(&mut self, rules: &Rules, around: &Around) -> bool {
         const ORIGIN: i16 = 128;
         let [x, depth, height] = self.place.map(whole);
-        let x = x.wrapping_add(ORIGIN).wrapping_sub(around.camera[0]);
-        let y =
-            (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(around.camera[1]);
+        let camera = if self.on_screen { [0; 2] } else { around.camera };
+        let x = x.wrapping_add(ORIGIN).wrapping_sub(camera[0]);
+        let y = (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(camera[1]);
         let near = (-0x380..0x500).contains(&x) && (16..512).contains(&y);
         // The picture moves on its own while the police come.
         if !near && !self.stays && around.police.is_none() {
@@ -2185,6 +2246,7 @@ pub(crate) mod tests {
         }
         Rules {
             actions: vec![(0..32).map(action).collect(); 7],
+            tables: Vec::new(),
             things: thing::Things::default(),
             looks: Looks::default(),
             energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],

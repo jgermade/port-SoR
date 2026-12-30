@@ -1,0 +1,553 @@
+//! What the program gives to the video chip while a round is played: cells, colors, planes, sprites and the bar at the
+//! top. See [`crate::video`] for the chip.
+
+use crate::{
+    DataError,
+    camera::Camera,
+    cast::{self, PLAYERS},
+    enemy::{self, Enemy},
+    pack,
+    palette::{self, COLORS},
+    player::{Fighter, whole},
+    rom::Rom,
+    round::{BLOCK, Plane, Round},
+    sprite::Animation,
+    stage::Stage,
+    video::{HEIGHT, Unsupported, Video, WIDTH},
+    world::World,
+};
+use alloc::{
+    collections::btree_map::{BTreeMap, Entry},
+    vec,
+    vec::Vec,
+};
+
+/// Lists of cells to unpack in the video memory: an order for the chip, and an address.
+const PACKED: u32 = 0xA662;
+/// Those that a round loads, from 1 on. The one of the round itself comes after them.
+const ALWAYS: [u32; 8] = [0x34, 0x21, 0x04, 0x03, 0x38, 0x36, 5, 0];
+/// The first round does not have it.
+const OTHER_ROUNDS: u32 = 0x39;
+const OF_ROUND: u32 = 0xC;
+/// Lists of cells that are unpacked as they are needed: see [`crate::stage::Loader`].
+const LATER: u32 = 0x8672;
+/// The bar at the top, and what is added to its cells.
+const BAR: u32 = 0x6_F51C;
+const BAR_CELL: u16 = 0x6BF;
+/// Its cells go after its place and its size.
+const BAR_HEAD: u32 = 8;
+/// Cells that the program makes, with three lines of one color and then five of another one.
+const SOLID: [(usize, [u8; 4]); 4] =
+    [(0xDF40, [0x33; 4]), (0xDF60, [0xEE; 4]), (0xD7C0, [0xFF; 4]), (0xFE40, [0x11; 4])];
+/// The lines of a cell of lost energy.
+const EMPTY: [u8; 4] = [0x11; 4];
+const BAR_COLORS: u32 = 0x6_F2F0;
+const PLAYER_COLORS: u32 = 0x1_15AC;
+/// Digits: small ones, and tall ones that have two cells.
+const DIGITS: u16 = 0x7DB;
+const TALL_DIGITS: u16 = 0x6C0;
+/// The cell of the energy that is neither full nor empty, and its lines.
+const PART: u16 = 0x6DA;
+const PARTS: u32 = 0x4F2C;
+/// Colors of the enemies, by number.
+const ENEMY_COLORS: u32 = 0x1_FACC;
+/// Colors that change with time, by round.
+const CYCLES: u32 = 0x1_C400;
+/// The two sprites that hide the others behind the bar.
+const COVER: u32 = 0xAF36;
+/// How the chip is set.
+const REGISTERS: [u8; 24] = [
+    0x04, 0x74, 0x30, 0x34, 0x07, 0x5C, 0, 0, 0, 0, 0, 0x03, 0x81, 0x2F, 0, 0x02, 0x11, 0, 0x04, 0,
+    0, 0, 0, 0,
+];
+/// The colors of the bar and the players are there from before.
+const BAR_LINE: usize = 16;
+/// No kind of enemy has these colors.
+const NO_COLORS: u8 = 0xFF;
+/// The call to the second player: how long it stays, its letters, and the cells of the letters and of nothing.
+const CALL_STEPS: u8 = 8;
+const SECOND: [u16; 15] =
+    [0x10, 0x12, 5, 0x13, 0x13, 0, 0x1D, 0x15, 0x10, 0, 0x13, 0x14, 1, 0x12, 0x14];
+const LETTERS: u16 = 0x7C0;
+const NOTHING: u16 = 0x6D7;
+/// Sprites that say which round it is, and that the time is over.
+const ROUND_LETTERS: (u32, usize) = (0x1_079A, 11);
+const TIME_LETTERS: (u32, usize) = (0x1_0A6E, 8);
+const PLANES: [usize; 2] = [0xC000, 0xE000];
+const WINDOW: usize = 0xD000;
+const SPRITES: usize = 0xB800;
+const SCROLL: usize = 0xBC00;
+/// Sprites that the program puts at most, without the two that hide.
+const MOST: usize = 0x4F - 2;
+/// Objects in each strip of 4 pixels of depth.
+const IN_ROW: usize = 15;
+const ROWS: usize = 64;
+
+type Colors = [u16; COLORS];
+
+/// Colors that change with time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cycle {
+    left: u16,
+    steps: u16,
+    now: usize,
+    /// Places and colors for each moment.
+    all: Vec<Vec<(usize, u16)>>,
+}
+
+/// An object that will be drawn.
+#[derive(Debug, Clone, Copy)]
+struct Drawn {
+    depth: i16,
+    /// It goes behind another one at the same depth.
+    behind: bool,
+    /// From the start of the list, where the players are the first ones.
+    index: usize,
+}
+
+/// What the program remembers of the video chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    /// The chip.
+    pub video: Video,
+    /// The colors that there will be when the picture has come from black.
+    goal: Colors,
+    planes: [Plane; 2],
+    round: u16,
+    cycles: Vec<Cycle>,
+    /// The colors of the enemies that are there.
+    enemies: [u8; 3],
+    /// Steps until the call to the second player changes, and whether it is seen.
+    calling: (u8, bool),
+    /// Animations by table and place, as they are needed.
+    animations: BTreeMap<(u32, u8), Option<Animation>>,
+    covers: [[u16; 4]; 2],
+    /// Which round it is, and that the time is over.
+    pub(crate) letters: [Vec<[u16; 4]>; 2],
+}
+
+fn word_at(rom: &Rom, address: u32) -> Result<u16, DataError> {
+    rom.u16(address).ok_or(DataError { address })
+}
+
+fn long_at(rom: &Rom, address: u32) -> Result<u32, DataError> {
+    rom.u32(address).ok_or(DataError { address })
+}
+
+impl Screen {
+    /// What a round has at its start, still in black.
+    pub fn new(rom: &Rom, number: u16, round: Round, stage: &Stage) -> Result<Self, DataError> {
+        let mut goal = [0; COLORS];
+        round.colors(rom, &mut goal)?;
+        for list in [BAR_COLORS, PLAYER_COLORS] {
+            palette::load(rom, list, &mut goal)?;
+        }
+        let video = Video {
+            memory: vec![0; 0x1_0000],
+            colors: core::array::from_fn(|i| if i < BAR_LINE { goal[i] } else { 0 }),
+            columns: [0; 40],
+            registers: REGISTERS,
+        };
+        let cover = |at| {
+            Ok([
+                word_at(rom, at)?,
+                word_at(rom, at + 2)?,
+                word_at(rom, at + 4)?,
+                word_at(rom, at + 6)?,
+            ])
+        };
+        let letters = |(at, count): (u32, usize)| {
+            (at..).step_by(8).take(count).map(cover).collect::<Result<Vec<_>, _>>()
+        };
+        let mut screen = Self {
+            video,
+            goal,
+            planes: round.planes,
+            round: number,
+            cycles: cycles(rom, number)?,
+            enemies: [NO_COLORS, NO_COLORS, 0],
+            calling: (CALL_STEPS, false),
+            animations: BTreeMap::new(),
+            covers: [cover(COVER)?, cover(COVER + 8)?],
+            letters: [letters(ROUND_LETTERS)?, letters(TIME_LETTERS)?],
+        };
+        for (place, data) in &round.cells {
+            screen.put(*place, data);
+        }
+        let other = if number == 0 { 0 } else { OTHER_ROUNDS };
+        for list in ALWAYS.into_iter().chain([other, OF_ROUND + u32::from(number)]) {
+            if list != 0 {
+                let entry = PACKED + 8 * (list - 1);
+                // An order for the chip to write from an address on.
+                let order = long_at(rom, entry)?;
+                let place = (order >> 16 & 0x3FFF | (order & 3) << 14) as usize;
+                screen.put(place, &pack::tiles(rom, long_at(rom, entry + 4)?)?);
+            }
+        }
+        screen.put_font(rom)?;
+        screen.put_bar(rom)?;
+        for (place, line) in SOLID {
+            for i in 0..8 {
+                screen.put(place + 4 * i, if i < 3 { &[0x22; 4] } else { &line });
+            }
+        }
+        screen.enemy_colors(rom, stage, true)?;
+        Ok(screen)
+    }
+
+    fn put(&mut self, place: usize, data: &[u8]) {
+        let end = (place + data.len()).min(self.video.memory.len());
+        self.video.memory[place..end].copy_from_slice(&data[..end - place]);
+    }
+
+    fn put_word(&mut self, place: usize, word: u16) {
+        self.video.memory[place..place + 2].copy_from_slice(&word.to_be_bytes());
+    }
+
+    /// The big letters, with one color only. Each one has four cells.
+    fn put_font(&mut self, rom: &Rom) -> Result<(), DataError> {
+        const FONT: u32 = 0x1_D0DA;
+        const LETTERS: u32 = 0x1_0F5C;
+        const CELLS: u32 = 0x6_EE52;
+        const PLACES: [(usize, usize); 2] = [(0xD240, 11), (0xFE80, 3)];
+        let font: Vec<u8> = pack::tiles(rom, FONT)?.into_iter().map(|two| two & 0x11).collect();
+        let mut letters = LETTERS..;
+        for (start, count) in PLACES {
+            for (place, address) in (start..).step_by(4 * 32).zip(letters.by_ref().take(count)) {
+                let [letter] = rom.array(address).ok_or(DataError { address })?;
+                let address = CELLS + 4 * u32::from(letter);
+                let cells: [u8; 4] = rom.array(address).ok_or(DataError { address })?;
+                for (i, cell) in cells.into_iter().enumerate() {
+                    let at = usize::from(cell) * 32;
+                    self.put(place + 32 * i, font.get(at..at + 32).unwrap_or(&[0; 32]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The bar without what changes.
+    fn put_bar(&mut self, rom: &Rom) -> Result<(), DataError> {
+        for (i, cell) in pack::cells(rom, BAR + BAR_HEAD)?.into_iter().enumerate() {
+            self.put_word(WINDOW + 128 * (i / 40) + 2 * (i % 40), cell.wrapping_add(BAR_CELL));
+        }
+        // The name of the player, what goes before the lives and the calls, and the drawing of the calls.
+        for (at, cell) in [
+            (0x02, 0x7DC),
+            (0x04, 0x7D5),
+            (0x06, 0x7D0),
+            (0x08, 0x7E6),
+            (0x66, 0x7E5),
+            (0x70, 0x7E5),
+            (0x1C, 0x6DC),
+            (0x1E, 0x6DD),
+            (0x6C, 0x6DE),
+            (0x6E, 0x6DF),
+        ] {
+            self.put_word(WINDOW + 128 * (1 + at / 80) + at % 80, cell);
+        }
+        Ok(())
+    }
+
+    /// A piece of cells that has been unpacked.
+    pub fn unpacked(&mut self, rom: &Rom, (list, piece): (u8, u8)) -> Result<(), DataError> {
+        let at = LATER + u32::from(word_at(rom, LATER + 2 * u32::from(list))?);
+        let entry = at + 2 + 6 * u32::from(piece);
+        let cells = pack::tiles(rom, long_at(rom, entry)?)?;
+        self.put(word_at(rom, entry + 4)?.into(), &cells);
+        Ok(())
+    }
+
+    /// Loads the colors of the enemies that have just come.
+    pub fn enemy_colors(&mut self, rom: &Rom, stage: &Stage, start: bool) -> Result<(), DataError> {
+        for (place, number) in stage.colors.into_iter().enumerate() {
+            // The last place has none until it is needed.
+            if self.enemies[place] == number || place == 2 && number == 0 {
+                continue;
+            }
+            self.enemies[place] = number;
+            let mut list =
+                ENEMY_COLORS + u32::from(word_at(rom, ENEMY_COLORS + 2 * u32::from(number))?);
+            if place < 2 {
+                list += u32::from(word_at(rom, list + 2 * place as u32)?);
+            }
+            palette::load(rom, list, &mut self.goal)?;
+            if !start {
+                palette::load(rom, list, &mut self.video.colors)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The picture comes from black: a color goes up every three steps of four. The number goes down to 1.
+    pub fn brighten(&mut self, left: u16) {
+        let Some(shift) = [Some(0), Some(4), Some(8), None][usize::from(left & 3)] else { return };
+        for (color, goal) in self.video.colors.iter_mut().zip(self.goal) {
+            let more = (*color >> shift & 0xF) + 2;
+            if more <= goal >> shift & 0xF {
+                *color = *color & !(0xF << shift) | more << shift;
+            }
+        }
+    }
+
+    /// The colors that change with time.
+    pub fn cycle(&mut self) {
+        for cycle in &mut self.cycles {
+            cycle.left -= 1;
+            if cycle.left == 0 {
+                cycle.left = cycle.steps;
+                cycle.now = (cycle.now + 1) % cycle.all.len();
+                for (place, color) in &cycle.all[cycle.now] {
+                    self.video.colors[*place] = *color;
+                }
+            }
+        }
+    }
+
+    /// The call to the second player comes and goes.
+    pub fn call_second(&mut self) {
+        let (left, seen) = &mut self.calling;
+        *left -= 1;
+        if *left != 0 {
+            return;
+        }
+        (*left, *seen) = (CALL_STEPS, !*seen);
+        let seen = *seen;
+        for (i, letter) in SECOND.into_iter().enumerate().filter(|(_, letter)| *letter != 0) {
+            let cell = if seen { LETTERS + letter } else { NOTHING };
+            self.put_word(WINDOW + 128 + 0x30 + 2 * i, cell);
+        }
+    }
+
+    /// Puts the planes where the camera is.
+    pub fn move_planes(&mut self, camera: &Camera) {
+        let [x, y] = camera.pixels();
+        let far = if self.round == 0 { x } else { x >> 2 };
+        let start = self.planes[1].start[1] as i16;
+        for (number, [x, y]) in [[x, y], [far, start]].into_iter().enumerate() {
+            self.video.columns[number] = y as u16;
+            for line in 0..HEIGHT {
+                self.put_word(SCROLL + 4 * line + 2 * number, x.wrapping_neg() as u16);
+            }
+            let plane = &self.planes[number];
+            for row in 0..=HEIGHT / 8 {
+                for column in 0..=WIDTH / 8 {
+                    let across = usize::from(x.max(0) as u16) / 8 + column;
+                    let down = usize::from(y.max(0) as u16) / 8 + row;
+                    let cell = plane.cell(across, down).unwrap_or(0);
+                    let at = PLANES[number] + 2 * (down % 32 * 64 + across % 64);
+                    self.video.memory[at..at + 2].copy_from_slice(&cell.to_be_bytes());
+                }
+            }
+        }
+        debug_assert_eq!(BLOCK, 2);
+    }
+
+    /// Writes the points, the energy, the lives, the calls and the time.
+    pub fn write_bar(&mut self, rom: &Rom, player: &Fighter, mut score: u32, time: u8) {
+        // The original counts bytes from the first cell of the second row.
+        let place = |at: usize| WINDOW + 128 * (1 + at / 80) + at % 80;
+        for i in (0..6).rev() {
+            self.put_word(place(0xA + 2 * i), DIGITS + (score % 10) as u16);
+            score /= 10;
+        }
+        let mut tall = |at: usize, digit: u8| {
+            let cell = TALL_DIGITS + 2 * u16::from(digit);
+            self.put_word(place(at), cell);
+            self.put_word(place(at + 80), cell + 1);
+        };
+        tall(0x18, if player.lives < 0x10 { player.lives } else { 9 });
+        tall(0x22, if player.calls < 0x10 { player.calls } else { 9 });
+        tall(0x26, time >> 4);
+        tall(0x28, time & 0xF);
+        let energy = player.energy.clamp(0, 80) as u16;
+        let (full, part) = (usize::from(energy / 8), u32::from(energy % 8));
+        for i in 0..10 {
+            let cell = match i {
+                _ if i < full => PART - 2,
+                _ if i == full => PART,
+                _ => PART - 1,
+            };
+            self.put_word(place(0x52 + 2 * i), cell);
+        }
+        let line = rom.array::<4>(PARTS + 4 * part).unwrap_or(EMPTY);
+        for (cell, line) in [(PART, line), (PART - 1, EMPTY)] {
+            let at = usize::from(cell) * 32;
+            for i in 0..8 {
+                let line = if (1..6).contains(&i) { line } else { [0x22; 4] };
+                self.put(at + 4 * i, &line);
+            }
+        }
+    }
+
+    /// Makes the list of sprites. The player's cells go with it.
+    pub fn put_sprites(
+        &mut self,
+        rom: &Rom,
+        rules: &enemy::Rules,
+        letters: &[[u16; 4]],
+        world: &World,
+        number: u8,
+        camera: &Camera,
+    ) -> Result<(), DataError> {
+        let World { player, others, frames, player_behind, .. } = world;
+        let mut rows = vec![Vec::new(); ROWS];
+        let depth = whole(player.place[1]).clamp(0, 0xF0);
+        rows[depth as usize / 4].push(Drawn { depth, behind: *player_behind, index: 0 });
+        for (i, (other, frame)) in (1..).zip(others.iter().zip(frames)) {
+            let (Some(other), Some((_, behind))) = (other, *frame) else { continue };
+            let depth = whole(other.place[1]).clamp(0, 0xF0);
+            let row = &mut rows[depth as usize / 4];
+            if row.len() < IN_ROW {
+                row.push(Drawn { depth, behind, index: i });
+            }
+        }
+        let mut sprites = self.covers.to_vec();
+        sprites.extend_from_slice(letters);
+        for mut row in rows.into_iter().rev() {
+            sort(&mut row);
+            for drawn in row {
+                let new = if drawn.index == 0 {
+                    self.player(rom, player, number, camera)?
+                } else {
+                    let index = drawn.index - 1;
+                    let (Some(other), Some((frame, _))) = (&others[index], frames[index]) else {
+                        continue;
+                    };
+                    self.other(rom, rules, other, frame)?
+                };
+                sprites.extend(new);
+            }
+        }
+        sprites.truncate(MOST + self.covers.len());
+        let count = sprites.len();
+        for (i, mut sprite) in sprites.into_iter().enumerate() {
+            sprite[1] = sprite[1] & 0xFF00 | if i + 1 < count { i as u16 + 1 } else { 0 };
+            for (n, word) in sprite.into_iter().enumerate() {
+                self.put_word(SPRITES + 8 * i + 2 * n, word);
+            }
+        }
+        Ok(())
+    }
+
+    fn player(
+        &mut self,
+        rom: &Rom,
+        player: &Fighter,
+        number: u8,
+        camera: &Camera,
+    ) -> Result<Vec<[u16; 4]>, DataError> {
+        const SPECIAL: u16 = 0x580;
+        let table = PLAYERS[usize::from(number) % PLAYERS.len()].animations;
+        let place = player.animation;
+        let frames = animation(&mut self.animations, rom, table, place, true)?;
+        let Some(frame) = frames.and_then(|all| all.frames.get(usize::from(player.frame))) else {
+            return Ok(Vec::new());
+        };
+        let [x, depth, height] = player.place.map(whole);
+        let [left, up] = camera.pixels();
+        let sprites =
+            frame.sprites(x - left + 128, (depth >> 1) + height - up + 128, 0, player.in_front);
+        for number in SPECIAL..SPECIAL + 0x40 {
+            if let Some(cell) = cast::cell(rom, frame, number)? {
+                let at = usize::from(number) * 32;
+                self.video.memory[at..at + 32].copy_from_slice(&cell.0);
+            }
+        }
+        Ok(sprites)
+    }
+
+    fn other(
+        &mut self,
+        rom: &Rom,
+        rules: &enemy::Rules,
+        other: &Enemy,
+        frame: u8,
+    ) -> Result<Vec<[u16; 4]>, DataError> {
+        let Some((table, attributes)) = rules.drawing(other) else { return Ok(Vec::new()) };
+        let frames = animation(&mut self.animations, rom, table, other.animation, false)?;
+        let frame = frames.and_then(|all| all.frames.get(usize::from(frame)));
+        let [x, y] = other.screen.map(|at| at as i16);
+        Ok(frame.map_or(Vec::new(), |frame| frame.sprites(x, y, attributes, other.in_front)))
+    }
+
+    /// The picture.
+    pub fn draw(&self) -> Result<Vec<u16>, Unsupported> {
+        self.video.draw()
+    }
+}
+
+fn animation<'a>(
+    all: &'a mut BTreeMap<(u32, u8), Option<Animation>>,
+    rom: &Rom,
+    table: u32,
+    place: u8,
+    player: bool,
+) -> Result<Option<&'a Animation>, DataError> {
+    match all.entry((table, place)) {
+        Entry::Occupied(there) => Ok(there.into_mut().as_ref()),
+        Entry::Vacant(free) => {
+            let empty = word_at(rom, table + u32::from(place))? == 0;
+            let read = |()| Animation::read(rom, table, place.into(), player);
+            Ok(free.insert((!empty).then_some(()).map(read).transpose()?).as_ref())
+        }
+    }
+}
+
+/// The program puts those that are nearer first, exchanging each one with those that go after it.
+fn sort(row: &mut [Drawn]) {
+    for here in 0..row.len() {
+        for next in here + 1..row.len() {
+            let (first, second) = (row[here], row[next]);
+            let goes_after = first.behind && !second.behind;
+            if first.depth < second.depth || first.depth == second.depth && goes_after {
+                row.swap(here, next);
+            }
+        }
+    }
+}
+
+fn cycles(rom: &Rom, round: u16) -> Result<Vec<Cycle>, DataError> {
+    let table = CYCLES + u32::from(word_at(rom, CYCLES + 2 * u32::from(round))?);
+    let mut all = Vec::new();
+    for entry in (table..).step_by(2) {
+        let offset = word_at(rom, entry)?;
+        if offset & 0x8000 != 0 {
+            break;
+        }
+        let at = table + u32::from(offset);
+        let (steps, moments) = (word_at(rom, at)?, word_at(rom, at + 2)?);
+        let count = usize::from(word_at(rom, at + 4)?);
+        let mut colors = Vec::new();
+        for i in 0..usize::from(moments) * count {
+            let word = word_at(rom, at + 6 + 2 * i as u32)?;
+            let place = word >> 12 | word & 0x10 | (word & 0x100) >> 3;
+            colors.push((usize::from(place), word & 0xEEE));
+        }
+        let all_moments = colors.chunks(count.max(1)).map(<[_]>::to_vec).collect();
+        all.push(Cycle { left: steps, steps, now: 0, all: all_moments });
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(row: &[(i16, bool)]) -> Vec<usize> {
+        let drawn = |(index, &(depth, behind))| Drawn { depth, behind, index };
+        let mut row: Vec<_> = row.iter().enumerate().map(drawn).collect();
+        sort(&mut row);
+        row.into_iter().map(|drawn| drawn.index).collect()
+    }
+
+    #[test]
+    fn those_that_are_nearer_go_first() {
+        assert_eq!(order(&[(10, false), (30, false), (20, false)]), [1, 2, 0]);
+        // With the same depth they stay as they are, unless one goes behind.
+        assert_eq!(order(&[(10, false), (10, false)]), [0, 1]);
+        assert_eq!(order(&[(10, true), (10, false)]), [1, 0]);
+        assert_eq!(order(&[(10, true), (10, true)]), [0, 1]);
+        assert_eq!(order(&[(20, true), (10, false)]), [0, 1]);
+    }
+}
