@@ -30,7 +30,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["drawings", rom] => compare::drawings(&load(rom)?)?,
         ["sprites", rom, steps] => compare::sprites(&load(rom)?, steps)?,
         ["backgrounds", rom, scenes] => compare::backgrounds(&load(rom)?, scenes)?,
-        ["play", rom, steps] => simulate::player(&load(rom)?, steps)?,
+        ["play", rom, steps] => simulate::play(&load(rom)?, steps)?,
         ["pictures", rom, scenes] => compare::pictures(&load(rom)?, scenes)?,
         _ => return Err(USAGE.into()),
     }

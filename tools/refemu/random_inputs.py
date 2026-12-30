@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Writes an input script that starts a game and plays at random. The same numbers give the same script.
 
-Usage: tools/refemu/random_inputs.py SEED STEPS PLAYER > INPUTS
+Usage: tools/refemu/random_inputs.py SEED STEPS PLAYER [close] > INPUTS
 
 PLAYER is axel, adam or blaze. The numbers of the lines are readings of the pads: there is one for each step.
+With close, the player goes to the enemies more than hits them, and does things while holding them.
 """
 
 import random
@@ -17,7 +18,8 @@ BUTTONS = [(), (), ("b",), ("c",), ("b", "b"), ("b", "b", "b", "b"), ("c", "b"),
 
 
 def main():
-    if len(sys.argv) != 4 or sys.argv[3] not in CHOICES:
+    close = sys.argv[4:] == ["close"]
+    if len(sys.argv) != 4 + close or sys.argv[3] not in CHOICES:
         sys.exit(__doc__)
     dice, steps = random.Random(int(sys.argv[1])), int(sys.argv[2])
     print("400 402 p1_start\n480 482 p1_start\n620 622 p1_start\nreset")
@@ -28,6 +30,17 @@ def main():
     while at < steps:
         if dice.random() < 0.02:
             at += 130  # Long enough to be bored.
+            continue
+        if close and dice.random() < 0.7:
+            # Whoever walks into an enemy holds it. Then a hit, with some direction or none, or a jump.
+            length, press = dice.choice([10, 20, 40]), dice.choice([1, 2, 5, 9])
+            for key in (dice.choice(["left", "right"]),) + dice.choice(ALONG):
+                print(at, at + length, f"p1_{key}")
+            at += length + 1
+            for _ in range(dice.choice([1, 1, 2, 4])):
+                for key in dice.choice([("b",), ("left", "b"), ("right", "b"), ("c",)]):
+                    print(at, at + 1, f"p1_{key}")
+                at += press + dice.choice([1, 9, 20])
             continue
         length = dice.choice([1, 2, 5, 10, 20, 40])
         for key in dice.choice(ACROSS) + dice.choice(ALONG):

@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod boxes;
 pub mod cast;
 pub mod checksum;
+pub mod enemy;
 pub mod ground;
 pub mod inflate;
 pub mod pack;
@@ -18,6 +19,7 @@ pub mod rom;
 pub mod round;
 pub mod sprite;
 pub mod video;
+pub mod world;
 pub mod zip;
 
 use core::fmt;

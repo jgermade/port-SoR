@@ -1,12 +1,13 @@
 //! What a player does in each step of the first game.
 //!
-//! So far, on their own: standing, walking, jumping and hitting the air. Being hit, holding an enemy, throws,
-//! weapons and the police are not here yet. In the program the player is an object of 128 bytes, updated at `$001C44`.
+//! The police, weapons and everything with a second player are not here yet. In the program the player is an object of
+//! 128 bytes, updated at `$001C44`.
 
 use crate::{
     DataError,
     boxes::{BoxNumber, Owner, Volume},
     cast,
+    enemy::{Enemy, struck},
     ground::{Floor, Ground},
     rom::Rom,
     sprite::Animation,
@@ -24,10 +25,34 @@ const JUMPS: u32 = 0x3842;
 /// Lists with the steps that each frame lasts.
 const DURATIONS: u32 = 0x3A30;
 const DURATION_LISTS: u32 = 36;
+/// What each state keeps of the one before, in bits of [`keeps`].
+const KEEPS: u32 = 0x394E;
+/// What each state tells the enemy that is held.
+const MESSAGES: u32 = 0x32F2;
+/// Whether each state ends a hit received, and whether it lets the enemy go.
+const ENDS: u32 = 0x4FC4;
+/// Whether the edges of the picture stop each state.
+const EDGES: u32 = 0x45D4;
+/// How much each frame hurts.
+const DAMAGE: u32 = 0x423C;
+/// Where the player is over an enemy, by animation.
+const OVER: u32 = 0x4C3E;
 /// More than any animation has.
 const FRAMES: usize = 12;
-/// States up to here have an animation.
-const STATES: u8 = 0x54;
+/// All states are below.
+const STATES: u8 = 0x82;
+/// All places of animations are below.
+const PLACES: u8 = 0xA0;
+/// The most energy that a player has.
+pub const ENERGY: i16 = 80;
+
+/// Bits of [`KEEPS`].
+mod keeps {
+    pub const WALKED: u8 = 1;
+    pub const FRAME: u8 = 2;
+    pub const AGAIN: u8 = 0x20;
+    pub const KNEES: u8 = 0x40;
+}
 
 /// Buttons, as the program keeps them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,10 +121,46 @@ pub enum State {
     BackLeap = 0x24,
     /// Falling where there is no floor.
     Fall = 0x52,
+    /// On the floor after being thrown to it.
+    Lie = 0x54,
+    /// Without energy, in the air.
+    Die = 0x56,
+    /// Without energy, on the floor.
+    Dead = 0x58,
+    /// Hit, but standing.
+    Stunned = 0x5A,
+    /// Hit, and in the air.
+    Knocked = 0x5C,
+    /// Getting up.
+    Rise = 0x5E,
+    /// Holding an enemy, face to face.
+    Hold = 0x60,
+    /// Throwing an enemy: Axel and Adam.
+    Throw = 0x62,
+    /// Throwing an enemy: Blaze.
+    ThrowOver = 0x64,
+    /// Holding an enemy from behind.
+    HoldBack = 0x66,
+    /// Throwing an enemy backwards, from behind.
+    Suplex = 0x68,
+    /// The first hits to an enemy that is held.
+    Knee1 = 0x6A,
+    /// See [`State::Knee1`].
+    Knee2 = 0x6C,
+    /// The hit that lets the enemy go.
+    Knee3 = 0x6E,
+    /// After throwing backwards, with the same animation, which goes back.
+    SuplexEnd = 0x70,
+    /// Standing after getting up.
+    Risen = 0x74,
+    /// Over an enemy that was held from the front.
+    Vault = 0x76,
+    /// Over an enemy that was held from behind.
+    VaultBack = 0x80,
 }
 
 impl State {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 36] = [
         Self::Stand,
         Self::Idle,
         Self::Walk,
@@ -119,19 +180,30 @@ impl State {
         Self::BackLeapStart,
         Self::BackLeap,
         Self::Fall,
+        Self::Lie,
+        Self::Die,
+        Self::Dead,
+        Self::Stunned,
+        Self::Knocked,
+        Self::Rise,
+        Self::Hold,
+        Self::Throw,
+        Self::ThrowOver,
+        Self::HoldBack,
+        Self::Suplex,
+        Self::Knee1,
+        Self::Knee2,
+        Self::Knee3,
+        Self::SuplexEnd,
+        Self::Risen,
+        Self::Vault,
     ];
 
     /// The state with a value of the program, and whether it faces left.
     pub fn from_code(code: u8) -> Option<(Self, bool)> {
-        let state = Self::ALL.into_iter().find(|state| *state as u8 == code & !1)?;
+        let mut all = Self::ALL.into_iter().chain([Self::VaultBack]);
+        let state = all.find(|state| *state as u8 == code & !1)?;
         Some((state, code & 1 != 0))
-    }
-
-    fn is_walking(self) -> bool {
-        matches!(
-            self,
-            Self::Walk | Self::WalkUpAcross | Self::WalkUp | Self::WalkDownAcross | Self::WalkDown
-        )
     }
 
     /// The one that follows in the series.
@@ -151,8 +223,12 @@ pub enum Contact {
     /// Nothing.
     #[default]
     None,
+    /// Something has hit the player.
+    Hit,
     /// The attack of the player has hit something.
     Landed,
+    /// They are near enough to hold it.
+    Touching,
 }
 
 /// Something that cannot be walked through.
@@ -179,6 +255,15 @@ impl Obstacle {
             _ => [-36, 72, -20, 24],
         }
     }
+
+    /// If it stops who is in a place, along and across: its two sides.
+    pub(crate) fn stops(&self, [here, there]: [i16; 2]) -> Option<[i16; 2]> {
+        let [x, width, depth, length] = self.sides();
+        let [start, front] = [self.x + x, self.depth + depth];
+        let inside =
+            start < here && here < start + width && front < there && there < front + length;
+        inside.then_some([start, start + width])
+    }
 }
 
 /// What the player finds around in a step.
@@ -188,28 +273,38 @@ pub struct Around<'a> {
     pub ground: &'a Ground,
     /// In the order of the program.
     pub obstacles: &'a [Obstacle],
-    /// The left side of the picture.
-    pub camera: i16,
-    /// What the player touched.
-    pub contact: Contact,
+    /// The left and the upper side of the picture.
+    pub camera: [i16; 2],
+    /// How many steps the game has had.
+    pub steps: u16,
+    /// The easiest level of the game.
+    pub easy: bool,
 }
 
 /// The animation of a state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Action {
-    /// Its place in the table of animations.
-    place: u8,
     duration: u8,
     /// For each frame, where it hits and where it can be hit.
     boxes: Vec<[Option<Volume>; 2]>,
+    /// For each frame, how much it hurts, and in the high half whether it knocks down.
+    damage: [u8; FRAMES],
 }
 
 /// What the ROM says about a player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {
     number: u8,
-    /// For each value of the program, which has the side in the low bit.
+    /// By place, which is half of the one in the table.
     actions: Vec<Option<Action>>,
+    /// The place of the animation of each state and side.
+    places: Vec<u8>,
+    keeps: Vec<u8>,
+    messages: Vec<u8>,
+    ends: Vec<u8>,
+    edges: Vec<u8>,
+    /// Along and up: when an enemy that is held is passed over, and when it is passed again.
+    over: [[[i8; 2]; FRAMES]; 2],
     /// Along and across, for each state.
     speeds: Vec<[i32; 2]>,
     jump: i32,
@@ -224,16 +319,30 @@ impl Rules {
         let long = |address| rom.u32(address).ok_or(DataError { address });
         let table = SPEEDS + 4 * u32::from(number);
         let who = cast::PLAYERS.get(usize::from(number)).ok_or(DataError { address: table })?;
-        let action = |state: u8| {
-            if State::from_code(state).is_none() {
-                return Ok(None);
-            }
-            let place = byte(ANIMATIONS + u32::from(state))?;
-            let animation = who.animation(rom, u16::from(place / 4), place & 2 != 0)?;
+        let action = |place: u8| {
+            let animation = who.animation(rom, u16::from(place / 2), place & 1 != 0)?;
             let Some(Animation { duration, frames }) = animation else { return Ok(None) };
             let read = |number: BoxNumber| number.read(rom, Owner::Player);
             let boxes = frames.iter().map(|frame| Ok([read(frame.attack)?, read(frame.body)?]));
-            Ok(Some(Action { place, duration, boxes: boxes.collect::<Result<_, _>>()? }))
+            let list = DAMAGE + word(DAMAGE + u32::from(place / 2) * 2)?;
+            let first = list + u32::from(byte(list + u32::from(number))?) + 3;
+            let mut damage = [0; FRAMES];
+            for (frame, damage) in (0..).zip(&mut damage) {
+                *damage = byte(first + frame)?;
+            }
+            Ok(Some(Action { duration, boxes: boxes.collect::<Result<_, _>>()?, damage }))
+        };
+        let list =
+            |at| (0..u32::from(STATES) / 2).map(|i| byte(at + i)).collect::<Result<Vec<_>, _>>();
+        // The high bit says that there is something there.
+        let over = |entry: u32| {
+            let list = OVER + (word(OVER + entry)? & 0x7FFF);
+            let list = list + u32::from(byte(list + u32::from(number))?);
+            let mut all = [[0; 2]; FRAMES];
+            for (frame, moved) in (0..).zip(&mut all) {
+                *moved = [byte(list + 2 * frame)? as i8, byte(list + 2 * frame + 1)? as i8];
+            }
+            Ok(all)
         };
         let speeds = long(table)?;
         // They are in sixteenths of a pixel.
@@ -248,7 +357,15 @@ impl Rules {
         };
         Ok(Self {
             number,
-            actions: (0..STATES).map(action).collect::<Result<_, _>>()?,
+            actions: (0..PLACES / 2).map(action).collect::<Result<_, _>>()?,
+            places: (0..u32::from(STATES))
+                .map(|i| byte(ANIMATIONS + i))
+                .collect::<Result<_, _>>()?,
+            keeps: list(KEEPS)?,
+            messages: list(MESSAGES)?,
+            ends: list(ENDS)?,
+            edges: list(EDGES)?,
+            over: [over(6)?, over(24)?],
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
                 .collect::<Result<_, _>>()?,
@@ -257,13 +374,13 @@ impl Rules {
         })
     }
 
-    fn action(&self, state: State, left: bool) -> Option<&Action> {
-        self.actions[usize::from(state as u8) + usize::from(left)].as_ref()
+    /// Number of the player.
+    pub fn number(&self) -> u8 {
+        self.number
     }
 
-    /// Where the animation of a state is in the table of the player.
-    pub fn place(&self, state: State, left: bool) -> Option<u8> {
-        self.action(state, left).map(|action| action.place)
+    fn action(&self, place: u8) -> Option<&Action> {
+        self.actions.get(usize::from(place / 2))?.as_ref()
     }
 
     fn duration(&self, list: u8, frame: u8) -> u8 {
@@ -286,6 +403,8 @@ pub struct Fighter {
     pub place: [i32; 3],
     /// How much each of them changes in a step.
     pub speed: [i32; 3],
+    /// Place of the animation in the table of the player. Bit 1 is the side.
+    pub animation: u8,
     /// Frame of the animation.
     pub frame: u8,
     /// Which list has the steps that the frames last.
@@ -316,7 +435,48 @@ pub struct Fighter {
     pub attack: Option<Placed>,
     /// Where they can be hit.
     pub body: Option<Placed>,
+    /// Energy that is left, up to [`ENERGY`].
+    pub energy: i16,
+    /// What has touched them since they acted, or what they have.
+    pub contact: Contact,
+    /// The object of the last contact.
+    pub other: Option<Slot>,
+    /// How the enemy hurts them, or what they do to the enemy that they hold.
+    pub message: u8,
+    /// The enemy that they hold.
+    pub held: Option<Slot>,
+    /// Steps that they have to walk away to let the enemy go.
+    pub hold_steps: u8,
+    /// The last hit to the enemy that is held, if there is a series.
+    pub knee: State,
+    /// There is a series of hits to the enemy that is held.
+    pub knees: bool,
+    /// They have passed over the enemy that they hold.
+    pub passed: bool,
+    /// They are passing for the second time.
+    pub passing_back: bool,
+    /// Hit: nothing else hurts them until they stand.
+    pub hurt: bool,
+    /// Times that they have hit the floor.
+    pub bounces: u8,
+    /// Energy that they lose when they hit the floor, after an enemy has thrown them.
+    pub owed: Option<u8>,
+    /// They were thrown, and still can come down on their feet: with up and C.
+    pub can_land: bool,
+    /// They will come down on their feet.
+    pub on_feet: bool,
+    /// Steps left on the floor, or stunned.
+    pub down_steps: u8,
+    /// How much they hurt now.
+    pub damage: u8,
+    /// Whether their hit knocks down.
+    pub knocks: bool,
+    /// Bits of [`struck`].
+    pub struck: u8,
 }
+
+/// Number of an object that is not a player.
+pub type Slot = u8;
 
 const GRAVITY_UP: i32 = 0xE800;
 const GRAVITY_ATTACKING: i32 = 0x8800;
@@ -324,16 +484,19 @@ const FASTEST_FALL: i32 = 12 * ONE;
 const X: usize = 0;
 const DEPTH: usize = 1;
 const HEIGHT: usize = 2;
+/// Places of animations.
+const JUMP_ATTACK: u8 = 0x14;
+const OVER_ENEMY: u8 = 0x7C;
 const ADAM: u8 = 1;
 const BLAZE: u8 = 2;
 
 /// The part in pixels.
-fn whole(value: i32) -> i16 {
+pub(crate) fn whole(value: i32) -> i16 {
     (value >> 16) as i16
 }
 
 /// Changes the part in pixels, and leaves the rest.
-fn set_whole(value: &mut i32, pixels: i16) {
+pub(crate) fn set_whole(value: &mut i32, pixels: i16) {
     *value = i32::from(pixels) << 16 | *value & 0xFFFF;
 }
 
@@ -344,8 +507,13 @@ impl Fighter {
         whole(self.place[HEIGHT]) >= BOTTOM
     }
 
+    /// Whether the next step takes a life from them.
+    pub fn is_lost(&self) -> bool {
+        self.state == State::Dead && self.down_steps <= 1
+    }
+
     /// One step of the game. Two moments of the program are here: what the player does, and the edges of the picture.
-    pub fn step(&mut self, rules: &Rules, pad: Pad, around: &Around) {
+    pub fn step(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
         let before = self.place;
         if self.landed {
             self.series_steps = self.series_steps.wrapping_sub(1);
@@ -353,20 +521,24 @@ impl Fighter {
                 (self.again, self.landed) = (false, false);
             }
         }
+        self.receive(rules, others);
         if let Some(steps) = self.safe {
             self.safe = Some(steps.wrapping_sub(1)).filter(|steps| *steps != 0);
         }
-        self.act(rules, pad, around.contact);
+        self.act(rules, pad, around, others);
         self.speed[HEIGHT] = self.speed[HEIGHT].min(FASTEST_FALL);
-        if self.state != State::JumpAttack || self.stopped.is_none() {
+        if self.animation & !3 != JUMP_ATTACK || self.stopped.is_none() {
             for (place, speed) in self.place.iter_mut().zip(self.speed) {
                 *place = place.wrapping_add(speed);
             }
         }
+        self.follow_held(rules, others);
         self.meet_obstacles(around.obstacles);
         self.meet_walls(around.ground, before);
-        self.meet_floor(rules, around.ground);
         let boxes = self.boxes(rules);
+        let bounced = self.meet_floor(rules, pad, around.ground, others);
+        // Every state but a bounce puts the boxes of its first frame.
+        let boxes = if bounced { boxes } else { self.boxes(rules) };
         let place = self.place.map(whole);
         let put = |volume: Option<Volume>| {
             let volume = volume?;
@@ -377,12 +549,93 @@ impl Fighter {
                     + if i % 2 == 1 { ranges[i / 2].length } else { 0 }
             }))
         };
+        let damage = rules.action(self.animation).map(|action| action.damage);
+        let damage = damage.and_then(|all| all.get(usize::from(self.frame)).copied()).unwrap_or(0);
+        (self.damage, self.knocks) = (damage & 0xF, damage & 0x10 != 0);
+        let state = self.state as usize / 2;
+        // Not all the states have something to tell.
+        self.message =
+            Some(rules.messages[state]).filter(|message| message & 0x80 == 0).unwrap_or(0);
+        let ends = rules.ends[state];
+        self.hurt &= ends & 0xF0 != 0;
+        self.held = self.held.filter(|_| ends & 0xF != 0);
         self.attack = put(boxes[0]);
         self.body = put(boxes[1]).filter(|_| self.safe.is_none());
-        self.stay_inside(around);
+        self.contact = Contact::None;
+        self.stay_inside(around, rules.edges[state] & 0x80 == 0);
     }
 
-    fn act(&mut self, rules: &Rules, pad: Pad, contact: Contact) {
+    /// What a contact of the step before does.
+    fn receive(&mut self, rules: &Rules, others: &mut [Option<Enemy>]) {
+        if self.hurt {
+            return;
+        }
+        if (State::Fall as u8..State::Hold as u8).contains(&(self.state as u8)) {
+            self.hurt = true;
+            return;
+        }
+        if self.energy <= 0 {
+            return self.die(rules, others);
+        }
+        if self.contact != Contact::Hit {
+            return;
+        }
+        self.struck = 0;
+        let how = self.message;
+        if self.held.is_some() {
+            // It is let go.
+            self.message = 5;
+        }
+        // The others are for enemies that hold the player.
+        if how > 1 {
+            return;
+        }
+        let Some(enemy) = self.other.and_then(|other| others[usize::from(other)].as_ref()) else {
+            return;
+        };
+        let (from, damage) = (whole(enemy.place[X]), enemy.strength);
+        let owed = self.owed.take().unwrap_or(0);
+        self.lose(if damage == 0 { owed } else { damage });
+        let left = whole(self.place[X]) as u16 >= from as u16;
+        let falls = how == 1 || self.speed[HEIGHT] != 0;
+        if falls {
+            self.left = left;
+        }
+        if self.energy == 0 {
+            return self.die(rules, others);
+        }
+        self.hurt = true;
+        if falls {
+            self.change(rules, State::Knocked);
+            self.speed[HEIGHT] = -5 * ONE;
+        } else {
+            self.begin(rules, State::Stunned, left);
+            self.down_steps = 10;
+        }
+        (self.held, self.bounces) = (None, 0);
+    }
+
+    fn lose(&mut self, damage: u8) {
+        self.energy = (self.energy - i16::from(damage)).clamp(0, ENERGY);
+    }
+
+    fn die(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+        self.hurt = true;
+        if self.held.take().is_some() {
+            // The program marks the player, and not the enemy, which finds it by itself.
+            self.struck |= struck::ALONE;
+        }
+        let from = self.other.and_then(|other| others[usize::from(other)].as_ref());
+        if let Some(enemy) = from {
+            self.left = whole(self.place[X]) as u16 > whole(enemy.place[X]) as u16;
+        }
+        self.bounces = 0;
+        self.change(rules, State::Die);
+        self.speed[HEIGHT] = -9 * ONE;
+    }
+
+    fn act(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
+        let contact = self.contact;
         match self.state {
             State::Stand => {
                 self.speed[HEIGHT] = 0;
@@ -390,7 +643,7 @@ impl Fighter {
                 if self.left_steps == 0 {
                     self.change(rules, State::Idle);
                 } else {
-                    self.choose(rules, pad);
+                    self.choose(rules, pad, others);
                 }
             }
             State::Idle => {
@@ -399,7 +652,7 @@ impl Fighter {
                 if self.frame == if rules.number == ADAM { 11 } else { 2 } {
                     self.change(rules, State::Stand);
                 } else {
-                    self.choose(rules, pad);
+                    self.choose(rules, pad, others);
                 }
             }
             State::Walk
@@ -410,7 +663,7 @@ impl Fighter {
                 self.speed[HEIGHT] = 0;
                 self.set_speed(rules);
                 self.advance(rules);
-                self.choose(rules, pad);
+                self.choose(rules, pad, others);
             }
             State::JumpStart => {
                 self.left_steps = self.left_steps.wrapping_sub(1);
@@ -418,9 +671,11 @@ impl Fighter {
                     self.change(rules, State::Jump);
                     self.speed[HEIGHT] = rules.jump;
                     if pad.held & button::LEFT != 0 {
-                        (self.left, self.speed[X]) = (true, -3 * ONE);
+                        self.face(true);
+                        self.speed[X] = -3 * ONE;
                     } else if pad.held & button::RIGHT != 0 {
-                        (self.left, self.speed[X]) = (false, 3 * ONE);
+                        self.face(false);
+                        self.speed[X] = 3 * ONE;
                     }
                 }
             }
@@ -450,23 +705,19 @@ impl Fighter {
                     }
                 }
             }
-            State::Hit1 | State::Hit2 | State::Hit3 => self.hit(rules, pad, contact),
+            State::Hit1 | State::Hit2 | State::Hit3 => self.hit(rules, pad, others),
             State::Hit4 => {
                 self.advance(rules);
                 if rules.number == BLAZE && self.frame >= 3 {
-                    if self.speed[HEIGHT] == 0 {
-                        self.speed[HEIGHT] = -7 * ONE;
-                        self.speed[X] = if self.left { 0x7000 } else { -0x7000 };
-                    }
-                    self.fall_attacking();
+                    self.leap_back();
                 } else if self.frame == 4 {
-                    self.choose(rules, pad);
+                    self.choose(rules, pad, others);
                 }
             }
             State::BackAttack => {
                 self.advance(rules);
                 if self.frame == 3 {
-                    self.choose(rules, pad);
+                    self.choose(rules, pad, others);
                 }
             }
             State::BackLeapStart => {
@@ -482,13 +733,88 @@ impl Fighter {
                 }
                 self.speed[HEIGHT] += GRAVITY_UP;
             }
-            State::Fall => self.speed[HEIGHT] += GRAVITY_UP,
+            State::Fall | State::Die | State::Knocked => self.speed[HEIGHT] += GRAVITY_UP,
+            State::Lie => {
+                self.down_steps = self.down_steps.wrapping_sub(1);
+                if self.down_steps == 0 {
+                    self.change(rules, State::Rise);
+                }
+            }
+            // A life is lost when these steps end, and that is not here.
+            State::Dead => {
+                self.advance(rules);
+                self.down_steps = self.down_steps.saturating_sub(1);
+            }
+            State::Stunned => {
+                self.advance(rules);
+                self.down_steps = self.down_steps.wrapping_sub(1);
+                if self.down_steps == 0 {
+                    self.hurt = false;
+                    self.change(rules, State::Stand);
+                }
+            }
+            State::Rise => {
+                self.advance(rules);
+                if self.frame == 4 {
+                    self.safe = self.safe.or(Some(48));
+                    self.change(rules, State::Risen);
+                }
+            }
+            State::Risen => {
+                self.advance(rules);
+                if self.frame == 2 {
+                    self.choose(rules, pad, others);
+                }
+            }
+            State::Hold | State::HoldBack => self.hold(rules, pad, others),
+            State::Throw | State::ThrowOver => {
+                self.advance(rules);
+                if self.frame == if self.state == State::Throw { 2 } else { 3 } {
+                    self.choose(rules, pad, others);
+                }
+            }
+            State::Suplex => {
+                self.advance(rules);
+                if self.frame == 4 {
+                    // From here the animation goes back.
+                    self.state = State::SuplexEnd;
+                    (self.frame, self.left_steps) = (3, 2);
+                }
+            }
+            State::SuplexEnd => {
+                self.left_steps = self.left_steps.wrapping_sub(1);
+                if self.left_steps == 0 {
+                    if self.frame == 1 {
+                        self.choose(rules, pad, others);
+                    } else {
+                        self.frame = self.frame.wrapping_sub(1);
+                        self.left_steps = 2;
+                    }
+                }
+            }
+            State::Knee1 | State::Knee2 => {
+                self.left_steps = self.left_steps.wrapping_sub(1);
+                if self.left_steps == 0 {
+                    self.change(rules, State::Hold);
+                }
+            }
+            State::Knee3 => {
+                self.advance(rules);
+                if rules.number == BLAZE && self.frame >= 3 {
+                    self.held = None;
+                    self.leap_back();
+                } else if rules.number != BLAZE && self.frame == 2 {
+                    self.held = None;
+                    self.choose(rules, pad, others);
+                }
+            }
+            State::Vault | State::VaultBack => self.vault(rules, around),
         }
     }
 
-    fn hit(&mut self, rules: &Rules, pad: Pad, contact: Contact) {
+    fn hit(&mut self, rules: &Rules, pad: Pad, others: &[Option<Enemy>]) {
         self.advance(rules);
-        if contact == Contact::Landed {
+        if self.contact == Contact::Landed {
             (self.landed, self.series_steps) = (true, 10);
         }
         if self.state == State::Hit1 && pad.pressed & button::B != 0 && !self.again {
@@ -502,13 +828,16 @@ impl Fighter {
         self.turn(pad);
         let last = if rules.number == ADAM && self.state == State::Hit3 { 6 } else { 3 };
         if self.frame == last {
-            self.choose(rules, pad);
+            self.choose(rules, pad, others);
         }
     }
 
     /// What the buttons say, for one who is free to do anything.
-    fn choose(&mut self, rules: &Rules, pad: Pad) {
+    fn choose(&mut self, rules: &Rules, pad: Pad, others: &[Option<Enemy>]) {
         let has = |byte: u8, bit: u8| byte & bit != 0;
+        if self.take_hold(rules, others) {
+            return;
+        }
         if has(pad.held, button::B) && has(pad.pressed, button::C)
             || has(pad.held, button::B) && has(pad.held, button::C) && has(pad.pressed, button::B)
         {
@@ -557,6 +886,159 @@ impl Fighter {
         self.begin(rules, next, left);
     }
 
+    /// Holds the enemy that is near enough, unless they are back to back. Says whether it does.
+    fn take_hold(&mut self, rules: &Rules, others: &[Option<Enemy>]) -> bool {
+        if self.contact != Contact::Touching {
+            return false;
+        }
+        self.passed = false;
+        let Some(enemy) = self.other.and_then(|other| others[usize::from(other)].as_ref()) else {
+            return false;
+        };
+        let left = self.animation & 2 != 0;
+        let (state, message) = if left != (enemy.animation & 2 != 0) {
+            (State::Hold, 1)
+        } else if left == ((whole(enemy.place[X]) as u16) < whole(self.place[X]) as u16) {
+            (State::HoldBack, 2)
+        } else {
+            self.message = 0;
+            return false;
+        };
+        (self.message, self.held) = (message, self.other);
+        self.change(rules, state);
+        self.hold_steps = 3;
+        true
+    }
+
+    /// What the buttons do while an enemy is held.
+    fn hold(&mut self, rules: &Rules, pad: Pad, others: &mut [Option<Enemy>]) {
+        self.speed[HEIGHT] = 0;
+        let enemy = self.held.and_then(|held| others[usize::from(held)].as_mut());
+        if enemy.is_some_and(|enemy| {
+            let lost = enemy.struck & struck::LET_GO != 0;
+            enemy.struck &= !struck::LET_GO;
+            lost
+        }) {
+            self.held = None;
+            return self.change(rules, State::Stand);
+        }
+        let behind = self.state == State::HoldBack;
+        if pad.pressed & button::C != 0 {
+            self.passing_back = behind;
+            return self.change(rules, if behind { State::VaultBack } else { State::Vault });
+        }
+        let (left, right) = (pad.held & button::LEFT != 0, pad.held & button::RIGHT != 0);
+        // The left wins here.
+        let away = if left { !self.left } else { right && self.left };
+        if pad.pressed & button::B != 0 {
+            if behind {
+                return self.change(rules, State::Suplex);
+            }
+            if away {
+                return if rules.number == BLAZE {
+                    self.change(rules, State::ThrowOver);
+                } else {
+                    self.begin(rules, State::Throw, !self.left);
+                };
+            }
+            let next = match self.knee {
+                State::Knee1 if self.knees => State::Knee2,
+                State::Knee2 if self.knees => State::Knee3,
+                _ => State::Knee1,
+            };
+            (self.knee, self.knees) = (next, true);
+            return self.change(rules, next);
+        }
+        if !behind {
+            // The program does it, and nothing changes.
+            self.change(rules, State::Hold);
+        }
+        if away {
+            self.hold_steps = self.hold_steps.wrapping_sub(1);
+            if self.hold_steps & 0x80 != 0 {
+                (self.message, self.held) = (0, None);
+                self.left = !self.left;
+                self.change(rules, State::Stand);
+            }
+        }
+    }
+
+    /// Over the enemy that is held.
+    fn vault(&mut self, rules: &Rules, around: &Around) {
+        const LAST: u8 = 6;
+        /// The floor of the lift is at another height around it.
+        const LIFT: u16 = 96;
+        let changed = self.advance(rules);
+        if self.frame == 3 {
+            let [x, depth, height] = self.place.map(whole);
+            let level = around.ground.at(x + if self.left { -48 } else { 48 }, depth, height).1;
+            if changed && self.is_blocked(around.obstacles) || level == LIFT || level == 0 {
+                // The program exchanges them.
+                let other =
+                    if self.state == State::Vault { State::VaultBack } else { State::Vault };
+                self.begin(rules, other, !self.left);
+                self.frame = 3;
+            }
+        }
+        if self.frame != LAST {
+            return;
+        }
+        if core::mem::replace(&mut self.passed, true) {
+            // It is let go after passing twice.
+            self.left = !self.left;
+            self.change(rules, State::Land);
+            self.message = 0;
+        } else {
+            let state = if self.state == State::Vault { State::HoldBack } else { State::Hold };
+            self.begin(rules, state, !self.left);
+        }
+    }
+
+    /// Whether there is something where they would come down.
+    fn is_blocked(&self, obstacles: &[Obstacle]) -> bool {
+        let [x, depth, _] = self.place.map(whole);
+        obstacles.iter().any(|obstacle| {
+            // As the program has it: only what is behind.
+            let behind = (x as u16) < obstacle.x as u16;
+            (if self.left { !behind } else { behind })
+                && obstacle.x - 24 <= x + 8
+                && obstacle.x + 24 >= x - 8
+                && obstacle.depth - 10 <= depth + 12
+                && obstacle.depth + 10 >= depth - 12
+        })
+    }
+
+    /// The enemy that is held says where the player is during some animations.
+    fn follow_held(&mut self, rules: &Rules, others: &[Option<Enemy>]) {
+        let Some(enemy) = self.held.and_then(|held| others[usize::from(held)].as_ref()) else {
+            return;
+        };
+        let path = match (self.animation & !3, self.passing_back) {
+            (OVER_ENEMY, back) => &rules.over[usize::from(back)],
+            _ => return,
+        };
+        let [x, up] = path.get(usize::from(self.frame)).copied().unwrap_or_default().map(i16::from);
+        let x = if self.animation & 2 != 0 { -x } else { x };
+        set_whole(&mut self.place[X], whole(enemy.place[X]) + x);
+        set_whole(&mut self.place[HEIGHT], whole(enemy.place[HEIGHT]) + up);
+        set_whole(&mut self.place[DEPTH], whole(enemy.place[DEPTH]));
+    }
+
+    /// Looks to a side, without beginning the animation again.
+    fn face(&mut self, left: bool) {
+        self.left = left;
+        self.animation = self.animation & !2 | u8::from(left) << 1;
+    }
+
+    /// Blaze leaves the floor in her last hits.
+    fn leap_back(&mut self) {
+        if self.speed[HEIGHT] == 0 {
+            self.speed[HEIGHT] = -7 * ONE;
+            self.speed[X] = if self.left { 0x7000 } else { -0x7000 };
+        }
+        self.fall_attacking();
+    }
+
     /// Begins a state on the same side.
     fn change(&mut self, rules: &Rules, state: State) {
         self.begin(rules, state, self.left);
@@ -567,15 +1049,17 @@ impl Fighter {
             return;
         }
         (self.state, self.left) = (state, left);
-        self.list = rules.action(state, left).map_or(0, |action| action.duration);
+        self.animation = rules.places[usize::from(state as u8) + usize::from(left)];
+        self.list = rules.action(self.animation).map_or(0, |action| action.duration);
         self.frame = 0;
         self.left_steps = rules.duration(self.list, 0);
         self.set_speed(rules);
         // What the state before leaves for this one.
-        let walks = state.is_walking();
-        self.walked &= walks;
-        self.again &= matches!(state, State::Hit1 | State::Hit2 | State::Hit3);
-        if core::mem::take(&mut self.keep) && walks {
+        let keeps = rules.keeps[state as usize / 2];
+        self.walked &= keeps & keeps::WALKED != 0;
+        self.again &= keeps & keeps::AGAIN != 0;
+        self.knees &= keeps & keeps::KNEES != 0;
+        if core::mem::take(&mut self.keep) && keeps & keeps::FRAME != 0 {
             (self.frame, self.left_steps) = self.kept;
         }
     }
@@ -589,22 +1073,24 @@ impl Fighter {
         self.speed[DEPTH] = depth;
     }
 
-    /// Goes on with the animation.
-    fn advance(&mut self, rules: &Rules) {
+    /// Goes on with the animation. Says whether the frame has changed.
+    fn advance(&mut self, rules: &Rules) -> bool {
         self.left_steps = self.left_steps.wrapping_sub(1);
         if self.left_steps == 0 {
-            let count = rules.action(self.state, self.left).map_or(0, |action| action.boxes.len());
+            let count = rules.action(self.animation).map_or(0, |action| action.boxes.len());
             self.frame += 1;
             if usize::from(self.frame) >= count {
                 self.frame = 0;
             }
             self.left_steps = rules.duration(self.list, self.frame);
+            return true;
         }
+        false
     }
 
     fn turn(&mut self, pad: Pad) {
         if pad.held & (button::LEFT | button::RIGHT) != 0 {
-            self.left = pad.held & button::LEFT != 0;
+            self.face(pad.held & button::LEFT != 0);
         }
     }
 
@@ -612,9 +1098,11 @@ impl Fighter {
     fn steer(&mut self, pad: Pad) {
         const MOST: i32 = 0x3_8000;
         if pad.held & button::RIGHT != 0 {
-            (self.left, self.speed[X]) = (false, self.speed[X] + 0x6000);
+            self.face(false);
+            self.speed[X] += 0x6000;
         } else if pad.held & button::LEFT != 0 {
-            (self.left, self.speed[X]) = (true, self.speed[X] - 0x6000);
+            self.face(true);
+            self.speed[X] -= 0x6000;
         } else {
             return;
         }
@@ -626,7 +1114,7 @@ impl Fighter {
     }
 
     fn boxes(&self, rules: &Rules) -> [Option<Volume>; 2] {
-        let action = rules.action(self.state, self.left);
+        let action = rules.action(self.animation);
         action
             .and_then(|action| action.boxes.get(usize::from(self.frame)))
             .copied()
@@ -640,17 +1128,14 @@ impl Fighter {
                 // The program does not look at the others then.
                 return;
             }
-            let [x, width, depth, length] = obstacle.sides();
-            let [start, front] = [obstacle.x + x, obstacle.depth + depth];
-            let [here, there] = [X, DEPTH].map(|i| whole(self.place[i]));
-            if !(start < here && here < start + width && front < there && there < front + length) {
+            let Some(sides) = obstacle.stops([X, DEPTH].map(|i| whole(self.place[i]))) else {
                 continue;
-            }
+            };
             self.place[X] = self.place[X].wrapping_sub(self.speed[X]);
             self.place[DEPTH] = self.place[DEPTH].wrapping_sub(self.speed[DEPTH]);
             if self.speed[DEPTH] == 0 {
-                let side = if obstacle.x >= whole(self.place[X]) { start } else { start + width };
-                set_whole(&mut self.place[X], side);
+                let side = usize::from(obstacle.x < whole(self.place[X]));
+                set_whole(&mut self.place[X], sides[side]);
             }
             (self.speed[X], self.speed[DEPTH]) = (0, 0);
             return;
@@ -683,25 +1168,52 @@ impl Fighter {
         (self.speed[X], self.speed[DEPTH]) = (0, 0);
     }
 
-    fn meet_floor(&mut self, rules: &Rules, ground: &Ground) {
+    fn try_to_land(&mut self, pad: Pad) {
+        if self.can_land && pad.pressed & button::C != 0 && pad.held & button::UP != 0 {
+            (self.can_land, self.on_feet) = (false, true);
+        }
+    }
+
+    /// Says whether they have bounced.
+    fn meet_floor(
+        &mut self,
+        rules: &Rules,
+        pad: Pad,
+        ground: &Ground,
+        others: &mut [Option<Enemy>],
+    ) -> bool {
         const TALL: i16 = 64;
         let [x, depth, height] = self.place.map(whole);
         if self.speed[HEIGHT] < 0 {
             if ground.at(x, depth, height - TALL).0 != Floor::Air {
                 self.place[HEIGHT] -= self.speed[HEIGHT];
                 self.speed[HEIGHT] = 0;
+            } else {
+                self.try_to_land(pad);
             }
-            return;
+            return false;
         }
         let (floor, level) = ground.at(x, depth, height);
         match floor {
             Floor::Air => {
-                if self.state != State::Fall && self.speed[HEIGHT] == 0 {
+                self.try_to_land(pad);
+                let falls = !matches!(
+                    self.state,
+                    State::Fall | State::Die | State::Vault | State::VaultBack
+                );
+                if falls && self.speed[HEIGHT] == 0 {
+                    if let Some(enemy) =
+                        self.held.and_then(|held| others[usize::from(held)].as_mut())
+                    {
+                        self.message = 0;
+                        self.struck |= struck::LET_GO;
+                        enemy.struck |= struck::ALONE;
+                    }
                     self.speed[X] = 0;
                     self.speed[HEIGHT] = 0x1_8000;
                     self.change(rules, State::Fall);
                 }
-                return;
+                return false;
             }
             Floor::Still => {}
             Floor::ToRight => self.place[X] += ONE,
@@ -713,14 +1225,45 @@ impl Fighter {
         } else {
             self.place[HEIGHT] = i32::from(level) << 16;
         }
-        if self.speed[HEIGHT] != 0 {
-            self.speed[HEIGHT] = 0;
-            self.change(rules, State::Land);
+        if self.speed[HEIGHT] == 0 {
+            return false;
         }
+        let dies = self.state == State::Die;
+        if !dies {
+            self.hurt &= self.state != State::Knocked;
+            if self.state != State::Knocked || core::mem::take(&mut self.on_feet) {
+                (self.owed, self.speed[HEIGHT]) = (None, 0);
+                self.change(rules, State::Land);
+                return false;
+            }
+        }
+        let end = if dies { (State::Dead, 38) } else { (State::Lie, 10) };
+        self.bounces += 1;
+        if self.bounces == 1
+            && !dies
+            && let Some(damage) = self.owed.take()
+        {
+            self.lose(damage);
+            if self.energy == 0 {
+                self.die(rules, others);
+                return false;
+            }
+        }
+        if self.bounces < 2 {
+            const BOUNCING: u8 = 0x54;
+            self.animation = BOUNCING | u8::from(self.left) << 1;
+            self.frame = 0;
+            self.speed[HEIGHT] = -self.speed[HEIGHT] >> 1;
+            return true;
+        }
+        self.speed[HEIGHT] = 0;
+        self.down_steps = end.1;
+        self.change(rules, end.0);
+        false
     }
 
     /// The program does this after moving the camera.
-    fn stay_inside(&mut self, around: &Around) {
+    fn stay_inside(&mut self, around: &Around, at_edges: bool) {
         const EDGE: i16 = 32;
         const ROOM: i16 = 256;
         let floor = |x: i16| {
@@ -738,9 +1281,9 @@ impl Fighter {
                 set_whole(&mut self.place[X], x.wrapping_add(far));
             }
         }
-        let start = around.camera + EDGE;
+        let start = around.camera[0] + EDGE;
         let x = whole(self.place[X]);
-        if !(start..=start + ROOM).contains(&x) {
+        if at_edges && !(start..=start + ROOM).contains(&x) {
             set_whole(&mut self.place[X], x.clamp(start, start + ROOM));
         }
         let end = if around.ground.round == 6 { 160 } else { 112 };
@@ -752,7 +1295,7 @@ impl Fighter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::boxes::Range;
     use alloc::vec;
@@ -760,28 +1303,38 @@ mod tests {
     const NOTHING: Pad = Pad { held: 0, pressed: 0 };
 
     /// Every animation has 6 frames of 2 steps.
-    fn rules(number: u8) -> Rules {
+    pub(crate) fn rules(number: u8) -> Rules {
         let range = |start, length| Range { start, length };
         let body = Volume { x: range(-4, 8), depth: range(-8, 16), height: range(-50, 50) };
-        let action = Action { place: 0, duration: 0, boxes: vec![[None, Some(body)]; 6] };
-        let mut speeds = vec![[0, 0]; usize::from(STATES) / 2];
+        let action =
+            Action { duration: 0, boxes: vec![[None, Some(body)]; 6], damage: [0; FRAMES] };
+        let codes = usize::from(STATES);
+        let mut speeds = vec![[0, 0]; codes / 2];
         speeds[State::Walk as usize / 2] = [3 * ONE, 0];
         speeds[State::WalkUpAcross as usize / 2] = [2 * ONE, -2 * ONE];
         Rules {
             number,
-            actions: vec![Some(action); usize::from(STATES)],
+            actions: vec![Some(action); usize::from(PLACES) / 2],
+            // As many places as they need to tell the side.
+            places: (0..STATES).map(|state| state % 2 * 2).collect(),
+            keeps: vec![0xFF; codes / 2],
+            messages: vec![0; codes / 2],
+            ends: vec![0x11; codes / 2],
+            edges: vec![0; codes / 2],
+            over: [[[0; 2]; FRAMES]; 2],
             speeds,
             jump: -8 * ONE,
             durations: vec![[2; FRAMES]; 36],
         }
     }
 
-    fn fighter() -> Fighter {
+    pub(crate) fn fighter() -> Fighter {
         Fighter {
             state: State::Stand,
             left: false,
             place: [100 * ONE, 60 * ONE, 160 * ONE],
             speed: [0; 3],
+            animation: 0,
             frame: 0,
             list: 0,
             left_steps: 90,
@@ -797,18 +1350,39 @@ mod tests {
             safe: None,
             attack: None,
             body: None,
+            energy: ENERGY,
+            contact: Contact::None,
+            other: None,
+            message: 0,
+            held: None,
+            hold_steps: 0,
+            knee: State::Knee1,
+            knees: false,
+            passed: false,
+            passing_back: false,
+            hurt: false,
+            bounces: 0,
+            owed: None,
+            can_land: false,
+            on_feet: false,
+            down_steps: 0,
+            damage: 0,
+            knocks: false,
+            struck: 0,
         }
     }
 
-    /// Plays some steps on a flat floor.
+    /// The first picture of a round, with nothing in it.
+    pub(crate) fn around(ground: &Ground) -> Around<'_> {
+        Around { ground, obstacles: &[], camera: [0; 2], steps: 0, easy: false }
+    }
+
+    /// Plays some steps on a flat floor. The contact is what they have found in the step before each one.
     fn play(fighter: &mut Fighter, number: u8, pads: &[Pad], contact: Contact) {
         let (rules, ground) = (rules(number), Ground::flat(Floor::Still, 160));
         for pad in pads {
-            fighter.step(
-                &rules,
-                *pad,
-                &Around { ground: &ground, obstacles: &[], camera: 0, contact },
-            );
+            fighter.contact = contact;
+            fighter.step(&rules, *pad, &around(&ground), &mut []);
         }
     }
 
@@ -884,11 +1458,10 @@ mod tests {
     fn obstacles_stop_the_player() {
         let (rules, ground) = (rules(0), Ground::flat(Floor::Still, 160));
         let obstacles = [Obstacle { kind: 0x11, x: 140, depth: 60, moving: false }];
-        let around =
-            Around { ground: &ground, obstacles: &obstacles, camera: 0, contact: Contact::None };
+        let around = Around { obstacles: &obstacles, ..around(&ground) };
         let mut axel = fighter();
         for _ in 0..20 {
-            axel.step(&rules, Pad { held: button::RIGHT, pressed: 0 }, &around);
+            axel.step(&rules, Pad { held: button::RIGHT, pressed: 0 }, &around, &mut []);
         }
         assert_eq!(axel.place[0], 112 * ONE);
     }
@@ -896,12 +1469,12 @@ mod tests {
     #[test]
     fn falls_where_there_is_no_floor() {
         let (rules, ground) = (rules(0), Ground::flat(Floor::Air, 4096));
-        let around = Around { ground: &ground, obstacles: &[], camera: 0, contact: Contact::None };
+        let around = around(&ground);
         let mut axel = fighter();
-        axel.step(&rules, NOTHING, &around);
+        axel.step(&rules, NOTHING, &around, &mut []);
         assert_eq!((axel.state, axel.speed[2]), (State::Fall, 0x1_8000));
         let steps = (1..100).find(|_| {
-            axel.step(&rules, NOTHING, &around);
+            axel.step(&rules, NOTHING, &around, &mut []);
             axel.has_fallen()
         });
         assert_eq!(axel.speed[2], FASTEST_FALL);
@@ -911,6 +1484,7 @@ mod tests {
     #[test]
     fn knows_the_values_of_the_program() {
         assert_eq!(State::from_code(0x07), Some((State::Walk, true)));
-        assert_eq!(State::from_code(0x60), None);
+        assert_eq!(State::from_code(0x81), Some((State::VaultBack, true)));
+        assert_eq!(State::from_code(0x78), None);
     }
 }

@@ -1,0 +1,1620 @@
+//! What an enemy does in each step of the first game.
+//!
+//! So far those of kind `$22`, the first ones of the game, without weapons. In the program an enemy is an object of 128
+//! bytes, updated at `$00DD78`. It chooses with random numbers and with the count of steps.
+
+use crate::{
+    DataError,
+    boxes::{BoxNumber, Owner, Volume},
+    ground::Floor,
+    player::{Around, Contact, Fighter, ONE, Placed, Slot, set_whole, whole},
+    rom::Rom,
+    sprite::Animation,
+};
+use alloc::vec::Vec;
+
+/// The kind of enemy that is here.
+pub const KIND: u8 = 0x22;
+/// The tables with the animations of each kind, from the kind `$20` on.
+const ANIMATIONS: u32 = 0x2_7032;
+const FIRST_KIND: u8 = 0x20;
+/// Animations of this kind, with both sides.
+const PLACES: u16 = 20;
+/// How much each direction advances across and along, in 1/65536.
+const DIRECTIONS: u32 = 0x2_705E;
+/// The first is for the state that the enemy decides, by behavior.
+const DECISIONS: u32 = 0xDDDA;
+/// Steps that they walk along, and how: speed and steps of each frame.
+const WANDER_STEPS: u32 = 0x1_033A;
+const WANDER: u32 = 0xDD68;
+/// Places around the player, how to go there, for how long, and what to do then.
+const CIRCLE_GOALS: u32 = 0x1_031A;
+const CIRCLE_PACES: u32 = 0x1_0342;
+const CIRCLE_NEXT: u32 = 0x1_0352;
+/// Steps that they look at the player.
+const WATCH_STEPS: u32 = 0xE322;
+/// Where an enemy that is thrown goes, by player and frame: `$99` ends each list.
+const THROWN_OVER: u32 = 0xA3E8;
+const THROWN_BACK: u32 = 0xA416;
+const PATH: usize = 12;
+const PATH_END: u8 = 0x99;
+
+/// Bits of [`Enemy::struck`], and of the same thing of a player.
+pub mod struck {
+    /// By something that knocks down.
+    pub const DOWN: u8 = 1;
+    /// Whoever holds this one has to let go.
+    pub const LET_GO: u8 = 2;
+    /// Whoever held this one is not there.
+    pub const ALONE: u8 = 4;
+}
+
+/// Who touched somebody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    /// The player.
+    Player,
+    /// Another object.
+    Other(Slot),
+}
+
+/// What an enemy is doing. The value is that of the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Doing {
+    /// Choosing what to do.
+    Decide = 1,
+    /// Hit.
+    Hurt = 2,
+    /// Thrown, or knocked down.
+    Down = 3,
+    /// Held by the player.
+    Held = 5,
+    /// Without energy.
+    Die = 6,
+    /// Walking up and down, and to a side.
+    Wander = 7,
+    /// Waiting to be at the depth of the player.
+    Wait = 8,
+    /// Going to the player.
+    Approach = 9,
+    /// Hitting.
+    Hit = 0xA,
+    /// Going to some place around the player.
+    Circle = 0xB,
+    /// Looking at the player.
+    Watch = 0xC,
+    /// Going near the player, to circle or watch.
+    Stalk = 0xE,
+    /// Waiting at the other side of the picture.
+    KeepAway = 0xF,
+    /// Running to the player.
+    Charge = 0x10,
+    /// Hitting three times.
+    Flurry = 0x11,
+    /// Waiting until the player is near.
+    Ambush = 0x12,
+    /// Something that is not here. Others touch it, but it does not act.
+    Foreign = 0xFF,
+}
+
+impl Doing {
+    const ALL: [Self; 16] = [
+        Self::Decide,
+        Self::Hurt,
+        Self::Down,
+        Self::Held,
+        Self::Die,
+        Self::Wander,
+        Self::Wait,
+        Self::Approach,
+        Self::Hit,
+        Self::Circle,
+        Self::Watch,
+        Self::Stalk,
+        Self::KeepAway,
+        Self::Charge,
+        Self::Flurry,
+        Self::Ambush,
+    ];
+
+    /// What has a value of the program.
+    pub fn from_code(code: u8) -> Self {
+        Self::ALL.into_iter().find(|doing| *doing as u8 == code).unwrap_or(Self::Foreign)
+    }
+}
+
+/// An animation: steps of each frame, and for each frame its boxes, unless it has no pictures.
+type Action = (u8, Vec<Option<[u8; 2]>>);
+
+/// What the ROM says about the enemies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rules {
+    actions: Vec<Option<Action>>,
+    boxes: Vec<Option<Volume>>,
+    directions: Vec<[u16; 2]>,
+    decisions: [u8; 6],
+    wander_steps: [u8; 8],
+    /// Speed in 1/256 of a pixel, and steps of each frame.
+    wander: [(u16, [u8; 2]); 4],
+    circle_goals: [[i8; 2]; 16],
+    circle_paces: [(u16, [u8; 2]); 4],
+    circle_next: [u8; 8],
+    watch_steps: [u8; 4],
+    thrown_over: [[[u8; 3]; PATH]; 3],
+    thrown_back: [[[u8; 3]; PATH]; 3],
+}
+
+impl Rules {
+    /// Reads those of the kind [`KIND`].
+    pub fn read(rom: &Rom) -> Result<Self, DataError> {
+        let byte = |address| rom.u8(address).ok_or(DataError { address });
+        let word = |address| rom.u16(address).ok_or(DataError { address });
+        let entry = ANIMATIONS + 4 * u32::from(KIND - FIRST_KIND);
+        let table = rom.u32(entry).ok_or(DataError { address: entry })?;
+        let action = |place: u16| {
+            if word(table + 2 * u32::from(place))? == 0 {
+                return Ok(None);
+            }
+            let animation = Animation::read(rom, table, 2 * place, false)?;
+            let boxes = animation.frames.iter();
+            let boxes = boxes.map(|f| (!f.pieces.is_empty()).then_some([f.attack.0, f.body.0]));
+            Ok(Some((animation.duration, boxes.collect())))
+        };
+        let paces = |address| {
+            let mut all = [(0, [0; 2]); 4];
+            for (at, pace) in (address..).step_by(4).zip(&mut all) {
+                *pace = (word(at)?, word(at + 2)?.to_be_bytes());
+            }
+            Ok(all)
+        };
+        let path = |address: u32| {
+            let mut all = [[[PATH_END; 3]; PATH]; 3];
+            for (player, path) in (0..).zip(&mut all) {
+                let start = address + u32::from(byte(address + player)?);
+                for (at, moved) in (start..).step_by(3).zip(path) {
+                    *moved = rom.array(at).ok_or(DataError { address: at })?;
+                }
+            }
+            Ok(all)
+        };
+        let mut boxes = Vec::new();
+        // The table ends before the number 255.
+        while let Ok(volume) = BoxNumber(boxes.len() as u8).read(rom, Owner::Other) {
+            boxes.push(volume);
+            if boxes.len() > usize::from(u8::MAX) {
+                break;
+            }
+        }
+        let array = |address| rom.array(address).ok_or(DataError { address });
+        let [decisions, next] = [DECISIONS, CIRCLE_NEXT].map(|address| {
+            // The states are the high bytes of words.
+            rom.array::<16>(address)
+                .ok_or(DataError { address })
+                .map(|all| core::array::from_fn(|i| all[2 * i]))
+        });
+        let decisions: [u8; 8] = decisions?;
+        Ok(Self {
+            actions: (0..PLACES).map(action).collect::<Result<_, _>>()?,
+            boxes,
+            directions: (0..64)
+                .map(|i| Ok([word(DIRECTIONS + 4 * i)?, word(DIRECTIONS + 4 * i + 2)?]))
+                .collect::<Result<_, _>>()?,
+            decisions: core::array::from_fn(|i| decisions[i]),
+            wander_steps: rom.array(WANDER_STEPS).ok_or(DataError { address: WANDER_STEPS })?,
+            wander: paces(WANDER)?,
+            circle_goals: {
+                let all: [u8; 32] =
+                    rom.array(CIRCLE_GOALS).ok_or(DataError { address: CIRCLE_GOALS })?;
+                core::array::from_fn(|i| [all[2 * i] as i8, all[2 * i + 1] as i8])
+            },
+            circle_paces: paces(CIRCLE_PACES)?,
+            circle_next: next?,
+            watch_steps: array(WATCH_STEPS)?,
+            thrown_over: path(THROWN_OVER)?,
+            thrown_back: path(THROWN_BACK)?,
+        })
+    }
+
+    fn volume(&self, number: u8) -> Option<&Volume> {
+        self.boxes.get(usize::from(number))?.as_ref()
+    }
+}
+
+/// An enemy, or something that can be touched like one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enemy {
+    /// The kind of object.
+    pub kind: u8,
+    /// What it is doing.
+    pub doing: Doing,
+    /// Things that it has done since it began to do that. The meaning of each bit depends on it.
+    pub done: u8,
+    /// Whether it is drawn.
+    pub visible: bool,
+    /// Whether its frames advance by themselves.
+    pub animated: bool,
+    /// Place of the animation in the table of the kind. Bit 1 is the side.
+    pub animation: u8,
+    /// Frame of the animation.
+    pub frame: u8,
+    /// Steps that the frames last.
+    pub steps: u8,
+    /// Steps that are left for the frame.
+    pub left_steps: u8,
+    /// Numbers of the boxes where it hits, and where it can be hit.
+    pub boxes: [u8; 2],
+    /// As those of [`Fighter::place`].
+    pub place: [i32; 3],
+    /// How much each of them changes in a step.
+    pub speed: [i32; 3],
+    /// Where it was drawn, across and down, plus 128.
+    pub screen: [u16; 2],
+    /// Below 0 it dies.
+    pub energy: i16,
+    /// How much it hurts.
+    pub strength: u8,
+    /// Bits of [`struck`].
+    pub struck: u8,
+    /// Who touched it.
+    pub toucher: Option<Who>,
+    /// How it chooses what to do.
+    pub behavior: u8,
+    /// Where it goes, along and across the street.
+    pub goal: [i16; 2],
+    /// How fast, in 1/256 of a pixel.
+    pub pace: u16,
+    /// Where it stops from the player, along and across.
+    pub distance: [i16; 2],
+    /// Which part of being hit or thrown.
+    pub part: u8,
+    /// Which way of being held.
+    pub grip: u8,
+    /// Steps that are left.
+    pub timer: u8,
+    /// Another count of steps, or whether something ended.
+    pub second_timer: u8,
+    /// It blinks this number of times when it dies, and the steps of each.
+    pub blinks: (u8, u8),
+    /// Step in which it began to wander, and how many times it did it one after the other.
+    pub wandered: (u16, u8),
+}
+
+/// What an enemy finds when it acts.
+pub(crate) struct Scene<'a> {
+    pub around: &'a Around<'a>,
+    pub player: &'a mut Fighter,
+    /// The number of the player.
+    pub number: u8,
+    /// All the objects but the one that acts.
+    pub others: &'a mut [Option<Enemy>],
+    pub index: Slot,
+    pub thrown: &'a mut [Option<Slot>; 5],
+    pub random: &'a mut u32,
+}
+
+const X: usize = 0;
+const DEPTH: usize = 1;
+const HEIGHT: usize = 2;
+/// Places of animations.
+const STAND: u8 = 0;
+const FALLING: u8 = 4;
+const THROWN: u8 = 6;
+const HURT: u8 = 8;
+const HELD: u8 = 0x10;
+const HITTING: u8 = 0x14;
+/// Boxes of the attack: from how far they try it, and from how far they go on.
+const NEAR: u8 = 0x12;
+const REACH: u8 = 0x3E;
+/// Rounds with something special, from 0 on.
+const BRIDGE: u16 = 3;
+const SHIP: u16 = 5;
+const LIFT: u16 = 6;
+const LAST: u16 = 7;
+/// Under this height there is only a fall.
+const BOTTOM: i16 = 252;
+
+/// The next random number. The program does it at `$0104D8`.
+pub fn random(state: &mut u32) -> u16 {
+    let old = if *state == 0 { 0x2A6D_365A } else { *state };
+    let mixed = old.wrapping_mul(41);
+    let sum = (mixed as u16).wrapping_add((mixed >> 16) as u16);
+    *state = u32::from(sum) << 16 | mixed & 0xFFFF;
+    // The program leaves the sum in both places.
+    sum
+}
+
+/// Changes only the pixels of a speed, as the program does.
+fn negate_whole(value: &mut i32) {
+    let pixels = whole(*value).wrapping_neg();
+    set_whole(value, pixels);
+}
+
+impl Enemy {
+    /// Sets a bit of what it has done. Says whether it was not set.
+    fn first(&mut self, bit: u8) -> bool {
+        let before = self.done;
+        self.done |= 1 << bit;
+        before == 0 || before & 1 << bit == 0
+    }
+
+    /// Whether what struck it knocks down. It is asked once.
+    fn falls(&mut self) -> bool {
+        let falls = self.struck & struck::DOWN != 0;
+        self.struck &= !struck::DOWN;
+        falls
+    }
+
+    fn has_done(&self, bit: u8) -> bool {
+        self.done & 1 << bit != 0
+    }
+
+    fn go(&mut self, doing: Doing) {
+        (self.doing, self.done) = (doing, 0);
+    }
+
+    /// Whether it looks to the left.
+    pub fn left(&self) -> bool {
+        self.animation & 2 != 0
+    }
+
+    fn begin(&mut self, rules: &Rules, animation: u8, left: bool) {
+        self.animation = animation & !2 | u8::from(left) << 1;
+        self.frame = 0;
+        if let Some(Some((steps, boxes))) = rules.actions.get(usize::from(self.animation / 2)) {
+            (self.steps, self.left_steps) = (*steps, *steps);
+            if let Some(Some(boxes)) = boxes.first() {
+                self.boxes = *boxes;
+            }
+        }
+    }
+
+    /// Begins an animation looking at the player.
+    fn begin_to_player(&mut self, rules: &Rules, animation: u8, player: &Fighter) {
+        self.begin(rules, animation, whole(player.place[X]) <= whole(self.place[X]));
+    }
+
+    /// Begins an animation looking at who touched it, or at who had thrown that one.
+    fn begin_to_toucher(&mut self, rules: &Rules, animation: u8, scene: &Scene) {
+        let x = |who| match who {
+            Some(Who::Player) => whole(scene.player.place[X]),
+            Some(Who::Other(slot)) => scene.others[usize::from(slot)]
+                .as_ref()
+                .map_or(whole(self.place[X]), |other| whole(other.place[X])),
+            None => 0,
+        };
+        let who = match self.toucher {
+            Some(Who::Other(slot)) => match &scene.others[usize::from(slot)] {
+                Some(other) => other.toucher,
+                None => None,
+            },
+            who => who,
+        };
+        let left = x(who) <= whole(self.place[X]);
+        self.begin(rules, animation, left);
+    }
+
+    fn set_steps(&mut self, steps: u8, left: u8) {
+        (self.steps, self.left_steps) = (steps, left);
+    }
+
+    /// What the enemy does in a step. Says whether it is still there.
+    pub(crate) fn act(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        match self.doing {
+            Doing::Decide => {
+                let next =
+                    rules.decisions.get(usize::from(self.behavior & 0xF)).copied().unwrap_or(0xFF);
+                self.go(Doing::from_code(next));
+            }
+            Doing::Hurt => self.hurt(rules, scene),
+            Doing::Down => self.down(rules, scene),
+            Doing::Held => self.held(rules, scene),
+            Doing::Die => return self.die(scene),
+            Doing::Wander => self.wander(rules, scene),
+            Doing::Wait => self.wait(rules, scene),
+            Doing::Approach => self.approach(rules, scene),
+            Doing::Hit => self.strike(rules, scene),
+            Doing::Circle => self.circle(rules, scene),
+            Doing::Watch => self.watch(rules, scene),
+            Doing::Stalk => self.stalk(rules, scene),
+            Doing::KeepAway => self.keep_away(rules, scene),
+            Doing::Charge => self.charge(rules, scene),
+            Doing::Flurry => self.flurry(rules, scene),
+            Doing::Ambush => {
+                if self.first(0) {
+                    self.animated = false;
+                    self.begin_to_player(rules, FALLING, scene.player);
+                    (self.frame, self.timer) = (3, 128);
+                }
+                self.timer = self.timer.wrapping_sub(1);
+                let far = self.distance_along(scene.player);
+                if self.timer == 0 || far < 80 {
+                    self.go(Doing::Decide);
+                    self.behavior = 0;
+                }
+            }
+            Doing::Foreign => {}
+        }
+        true
+    }
+
+    /// Going to the player, and hitting if near enough.
+    fn approach(&mut self, rules: &Rules, scene: &mut Scene) {
+        const SLOW: u8 = 0x20;
+        if self.first(0) {
+            self.begin_to_player(rules, STAND, scene.player);
+            self.animated = true;
+            self.set_steps(3, 1);
+            self.timer = 48;
+            self.pace = if self.behavior & SLOW != 0 { 0x300 } else { 0x480 };
+        }
+        if self.is_touched(rules, scene).is_none() {
+            return;
+        }
+        self.timer = self.timer.wrapping_sub(1);
+        if self.timer == 0 {
+            return self.go(Doing::Decide);
+        }
+        self.goal[1] = whole(scene.player.place[DEPTH]);
+        self.stop_beside(scene.player, 32);
+        if self.head_for_goal(rules, scene.around) {
+            return self.go(Doing::Wander);
+        }
+        self.walk(scene);
+        self.hit_if_near(rules, scene.player);
+    }
+
+    fn strike(&mut self, rules: &Rules, scene: &mut Scene) {
+        const FAST: u8 = 2;
+        const LAST_HIT: u8 = 7;
+        const END: u8 = 9;
+        if self.first(0) {
+            if self.is_far() {
+                return;
+            }
+            self.animated = true;
+            self.begin_to_player(rules, HITTING, scene.player);
+            if self.has_done(FAST) {
+                self.set_steps(4, 4);
+            }
+        }
+        match self.is_touched(rules, scene) {
+            None => return,
+            Some(true) if self.frame >= LAST_HIT => {
+                // This one knocks down.
+                scene.player.message = 1;
+                return;
+            }
+            Some(false) if !self.has_done(1) && self.frame == LAST_HIT - 1 => {
+                self.done |= 1 << 1;
+                if !self.reaches(rules, REACH + u8::from(self.left()), scene.player) {
+                    return self.go(Doing::Decide);
+                }
+            }
+            _ => {}
+        }
+        if self.frame == END {
+            self.go(Doing::Decide);
+        }
+    }
+
+    fn circle(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            self.animated = true;
+            self.begin_to_player(rules, STAND, scene.player);
+            self.frame = 1;
+            let chosen = usize::from(random(scene.random) & 15);
+            self.timer = rules.wander_steps[usize::from(scene.around.steps as u8 & 7)];
+            self.go_beside(scene.player);
+            let [x, depth] = rules.circle_goals[chosen].map(i16::from);
+            self.goal = [self.goal[0].wrapping_add(x), self.goal[1].wrapping_add(depth)];
+            let (pace, [steps, left]) =
+                rules.circle_paces[usize::from(whole(self.place[X]) as u8 & 3)];
+            self.pace = pace;
+            self.set_steps(steps, left);
+            self.head_for_goal(rules, scene.around);
+        }
+        if self.is_touched(rules, scene).is_none() || self.hit_if_near(rules, scene.player) {
+            return;
+        }
+        if self.frame != 1 {
+            self.done |= 1 << 3;
+        } else if self.has_done(3) {
+            let next = rules.circle_next[usize::from(scene.around.steps as u8 & 7)];
+            return self.go(Doing::from_code(next));
+        }
+        self.walk(scene);
+    }
+
+    fn watch(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            self.begin_to_player(rules, STAND, scene.player);
+            (self.frame, self.animated) = (1, false);
+            self.timer = rules.watch_steps[usize::from(scene.around.steps as u8 & 3)];
+        }
+        if self.is_touched(rules, scene).is_none() || self.react_if_near(rules, scene.player) {
+            return;
+        }
+        self.timer = self.timer.wrapping_sub(1);
+        if self.timer == 0 {
+            self.go(Doing::Circle);
+        }
+    }
+
+    fn wait(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            if self.is_far() {
+                return;
+            }
+            self.begin_to_player(rules, STAND, scene.player);
+            (self.frame, self.timer, self.animated) = (1, 16, false);
+        }
+        if self.is_touched(rules, scene).is_none()
+            || self.react_if_near(rules, scene.player)
+            || !self.is_on_floor(scene)
+        {
+            return;
+        }
+        self.timer = self.timer.wrapping_sub(1);
+        if self.timer == 0 {
+            let far =
+                i32::from(whole(scene.player.place[DEPTH])) - i32::from(whole(self.place[DEPTH]));
+            self.go(if (-31..=32).contains(&far) { Doing::Approach } else { Doing::Decide });
+        }
+    }
+
+    fn stalk(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            (self.timer, self.pace, self.animated) = (80, 0x280, true);
+            self.begin_to_player(rules, STAND, scene.player);
+            (self.frame, self.left_steps) = (1, 1);
+        }
+        if self.is_touched(rules, scene).is_none() {
+            return;
+        }
+        self.timer = self.timer.wrapping_sub(1);
+        if self.timer == 0 {
+            return self.go(Doing::Watch);
+        }
+        self.go_beside(scene.player);
+        if self.head_for_goal(rules, scene.around) {
+            self.go(Doing::Circle);
+        } else {
+            self.walk(scene);
+        }
+    }
+
+    fn keep_away(&mut self, rules: &Rules, scene: &mut Scene) {
+        use crate::player::State;
+        const FAST: u8 = 2;
+        if self.first(0) {
+            self.animated = true;
+            self.begin_to_player(rules, STAND, scene.player);
+            (self.pace, self.timer) = (0x400, 96);
+        }
+        if self.is_touched(rules, scene).is_none() {
+            return;
+        }
+        let [player, x] = [scene.player.place[X], self.place[X]].map(whole);
+        self.goal = [scene.around.camera[0] + if player < x { 304 } else { 16 }, 16];
+        self.look_at(scene.player);
+        if !self.head_for_goal(rules, scene.around) {
+            self.animated = true;
+            return self.walk(scene);
+        }
+        (self.frame, self.left_steps) = (1, 1);
+        if self.distance_along(scene.player) < 88 {
+            return self.go(Doing::Wander);
+        }
+        // The program also looks at a state of the players that is not here.
+        if matches!(scene.player.state, State::Knocked | State::Idle) {
+            return self.go(Doing::Charge);
+        }
+        self.animated = false;
+        self.timer = self.timer.wrapping_sub(1);
+        if self.timer == 0 {
+            self.go(Doing::Hit);
+            self.done |= 1 << FAST;
+        }
+    }
+
+    fn charge(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            self.animated = true;
+            self.begin_to_player(rules, STAND, scene.player);
+            self.set_steps(3, 1);
+            (self.distance, self.pace) = ([32, 0], 0x500);
+        }
+        if self.is_touched(rules, scene).is_none() {
+            return;
+        }
+        self.go_beside(scene.player);
+        if self.head_for_goal(rules, scene.around) {
+            self.go(Doing::Flurry);
+        } else {
+            self.walk(scene);
+        }
+    }
+
+    fn flurry(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            if self.is_far() {
+                return;
+            }
+            self.begin_to_player(rules, HITTING, scene.player);
+            self.set_steps(3, 3);
+            self.timer = 3;
+        }
+        match self.is_touched(rules, scene) {
+            None => {}
+            Some(true) => self.go(Doing::Decide),
+            Some(false) if self.frame == 6 => {
+                self.frame = 0;
+                self.timer = self.timer.wrapping_sub(1);
+                if self.timer == 0 {
+                    self.go(Doing::Decide);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Up or down to an edge of the street, and then along it.
+    fn wander(&mut self, rules: &Rules, scene: &mut Scene) {
+        const FROM_RIGHT: u8 = 2;
+        if self.first(0) {
+            self.begin_to_player(rules, STAND, scene.player);
+            self.set_steps(4, 1);
+            self.animated = true;
+            let [x, depth] = [X, DEPTH].map(|i| whole(scene.player.place[i]));
+            self.done &= !(1 << FROM_RIGHT);
+            if whole(self.place[X]) >= x {
+                self.done |= 1 << FROM_RIGHT;
+            }
+            self.speed[X] = 0;
+            let (began, times) = self.wandered;
+            let speed = match times {
+                0..5 => 3 * ONE,
+                5..16 => 10 * ONE,
+                _ => 13 * ONE,
+            };
+            let down = match scene.around.ground.round {
+                SHIP => true,
+                LIFT => whole(self.place[X]) < 0x388,
+                BRIDGE => false,
+                _ => depth < 56,
+            };
+            self.speed[DEPTH] = if down { speed } else { -speed };
+            let now = scene.around.steps;
+            self.wandered = if now.wrapping_sub(began) < 7 {
+                if times & 1 == 0 {
+                    self.speed[DEPTH] = -self.speed[DEPTH];
+                }
+                (now, times.wrapping_add(1))
+            } else {
+                (now, 0)
+            };
+        }
+        if self.is_touched(rules, scene).is_none() {
+            return;
+        }
+        self.look_at(scene.player);
+        if !self.has_done(1) {
+            let depth = whole(self.place[DEPTH]);
+            if if self.speed[DEPTH] < 0 { depth >= 24 } else { depth <= 88 } {
+                return self.walk(scene);
+            }
+            self.done |= 1 << 1;
+            self.timer = 0;
+        }
+        if self.timer == 0 {
+            self.timer = rules.wander_steps[usize::from(random(scene.random) & 3)];
+            let (speed, [steps, left]) = rules.wander[usize::from(random(scene.random) & 3)];
+            let speed = i32::from(speed) << 8;
+            self.speed[X] = if self.has_done(FROM_RIGHT) { -speed } else { speed };
+            return self.set_steps(steps, left);
+        }
+        self.timer -= 1;
+        let player = whole(scene.player.place[X]);
+        let x = whole(self.place[X]);
+        if if self.speed[X] < 0 { player - 80 > x } else { player + 80 <= x } {
+            return self.go(Doing::Decide);
+        }
+        self.walk_along(scene);
+    }
+
+    fn hurt(&mut self, rules: &Rules, scene: &mut Scene) {
+        use crate::player::State;
+        let bent = |player: &Fighter| player.state == State::Hit3;
+        if self.first(0) {
+            self.animated = false;
+            self.begin_to_toucher(rules, HURT, scene);
+            self.part = 0;
+            if self.toucher == Some(Who::Player) && bent(scene.player) {
+                self.part = scene.number + 1;
+            }
+        }
+        match self.part {
+            0 => {}
+            2 => return self.lifted(rules, scene),
+            _ => {
+                self.done |= 2;
+                (self.frame, self.part, self.timer) = (2, 0, 24);
+                return;
+            }
+        }
+        let mut again = false;
+        let struck = if self.first(1) {
+            self.timer = 24;
+            true
+        } else {
+            if !self.has_done(3) {
+                self.frame ^= 1;
+            }
+            match self.touch(rules, scene) {
+                Touch::None => {
+                    self.done &= !(1 << 5);
+                    false
+                }
+                Touch::Near => return self.go(Doing::Held),
+                Touch::Thrown(true) => return self.go(Doing::Down),
+                _ => true,
+            }
+        };
+        if struck {
+            again = !self.first(5);
+        }
+        if again {
+            match self.toucher {
+                Some(Who::Player) => scene.player.contact = Contact::None,
+                Some(Who::Other(_)) | None => {}
+            }
+        } else if struck {
+            self.energy = self.energy.wrapping_sub(i16::from(self.toucher_damage(scene)));
+            if self.energy < 0 || self.falls() {
+                return self.go(Doing::Down);
+            }
+            if self.toucher == Some(Who::Player) && bent(scene.player) {
+                self.part = scene.number + 1;
+                self.done &= !2;
+                return;
+            }
+            let x = whole(self.place[X]).wrapping_add(if self.left() { 2 } else { -2 });
+            set_whole(&mut self.place[X], x);
+            self.timer = 24;
+        }
+        self.timer = self.timer.wrapping_sub(1);
+        if self.timer == 0 {
+            self.go(Doing::Decide);
+        }
+    }
+
+    /// The third hit of Adam lifts them.
+    fn lifted(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(1) {
+            let height = whole(self.place[HEIGHT]) - 2;
+            set_whole(&mut self.place[HEIGHT], height);
+            self.animated = false;
+            self.begin_to_toucher(rules, FALLING, scene);
+            set_whole(&mut self.speed[HEIGHT], if scene.around.steps & 1 != 0 { -8 } else { -11 });
+        }
+        let touched = match self.touch(rules, scene) {
+            Touch::None => false,
+            Touch::Near => return self.go(Doing::Held),
+            _ => true,
+        };
+        if !touched {
+            self.done &= !(1 << 5);
+        } else if self.first(5) {
+            if self.falls() {
+                set_whole(&mut self.speed[HEIGHT], 1);
+                self.go(Doing::Down);
+                (self.done, self.part) = (1, 2);
+                return;
+            }
+            self.done &= !(1 << 5);
+        }
+        if self.fall(scene) {
+            (self.timer, self.part) = (12, 0);
+            self.begin_to_toucher(rules, HELD, scene);
+            self.frame = 2;
+            self.done |= 1 << 3;
+        }
+    }
+
+    fn down(&mut self, rules: &Rules, scene: &mut Scene) {
+        if self.first(0) {
+            self.part = 0;
+            set_whole(&mut self.speed[X], if self.energy < 0 { 10 } else { 7 });
+            set_whole(&mut self.speed[HEIGHT], -9);
+            self.animated = true;
+            self.done |= 1 << 6;
+            self.begin_to_toucher(rules, THROWN & !2, scene);
+            if !self.left() {
+                negate_whole(&mut self.speed[X]);
+            }
+        }
+        self.go_down(rules, scene);
+    }
+
+    fn go_down(&mut self, rules: &Rules, scene: &mut Scene) {
+        match self.part {
+            0 => {}
+            1 => {
+                self.timer = self.timer.wrapping_sub(1);
+                if self.timer != 0 {
+                    self.fly_ahead(scene.around);
+                    if !self.fall(scene) {
+                        return;
+                    }
+                }
+                self.begin_to_player(rules, FALLING, scene.player);
+                self.animation ^= 2;
+                (self.frame, self.part) = (2, 0);
+                return;
+            }
+            _ => {
+                if self.first(1) {
+                    self.animated = false;
+                    self.be_thrown(scene);
+                    self.begin_to_toucher(rules, FALLING, scene);
+                    (self.frame, self.timer) = (1, 10);
+                    set_whole(&mut self.speed[X], 10);
+                    if !self.left() {
+                        self.speed[X] = -self.speed[X];
+                    }
+                }
+                self.fly_ahead(scene.around);
+                self.timer = self.timer.wrapping_sub(1);
+                if self.timer == 0 {
+                    let less = if self.speed[X] < 0 { 2 * ONE } else { -2 * ONE };
+                    self.speed[X] = self.speed[X].wrapping_add(less);
+                    self.part = 0;
+                }
+                return;
+            }
+        }
+        if !self.has_done(2) {
+            if self.animated && self.frame == 1 {
+                self.animated = false;
+            }
+            if self.has_done(6) && !self.has_done(3) {
+                self.speed[X] -= if self.speed[X] < 0 { -0x5400 } else { 0x5400 };
+            }
+            self.fly(scene.around);
+            if !self.fall(scene) {
+                return;
+            }
+            self.be_carried(scene.around);
+            let fallen = whole(self.speed[HEIGHT]);
+            let first = self.first(3);
+            if first {
+                (self.animated, self.frame) = (false, 2);
+                // It comes up less than it went down.
+                if !(0..6).contains(&fallen) {
+                    set_whole(&mut self.speed[HEIGHT], 6);
+                }
+            }
+            if first || self.first(4) {
+                let up = whole(self.speed[HEIGHT]);
+                let up = (up & !0xFF | i16::from((up as u8).wrapping_sub(1))).wrapping_neg();
+                set_whole(&mut self.speed[HEIGHT], up);
+                self.speed[X] += if self.speed[X] < 0 { 0x4000 } else { -0x4000 };
+                return;
+            }
+            self.stop_being_thrown(scene);
+            self.done |= 1 << 2;
+            self.set_steps(16, 16);
+            if self.energy < 0 {
+                return self.go(Doing::Die);
+            }
+        }
+        self.be_carried(scene.around);
+        if !self.animated {
+            self.left_steps = (random(scene.random) as u8 & 3) * 2 + 3;
+            self.animated = true;
+        }
+        if self.frame == 4 {
+            self.go(Doing::Decide);
+        }
+    }
+
+    /// What the player who holds it says.
+    fn held(&mut self, rules: &Rules, scene: &mut Scene) {
+        let message = if scene.player.hurt { 0 } else { scene.player.message };
+        match message {
+            0 | 11 | 12 => {
+                self.go(Doing::Decide);
+                self.grip = 0;
+            }
+            1 | 2 => {
+                self.be_put(scene.player, message);
+                if self.timer != 0 {
+                    self.timer -= 1;
+                    let x = whole(self.place[X]) ^ 1;
+                    set_whole(&mut self.place[X], x);
+                }
+                match self.touch_thrown(rules, scene) {
+                    None => self.done &= !(1 << 4),
+                    Some((slot, _)) => {
+                        if self.first(4) {
+                            self.timer = 12;
+                            let damage = scene.others[usize::from(slot)]
+                                .as_ref()
+                                .map_or(0, |other| other.strength);
+                            self.lose(damage);
+                        }
+                    }
+                }
+            }
+            3 => {
+                if self.grip != message {
+                    self.grip = message;
+                    if self.lose(scene.player.damage) {
+                        return;
+                    }
+                    (self.timer, self.second_timer) = (10, 0);
+                    self.begin_to_toucher(rules, HURT, scene);
+                    self.frame = 2;
+                }
+                let side = if scene.player.animation & 2 != 0 { -32 } else { 32 };
+                set_whole(&mut self.place[X], whole(scene.player.place[X]) + side);
+                if self.second_timer != 0 {
+                    return;
+                }
+                self.frame ^= 1;
+                self.timer = self.timer.wrapping_sub(1);
+                if self.timer == 0 {
+                    self.second_timer = 1;
+                    self.begin_to_toucher(rules, HELD, scene);
+                }
+            }
+            4 => {
+                if scene.player.frame != 1 {
+                    return;
+                }
+                self.energy = self.energy.wrapping_sub(i16::from(scene.player.damage));
+                self.let_fall(0);
+                set_whole(&mut self.speed[X], 3);
+                self.speed[HEIGHT] = -5 * ONE;
+                self.begin_to_toucher(rules, THROWN & !2, scene);
+                if !self.left() {
+                    negate_whole(&mut self.speed[X]);
+                }
+                self.frame = 2;
+            }
+            5 | 7 | 8 => {
+                if self.grip != message {
+                    self.grip = message;
+                    self.begin_to_toucher(rules, HELD, scene);
+                }
+                if !self.follow(&rules.thrown_over, scene) {
+                    return;
+                }
+                const BLAZE: u8 = 2;
+                let (along, up) = match (scene.around.ground.round, scene.number) {
+                    (LIFT, _) => (0x7_8000, -8 * ONE),
+                    (_, BLAZE) => (0x9_8000, -5 * ONE),
+                    _ => (0x5_8000, -6 * ONE),
+                };
+                self.speed[X] = if self.left() { -along } else { along };
+                self.speed[HEIGHT] = up;
+                self.frame = 1;
+                self.energy = self.energy.wrapping_sub(4);
+                self.timer = 7;
+                self.be_thrown(scene);
+                self.let_fall(1);
+            }
+            6 => {
+                if self.grip != message {
+                    self.be_put(scene.player, message);
+                    self.timer = 8;
+                }
+                if !self.has_done(4) {
+                    if !self.follow(&rules.thrown_back, scene) {
+                        return;
+                    }
+                    self.done |= 1 << 4;
+                }
+                self.timer = self.timer.wrapping_sub(1);
+                if self.timer != 0 {
+                    return;
+                }
+                self.be_thrown(scene);
+                self.energy = self.energy.wrapping_sub(5);
+                self.let_fall(0);
+                self.speed[X] = if self.left() { 0x4_8000 } else { -0x4_8000 };
+                self.speed[HEIGHT] = -6 * ONE;
+                self.go_down(rules, scene);
+            }
+            _ => {
+                if self.grip != message {
+                    self.grip = message;
+                    self.animation = self.animation & 2 | HELD;
+                    self.frame = 2;
+                }
+                self.be_carried(scene.around);
+            }
+        }
+    }
+
+    /// Lets it go down without the beginning of [`Doing::Down`].
+    fn let_fall(&mut self, part: u8) {
+        self.go(Doing::Down);
+        (self.done, self.part, self.grip, self.animated) = (1, part, 0, false);
+    }
+
+    /// Loses energy while it is held. Says whether it dies.
+    fn lose(&mut self, damage: u8) -> bool {
+        self.energy = self.energy.wrapping_sub(i16::from(damage));
+        if self.energy < 0 {
+            self.struck |= struck::LET_GO;
+            self.go(Doing::Down);
+        }
+        self.energy < 0
+    }
+
+    /// Puts it before the player who holds it: from the front, or showing the back.
+    fn be_put(&mut self, player: &Fighter, grip: u8) {
+        const FRONT: u8 = 1;
+        self.grip = grip;
+        self.animated = false;
+        let left = player.animation & 2 != 0;
+        let (animation, frame, far) = if grip == FRONT { (HELD, 2, 32) } else { (FALLING, 0, 28) };
+        let side = left == (grip != FRONT);
+        self.animation = animation | u8::from(side) << 1;
+        (self.frame, self.timer) = (frame, 0);
+        set_whole(&mut self.place[X], whole(player.place[X]) + if left { -far } else { far });
+        for i in [DEPTH, HEIGHT] {
+            set_whole(&mut self.place[i], whole(player.place[i]));
+        }
+    }
+
+    /// Goes where a throw says. Says whether it ends.
+    fn follow(&mut self, paths: &[[[u8; 3]; PATH]; 3], scene: &Scene) -> bool {
+        let player = &scene.player;
+        let path = &paths[usize::from(scene.number)];
+        let Some([x, up, frame]) = path.get(usize::from(player.frame)) else { return true };
+        let x = i16::from(*x as i8);
+        let to = [
+            whole(player.place[X]) + if self.left() { -x } else { x },
+            whole(player.place[HEIGHT]),
+        ];
+        set_whole(&mut self.place[X], to[0]);
+        set_whole(&mut self.place[HEIGHT], to[1] - i16::from(*up as i8));
+        if self.floor(scene.around, [0; 3]).1 == 0 {
+            set_whole(&mut self.place[X], whole(player.place[X]));
+        }
+        if *frame == PATH_END {
+            return true;
+        }
+        self.frame = *frame;
+        false
+    }
+
+    fn die(&mut self, scene: &mut Scene) -> bool {
+        if self.first(0) {
+            self.animation = self.animation & 2 | FALLING;
+            (self.frame, self.animated, self.blinks) = (2, false, (8, 16));
+        }
+        self.be_carried(scene.around);
+        self.blinks.1 = self.blinks.1.wrapping_sub(1);
+        if self.blinks.1 == 0 {
+            self.blinks.0 = self.blinks.0.wrapping_sub(1);
+            if self.blinks.0 == 0 {
+                return false;
+            }
+            self.visible = !self.visible;
+            self.blinks.1 = 3;
+        }
+        true
+    }
+
+    fn distance_along(&self, player: &Fighter) -> u16 {
+        (whole(player.place[X]) - whole(self.place[X])).unsigned_abs()
+    }
+
+    fn look_at(&mut self, player: &Fighter) {
+        let left = whole(player.place[X]) <= whole(self.place[X]);
+        self.animation = self.animation & !2 | u8::from(left) << 1;
+    }
+
+    /// If it is out of the picture, it does something else.
+    fn is_far(&mut self) -> bool {
+        let far = !(128..448).contains(&self.screen[0]);
+        if far {
+            self.go(Doing::Wander);
+        }
+        far
+    }
+
+    /// Whether the player is near enough for something else.
+    fn react_if_near(&mut self, rules: &Rules, player: &Fighter) -> bool {
+        if self.distance_along(player) < 48 {
+            self.go(Doing::Wander);
+            return true;
+        }
+        self.hit_if_near(rules, player)
+    }
+
+    fn hit_if_near(&mut self, rules: &Rules, player: &Fighter) -> bool {
+        let near = self.reaches(rules, NEAR + u8::from(self.left()), player);
+        if near {
+            self.go(Doing::Hit);
+        }
+        near
+    }
+
+    /// Whether a box of the enemy touches a place.
+    fn overlaps(&self, rules: &Rules, number: u8, place: &Placed) -> bool {
+        let Some(volume) = rules.volume(number).filter(|_| number != 0) else { return false };
+        let ranges = [volume.x, volume.depth, volume.height];
+        (0..3).all(|i| {
+            let start = whole(self.place[i]) + ranges[i].start;
+            start <= place[2 * i + 1] && start + ranges[i].length >= place[2 * i]
+        })
+    }
+
+    fn reaches(&self, rules: &Rules, number: u8, player: &Fighter) -> bool {
+        player.body.is_some_and(|body| body[0] != 0 && self.overlaps(rules, number, &body))
+    }
+
+    /// Whether a box of this one touches a box of another one.
+    fn meets(&self, rules: &Rules, mine: u8, other: &Self, theirs: u8) -> bool {
+        let Some(volume) = rules.volume(theirs).filter(|_| theirs != 0) else { return false };
+        let ranges = [volume.x, volume.depth, volume.height];
+        let place = core::array::from_fn(|i| {
+            whole(other.place[i / 2])
+                + ranges[i / 2].start
+                + if i % 2 == 1 { ranges[i / 2].length } else { 0 }
+        });
+        self.overlaps(rules, mine, &place)
+    }
+
+    /// Looks for something that was thrown. Says what, and whether this one is hit by it.
+    fn touch_thrown(&self, rules: &Rules, scene: &mut Scene) -> Option<(Slot, bool)> {
+        let seen = (120..456).contains(&self.screen[0]);
+        let index = scene.index;
+        for slot in scene.thrown.iter().flatten().filter(|slot| **slot != index) {
+            let Some(other) = scene.others[usize::from(*slot)].as_ref() else { continue };
+            let hit = self.meets(rules, self.boxes[1], other, other.boxes[0]);
+            if seen && (hit || self.meets(rules, self.boxes[0], other, other.boxes[1])) {
+                return Some((*slot, hit));
+            }
+        }
+        None
+    }
+
+    /// Looks for something that touches it, and tells it.
+    fn touch(&mut self, rules: &Rules, scene: &mut Scene) -> Touch {
+        const SAME_HEIGHT: u16 = 8;
+        if let Some((slot, hit)) = self.touch_thrown(rules, scene) {
+            self.toucher = Some(Who::Other(slot));
+            return Touch::Thrown(hit);
+        }
+        let player = &mut *scene.player;
+        if player.hurt || matches!(player.contact, Contact::Hit | Contact::Touching) {
+            return Touch::None;
+        }
+        let mut touch = Touch::None;
+        let attack = player.attack.filter(|attack| attack[0] != 0);
+        if attack.is_some_and(|attack| self.overlaps(rules, self.boxes[1], &attack)) {
+            if player.damage != 0 {
+                if (120..456).contains(&self.screen[0]) {
+                    self.struck = self.struck & !struck::DOWN | u8::from(player.knocks);
+                    touch = Touch::Struck;
+                }
+            } else if player.held.is_none()
+                && whole(player.place[HEIGHT]).abs_diff(whole(self.place[HEIGHT])) <= SAME_HEIGHT
+            {
+                touch = Touch::Near;
+            }
+        } else if self.reaches(rules, self.boxes[0], player) {
+            touch = Touch::Hits;
+        }
+        player.contact = match touch {
+            Touch::Struck => Contact::Landed,
+            Touch::Near => Contact::Touching,
+            Touch::Hits => Contact::Hit,
+            _ => return touch,
+        };
+        player.other = Some(scene.index);
+        self.toucher = Some(Who::Player);
+        touch
+    }
+
+    /// What happens to one who is free when something touches it: nothing if it stops what it was doing, or else whether
+    /// it has hit the player.
+    fn is_touched(&mut self, rules: &Rules, scene: &mut Scene) -> Option<bool> {
+        match self.touch(rules, scene) {
+            Touch::None => return Some(false),
+            Touch::Hits => {
+                scene.player.message = 0;
+                return Some(true);
+            }
+            Touch::Struck => self.go(Doing::Hurt),
+            Touch::Near => self.go(Doing::Held),
+            Touch::Thrown(_) => {
+                self.go(Doing::Down);
+                self.energy = self.energy.wrapping_sub(2);
+            }
+        }
+        None
+    }
+
+    fn toucher_damage(&self, scene: &Scene) -> u8 {
+        match self.toucher {
+            Some(Who::Player) => scene.player.damage,
+            Some(Who::Other(slot)) => {
+                scene.others[usize::from(slot)].as_ref().map_or(0, |other| other.strength)
+            }
+            None => 0,
+        }
+    }
+
+    /// Stops at some distance of the player, on its side.
+    fn stop_beside(&mut self, player: &Fighter, far: i16) {
+        let x = whole(player.place[X]);
+        self.goal[0] = x + if x < whole(self.place[X]) { far } else { -far };
+    }
+
+    /// As [`Self::stop_beside`], with its own distances.
+    fn go_beside(&mut self, player: &Fighter) {
+        let [along, across] = self.distance;
+        let depth = whole(player.place[DEPTH]);
+        let goal = depth + across;
+        self.goal[1] = if (0..112).contains(&goal) { goal } else { depth - across };
+        self.stop_beside(player, along);
+    }
+
+    /// Sets the speed to go to the goal. Says whether it is there.
+    fn head_for_goal(&mut self, rules: &Rules, around: &Around) -> bool {
+        let far = [X, DEPTH].map(|i| self.goal[i].wrapping_sub(whole(self.place[i])));
+        let [along, across] = far.map(i16::unsigned_abs);
+        if along < 4 && across < 4 {
+            return true;
+        }
+        let pace = if around.easy && self.pace >= 0x300 { self.pace - 0x100 } else { self.pace };
+        let (long, short) = (along.max(across), along.min(across));
+        let part = ((u32::from(short) << 6) / u32::from(long)).min(0x3F) as usize;
+        let [less, more] = match part {
+            0 => [0, pace],
+            part => rules.directions[part].map(|n| ((u32::from(n) * u32::from(pace)) >> 16) as u16),
+        };
+        let speeds = if across < along { [more, less] } else { [less, more] };
+        for i in [X, DEPTH] {
+            let speed = i32::from(speeds[i] as i16) << 8;
+            self.speed[i] = if far[i] < 0 { -speed } else { speed };
+        }
+        false
+    }
+
+    fn floor(&self, around: &Around, far: [i16; 3]) -> (Floor, u16) {
+        let [x, depth, height] = self.place.map(whole);
+        around.ground.at(x + far[0], depth + far[1], height + far[2])
+    }
+
+    /// Some floors carry what is on them.
+    fn be_carried(&mut self, around: &Around) {
+        let x = whole(self.place[X]);
+        match self.floor(around, [0; 3]).0 {
+            Floor::ToRight => set_whole(&mut self.place[X], x + 1),
+            Floor::ToLeft => set_whole(&mut self.place[X], x - 1),
+            _ => {}
+        }
+    }
+
+    /// Falls if there is no floor.
+    fn is_on_floor(&mut self, scene: &mut Scene) -> bool {
+        if self.floor(scene.around, [0; 3]).0 == Floor::Air {
+            return self.fall(scene);
+        }
+        self.be_carried(scene.around);
+        true
+    }
+
+    /// A step on the floor, or in the air if there is none.
+    fn walk(&mut self, scene: &mut Scene) {
+        if self.floor(scene.around, [0; 3]).0 == Floor::Air {
+            self.move_along(scene.around);
+            self.move_across(scene.around);
+            self.fall(scene);
+            return;
+        }
+        self.be_carried(scene.around);
+        let side = |speed: i32, far: i16| far * speed.signum() as i16;
+        let (floor, level) = if scene.around.ground.round == LIFT {
+            self.floor_of_lift(scene.around)
+        } else {
+            self.floor(scene.around, [side(self.speed[X], 10), side(self.speed[DEPTH], 4), 0])
+        };
+        if floor == Floor::Air {
+            return self.go(Doing::Wander);
+        }
+        if level == 0 {
+            return self.go(if self.doing == Doing::Wander {
+                Doing::Decide
+            } else {
+                Doing::Wander
+            });
+        }
+        self.move_along(scene.around);
+        self.move_across(scene.around);
+        if self.meet_obstacles(scene.around) {
+            self.go(Doing::Wander);
+        }
+    }
+
+    /// The lift is seen from another side. The height is 0 where they cannot go.
+    fn floor_of_lift(&self, around: &Around) -> (Floor, u16) {
+        const OUT: (Floor, u16) = (Floor::Still, 0);
+        const IN: (Floor, u16) = (Floor::Still, 1);
+        let [x, depth, _] = self.speed;
+        let ahead = x > 0 || depth >= 0;
+        if ahead && self.floor(around, [48, 0, 0]).1 > 240 {
+            return OUT;
+        }
+        if x >= 0 || depth >= 0 || self.floor(around, [-10, -4, 0]).1 != 0 { IN } else { OUT }
+    }
+
+    /// A step along the street, for [`Doing::Wander`].
+    fn walk_along(&mut self, scene: &mut Scene) {
+        if self.floor(scene.around, [0; 3]).0 == Floor::Air {
+            self.fall(scene);
+            return;
+        }
+        let level = self.floor(scene.around, [if self.speed[X] < 0 { -10 } else { 10 }, 0, 0]).1;
+        if level == 0 || level > 240 {
+            return self.go(Doing::Wander);
+        }
+        self.move_along(scene.around);
+        if self.meet_obstacles(scene.around) {
+            self.go(if self.doing == Doing::Wander { Doing::Decide } else { Doing::Wander });
+        }
+    }
+
+    fn move_along(&mut self, around: &Around) {
+        let round = around.ground.round;
+        let to = self.place[X].wrapping_add(self.speed[X]);
+        let end = if round == LAST { 0x1400 } else { 0x1510 };
+        let can = match (self.speed[X] >= 0, round) {
+            (true, _) => to < end * ONE,
+            (false, LIFT) => to > 0x2F0 * ONE,
+            _ => to >= 0,
+        };
+        if can {
+            self.place[X] = to;
+        }
+    }
+
+    fn move_across(&mut self, around: &Around) {
+        let to = self.place[DEPTH].wrapping_add(self.speed[DEPTH]);
+        let end = if around.ground.round == LIFT { 160 } else { 112 };
+        if (2 * ONE..end * ONE).contains(&to) {
+            self.place[DEPTH] = to;
+        }
+    }
+
+    fn meet_obstacles(&mut self, around: &Around) -> bool {
+        for obstacle in around.obstacles {
+            let Some(side) = obstacle.stops([X, DEPTH].map(|i| whole(self.place[i]))) else {
+                continue;
+            };
+            for i in [X, DEPTH] {
+                self.place[i] = self.place[i].wrapping_sub(self.speed[i]);
+            }
+            if self.speed[DEPTH] == 0 {
+                let x = side[usize::from(obstacle.x < whole(self.place[X]))];
+                set_whole(&mut self.place[X], x);
+            }
+            (self.speed[X], self.speed[DEPTH]) = (0, 0);
+            return true;
+        }
+        false
+    }
+
+    /// Along the street in the air.
+    fn fly(&mut self, around: &Around) {
+        let side = if self.speed[X] < 0 { -1 } else { 1 };
+        if around.ground.round == LIFT && whole(self.place[HEIGHT]) >= 96 {
+            let here = self.floor(around, [0; 3]).1;
+            let ahead = self.floor(around, [32 * side, 0, 0]).1;
+            if here > 240 || (1..240).contains(&ahead) {
+                self.move_along(around);
+            }
+        } else {
+            self.fly_ahead(around);
+        }
+    }
+
+    /// As [`Self::fly`], but the lift is like any other place.
+    fn fly_ahead(&mut self, around: &Around) {
+        let far = if self.speed[X] < 0 { -12 } else { 12 };
+        if self.floor(around, [far, 0, 0]).1 != 0 {
+            self.move_along(around);
+        }
+    }
+
+    /// Falls. Says whether it is on the floor.
+    fn fall(&mut self, scene: &mut Scene) -> bool {
+        const FASTEST: i32 = 16 * ONE;
+        // With one animation the program lets it go through a floor that is this much above.
+        const DEEP: i16 = 14;
+        self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0x1_2000).min(FASTEST);
+        self.place[HEIGHT] = self.place[HEIGHT].wrapping_add(self.speed[HEIGHT]);
+        let (floor, level) = self.floor(scene.around, [0; 3]);
+        let height = whole(self.place[HEIGHT]);
+        let lost = if floor == Floor::Air {
+            height >= BOTTOM
+        } else {
+            let sinks = self.animation & !2 == FALLING && height - level as i16 >= DEEP;
+            if height <= BOTTOM && !sinks {
+                set_whole(&mut self.place[HEIGHT], level as i16);
+                if level != 0 {
+                    return true;
+                }
+            }
+            height > BOTTOM || level == 0
+        };
+        if lost {
+            self.stop_being_thrown(scene);
+            self.go(Doing::Die);
+        }
+        false
+    }
+
+    /// Now it hits the others.
+    fn be_thrown(&mut self, scene: &mut Scene) {
+        if let Some(place) = scene.thrown.iter_mut().find(|place| place.is_none()) {
+            *place = Some(scene.index);
+        }
+    }
+
+    fn stop_being_thrown(&mut self, scene: &mut Scene) {
+        if let Some(place) = scene.thrown.iter_mut().find(|place| **place == Some(scene.index)) {
+            *place = None;
+        }
+    }
+
+    /// Draws it, which is when the frames advance. Says whether it is still there: the program removes what is far.
+    pub(crate) fn draw(&mut self, rules: &Rules, camera: [i16; 2]) -> bool {
+        const ORIGIN: i16 = 128;
+        if !self.visible {
+            return true;
+        }
+        let [x, depth, height] = self.place.map(whole);
+        let x = x.wrapping_add(ORIGIN).wrapping_sub(camera[0]);
+        let y = (depth >> 1).wrapping_add(height).wrapping_add(ORIGIN).wrapping_sub(camera[1]);
+        if !(-0x380..0x500).contains(&x) || !(16..512).contains(&y) {
+            return false;
+        }
+        self.screen = [x as u16, y as u16];
+        let Some(Some((_, boxes))) = rules.actions.get(usize::from(self.animation / 2)) else {
+            return true;
+        };
+        if let Some(Some(boxes)) = boxes.get(usize::from(self.frame)) {
+            self.boxes = *boxes;
+        }
+        if self.animated {
+            self.left_steps = self.left_steps.wrapping_sub(1);
+            if self.left_steps == 0 {
+                self.left_steps = self.steps;
+                self.frame += 1;
+                if usize::from(self.frame) >= boxes.len() {
+                    self.frame = 0;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// What touches an enemy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touch {
+    None,
+    /// It has hit the player.
+    Hits,
+    /// The player has hit it.
+    Struck,
+    /// The player can hold it.
+    Near,
+    /// Another enemy that was thrown, which hits this one, or is hit by it.
+    Thrown(bool),
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::boxes::Range;
+    use alloc::vec;
+
+    const BODY: u8 = 1;
+    const ATTACK: u8 = 2;
+
+    /// Every animation has 10 frames of 2 steps, and those of hitting reach 40 pixels in the last ones.
+    pub(crate) fn rules() -> Rules {
+        let range = |start, length| Range { start, length };
+        let volume = |x| Some(Volume { x, depth: range(-8, 16), height: range(-50, 50) });
+        let action = |place| {
+            let hits = (place & !1) == HITTING / 2;
+            let boxes = |frame| Some([if hits && frame >= 7 { ATTACK } else { 0 }, BODY]);
+            Some((2, (0..10).map(boxes).collect()))
+        };
+        let mut boxes = vec![None; 0x40];
+        boxes[usize::from(BODY)] = volume(range(-4, 8));
+        for i in [ATTACK, NEAR, NEAR + 1, REACH, REACH + 1] {
+            boxes[usize::from(i)] = volume(range(-40, 80));
+        }
+        Rules {
+            actions: (0..PLACES as u8).map(action).collect(),
+            boxes,
+            directions: vec![[0x8000, 0x8000]; 64],
+            decisions: [Doing::Approach as u8; 6],
+            wander_steps: [20; 8],
+            wander: [(0x200, [6, 1]); 4],
+            circle_goals: [[0; 2]; 16],
+            circle_paces: [(0x200, [6, 1]); 4],
+            circle_next: [Doing::Watch as u8; 8],
+            watch_steps: [8; 4],
+            thrown_over: [[[0, 0, PATH_END]; PATH]; 3],
+            thrown_back: [[[0, 0, PATH_END]; PATH]; 3],
+        }
+    }
+
+    pub(crate) fn enemy(x: i32) -> Enemy {
+        Enemy {
+            kind: KIND,
+            doing: Doing::Decide,
+            done: 0,
+            visible: true,
+            animated: false,
+            animation: STAND,
+            frame: 0,
+            steps: 1,
+            left_steps: 1,
+            boxes: [0, BODY],
+            place: [x * ONE, 60 * ONE, 160 * ONE],
+            speed: [0; 3],
+            screen: [x as u16 + 128, 300],
+            energy: 10,
+            strength: 8,
+            struck: 0,
+            toucher: None,
+            behavior: 0,
+            goal: [0; 2],
+            pace: 0,
+            distance: [32, 0],
+            part: 0,
+            grip: 0,
+            timer: 0,
+            second_timer: 0,
+            blinks: (0, 0),
+            wandered: (0, 0),
+        }
+    }
+
+    #[test]
+    fn random_numbers_are_those_of_the_program() {
+        let mut state = 0;
+        let mixed = 0x2A6D_365A_u32.wrapping_mul(41);
+        let sum = (mixed as u16).wrapping_add((mixed >> 16) as u16);
+        assert_eq!(random(&mut state), sum);
+        assert_eq!(state, u32::from(sum) << 16 | mixed & 0xFFFF);
+        assert_ne!(random(&mut state), sum);
+    }
+
+    #[test]
+    fn what_is_out_of_the_picture_is_not_there() {
+        let rules = rules();
+        assert!(enemy(100).draw(&rules, [0; 2]));
+        assert!(!enemy(2000).draw(&rules, [0; 2]));
+        assert!(enemy(2000).draw(&rules, [1800, 0]));
+    }
+
+    #[test]
+    fn knows_the_values_of_the_program() {
+        assert_eq!(Doing::from_code(0x0A), Doing::Hit);
+        assert_eq!(Doing::from_code(0x0D), Doing::Foreign);
+    }
+}

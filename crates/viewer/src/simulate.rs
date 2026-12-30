@@ -2,13 +2,16 @@
 
 use crate::compare::{DONE, MODE, PLAYER, PLAYING, RAM, ROUND, word};
 use port_sor_core::{
+    enemy::{self, Doing, Enemy, Who},
     ground::Ground,
-    player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, State},
+    player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
     rom::Rom,
+    world::{OBJECTS, World},
 };
 use std::{
     collections::BTreeMap,
     error::Error,
+    fmt::Debug,
     fs::File,
     io::{BufReader, Read},
 };
@@ -16,17 +19,26 @@ use std::{
 /// The value of [`DONE`] when the players have acted, but not the other objects.
 const PLAYERS_DONE: u8 = 2;
 const COUNT: usize = 0xFB08;
-const CAMERA_X: usize = 0xE002;
+const CAMERA: [usize; 2] = [0xE002, 0xE00E];
+/// The level, from 0.
+const LEVEL: usize = 0xFFC6;
+const THROWN: usize = 0xFB24;
+const RANDOM: usize = 0xFF40;
 const GROUND: usize = 0xA000;
 const GROUND_WIDTH: usize = 0xE02E;
 /// The objects after the two players, of 128 bytes.
 const OTHERS: usize = 0xB900;
-const OBJECTS: usize = 0x42;
 /// Not zero while something that is not ours moves the players: the police, or a scene.
 const SCENES: [usize; 3] = [0xFA1A, 0xFA73, 0xFA56];
 
 fn long(data: &[u8], at: usize) -> i32 {
     i32::from(word(data, at)) << 16 | i32::from(word(data, at + 2))
+}
+
+/// The number of the object that a pointer has.
+fn slot(pointer: u16) -> Option<Slot> {
+    let index = usize::from(pointer).checked_sub(OTHERS)? / 0x80;
+    (index < OBJECTS).then_some(index as Slot)
 }
 
 /// The player in a step of the original, or why it is not something that we do.
@@ -40,8 +52,7 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         (Some(state), _) => state,
         (None, 0..=1) => return Err("the start"),
         (None, 0x28..=0x4F) => return Err("something in the hands"),
-        (None, 0x60..=0x74) => return Err("a grab"),
-        _ => return Err("a hit received"),
+        _ => return Err("held by an enemy"),
     };
     if object[0x60] != 0 {
         return Err("something in the hands");
@@ -50,11 +61,14 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         let place = std::array::from_fn(|i| word(object, at + 2 * i) as i16);
         (place != [0; 6]).then_some(place)
     };
+    let state_or =
+        |at: usize, other| State::from_code(object[at]).map_or(other, |(state, _)| state);
     Ok(Fighter {
         state,
         left,
         place: [0x10, 0x14, 0x18].map(|at| long(object, at)),
         speed: [0x1C, 0x20, 0x24].map(|at| long(object, at)),
+        animation: object[0x09],
         frame: object[0x0A],
         list: object[0x0C],
         left_steps: object[0x0D],
@@ -63,14 +77,84 @@ fn read(ram: &[u8]) -> Result<Fighter, &'static str> {
         walked: has(0x58, 0),
         keep_speed: has(0x58, 2),
         again: has(0x58, 5),
-        series: State::from_code(object[0x5D]).map_or(State::Hit4, |(state, _)| state),
+        series: state_or(0x5D, State::Hit4),
         series_steps: object[0x5C],
         landed: has(0x59, 0),
         stopped: has(0x59, 7).then_some(object[0x4F]),
         safe: has(0x4B, 1).then_some(object[0x49]),
         attack: place(0x64),
         body: place(0x70),
+        energy: word(object, 0x32) as i16,
+        contact: match object[0x7C] {
+            0 => Contact::None,
+            1 => Contact::Hit,
+            2 => Contact::Landed,
+            _ => Contact::Touching,
+        },
+        other: slot(word(object, 0x7E)),
+        message: object[0x7D],
+        held: slot(word(object, 0x4C)),
+        hold_steps: object[0x63],
+        knee: state_or(0x61, State::Knee3),
+        knees: has(0x58, 6),
+        passed: has(0x4B, 7),
+        passing_back: object[0x4A] != 0,
+        hurt: has(0x59, 1),
+        bounces: object[0x40],
+        owed: has(0x4B, 2).then_some(object[0x56]),
+        can_land: object[0x45] != 0,
+        on_feet: has(0x46, 0),
+        down_steps: object[0x41],
+        damage: object[0x34],
+        knocks: has(0x42, 0),
+        struck: object[0x37],
     })
+}
+
+/// An object that is not a player. The ones that we do not play are foreign.
+fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
+    let object = &ram[OTHERS + index * 0x80..][..0x80];
+    let pair = |at: usize| [word(object, at), word(object, at + 2)];
+    (object[0] != 0).then(|| Enemy {
+        kind: object[0],
+        doing: if object[0] == enemy::KIND {
+            Doing::from_code(object[0x30])
+        } else {
+            Doing::Foreign
+        },
+        done: object[0x31],
+        visible: object[1] & 1 == 0,
+        animated: object[1] & 4 != 0,
+        animation: object[9],
+        frame: object[0x0A],
+        steps: object[0x0C],
+        left_steps: object[0x0D],
+        boxes: [object[2], object[3]],
+        place: [0x10, 0x14, 0x18].map(|at| long(object, at)),
+        speed: [0x1C, 0x20, 0x24].map(|at| long(object, at)),
+        screen: [word(object, 0x28), word(object, 0x2C)],
+        energy: word(object, 0x32) as i16,
+        strength: object[0x34],
+        struck: object[0x37],
+        toucher: match word(object, 0x3E) {
+            0 => None,
+            pointer => Some(slot(pointer).map_or(Who::Player, Who::Other)),
+        },
+        behavior: object[0x40],
+        goal: pair(0x60).map(|word| word as i16),
+        pace: word(object, 0x64),
+        distance: pair(0x66).map(|word| word as i16),
+        part: object[0x4A],
+        grip: object[0x4B],
+        timer: object[0x50],
+        second_timer: object[0x51],
+        blinks: (object[0x46], object[0x47]),
+        wandered: (word(object, 0x6C), object[0x6E]),
+    })
+}
+
+fn is_ours(other: &Option<Enemy>) -> bool {
+    other.is_some_and(|enemy| enemy.doing != Doing::Foreign)
 }
 
 /// What the player will find in the next step.
@@ -87,93 +171,230 @@ fn obstacles(ram: &[u8]) -> Vec<Obstacle> {
         .collect()
 }
 
-/// The buttons are those that the original used in each step. All the rest is ours for as long as the player does
-/// things that we have; then we wait, and take the player again from the original.
-pub fn player(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
+/// How many steps were like the original, and the first differences.
+#[derive(Default)]
+struct Tally {
+    steps: u32,
+    wrong: u32,
+    run: u32,
+    longest: u32,
+    begun: u32,
+    states: BTreeMap<String, u32>,
+    waits: BTreeMap<&'static str, u32>,
+}
+
+impl Tally {
+    fn wait(&mut self, why: &'static str) {
+        *self.waits.entry(why).or_insert(0) += 1;
+        self.run = 0;
+    }
+
+    /// Counts a step. Says whether both are the same.
+    fn compare<T: Debug + PartialEq>(
+        &mut self,
+        name: String,
+        what: String,
+        ours: &T,
+        theirs: &T,
+    ) -> bool {
+        self.steps += 1;
+        self.run += 1;
+        self.longest = self.longest.max(self.run);
+        *self.states.entry(name).or_insert(0) += 1;
+        let same = ours == theirs;
+        if !same {
+            self.wrong += 1;
+            self.run = 0;
+            if self.wrong <= 12 {
+                println!("{what}\n  ours   {ours:x?}\n  theirs {theirs:x?}");
+            }
+        }
+        same
+    }
+
+    fn print(&self, who: &str) {
+        let Self { steps, wrong, longest, begun, states, waits, .. } = self;
+        println!(
+            "{who}: {steps} steps played, up to {longest} in a row, begun {begun} times; {wrong} differ"
+        );
+        println!("  what they did: {states:?}");
+        println!("  left out because of: {waits:?}");
+    }
+}
+
+/// What does not change in a round.
+struct Known {
+    players: Rules,
+    enemies: enemy::Rules,
+    ground: Ground,
+}
+
+/// The buttons are those that the original used in each step, and the camera and the objects that we do not have are
+/// its own. All the rest is ours for as long as it does things that we have; then we wait, and begin again from the
+/// original.
+pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
     let mut file = BufReader::new(File::open(path)?);
     let (mut ram, mut before) = (vec![0; RAM], vec![0; RAM]);
-    let mut known: Option<(Rules, Ground)> = None;
-    let mut ours: Option<Fighter> = None;
-    let (mut last, mut after): (_, Option<Fighter>) = (None, None);
-    let (mut steps, mut wrong, mut run, mut longest) = (0, 0, 0, 0);
-    let (mut states, mut waits, mut starts) = (BTreeMap::new(), BTreeMap::new(), 0);
-    while file.read_exact(&mut ram).is_ok() {
-        if ram[MODE] != PLAYING {
-            ours = None;
-            continue;
-        }
-        // Each step waits twice for the picture: when the players have acted, and when the other objects have.
-        if ram[DONE] == 1 {
+    let mut known: Option<Known> = None;
+    let mut world: Option<World> = None;
+    // Whether the player of our world goes on from the step before.
+    let mut playing = false;
+    let mut last = None;
+    let (mut player, mut enemies) = (Tally::default(), Tally::default());
+    // The record before was a part of a step.
+    let mut used = None;
+    loop {
+        if used != last {
             std::mem::swap(&mut ram, &mut before);
+            used = last;
+        }
+        if file.read_exact(&mut ram).is_err() {
+            break;
+        }
+        if ram[MODE] != PLAYING {
+            (world, last) = (None, None);
             continue;
         }
         let count = word(&ram, COUNT);
-        if ram[DONE] != PLAYERS_DONE || last == Some(count) {
-            continue;
-        }
-        last = Some(count);
-        // What the players had done in the step before, by the time that the others acted.
-        let left = std::mem::replace(&mut after, read(&ram).ok()).filter(|_| ours.is_some());
-        let follows = count == word(&before, COUNT).wrapping_add(1);
-        let object = &ram[PLAYER..PLAYER + 0x80];
-        let (number, round) = (object[0x50], word(&ram, ROUND));
-        if known.as_ref().is_none_or(|(_, ground)| ground.round != round) {
-            known = Some((Rules::read(rom, number)?, Ground::read(rom, round)?));
-        }
-        let Some((rules, ground)) = &known else { continue };
-        let theirs = read(&ram);
-        let contact = match before[PLAYER + 0x7C] {
-            _ if left.is_some_and(|left| left.has_fallen()) => Err("a fall out of the street"),
-            _ if left.is_some() && left != read(&before).ok() => Err("moved by another object"),
-            0 => Ok(Contact::None),
-            2 => Ok(Contact::Landed),
-            3 => Err("a grab"),
-            _ => Err("a hit received"),
+        let camera = CAMERA.map(|at| word(&ram, at) as i16);
+        let around = |ground, obstacles| Around {
+            ground,
+            obstacles,
+            camera,
+            steps: count,
+            easy: word(&ram, LEVEL) == 0,
         };
-        match (theirs, contact, ours.filter(|_| follows)) {
-            (Ok(theirs), Ok(contact), Some(mut fighter)) => {
-                let (map, width) = ground.map();
-                if ram[GROUND..GROUND + map.len()] != *map
-                    || word(&ram, GROUND_WIDTH) as usize != width
-                {
-                    return Err("the floor is another one".into());
-                }
-                let obstacles = obstacles(&before);
-                let camera = word(&ram, CAMERA_X) as i16;
-                let around = Around { ground, obstacles: &obstacles, camera, contact };
-                let pad = Pad { held: object[0x54], pressed: object[0x55] };
-                fighter.step(rules, pad, &around);
-                steps += 1;
-                run += 1;
-                longest = longest.max(run);
-                *states.entry(format!("{:?}", theirs.state)).or_insert(0) += 1;
-                // The place of the animation is another way to say the state and the side.
-                let place = rules.place(fighter.state, fighter.left).map(u16::from);
-                if fighter == theirs && place == Some(word(object, 8)) {
-                    ours = Some(fighter);
-                } else {
-                    wrong += 1;
-                    if wrong <= 5 {
-                        println!(
-                            "step {count}: {pad:x?} {contact:?}\n  ours   {fighter:x?}\n  theirs {theirs:x?}"
-                        );
+        // Each step waits twice for the picture: when the players have acted, and when the other objects have.
+        if ram[DONE] == PLAYERS_DONE && last != Some((count, PLAYERS_DONE)) {
+            let follows = last == Some((count.wrapping_sub(1), 1));
+            last = Some((count, PLAYERS_DONE));
+            let object = &ram[PLAYER..PLAYER + 0x80];
+            let round = word(&ram, ROUND);
+            if known.as_ref().is_none_or(|known| known.ground.round != round) {
+                known = Some(Known {
+                    players: Rules::read(rom, object[0x50])?,
+                    enemies: enemy::Rules::read(rom)?,
+                    ground: Ground::read(rom, round)?,
+                });
+            }
+            let Some(Known { players, ground, .. }) = &known else { continue };
+            let theirs = read(&ram);
+            let ours = world.as_mut().filter(|_| follows);
+            match (theirs, ours) {
+                (Ok(theirs), Some(world)) if playing => {
+                    let (map, width) = ground.map();
+                    if ram[GROUND..GROUND + map.len()] != *map
+                        || word(&ram, GROUND_WIDTH) as usize != width
+                    {
+                        return Err("the floor is another one".into());
                     }
-                    ours = Some(theirs);
+                    let obstacles = obstacles(&before);
+                    let pad = Pad { held: object[0x54], pressed: object[0x55] };
+                    world.move_player(players, pad, &around(ground, &obstacles));
+                    let what = format!("player, step {count}: {pad:x?}");
+                    if !player.compare(format!("{:?}", theirs.state), what, &world.player, &theirs)
+                    {
+                        world.player = theirs;
+                    }
+                }
+                (theirs, world) => {
+                    playing = theirs.is_ok();
+                    player.wait(theirs.err().unwrap_or("nothing: we begin"));
+                    player.begun += u32::from(playing);
+                    let Ok(theirs) = theirs else { continue };
+                    if let Some(world) = world {
+                        world.player = theirs
+                    };
                 }
             }
-            (theirs, contact, _) => {
-                let why = contact.err().or(theirs.err());
-                *waits.entry(why.unwrap_or("nothing: we begin")).or_insert(0) += 1;
-                starts += u32::from(theirs.is_ok() && ours.is_none());
-                run = 0;
-                ours = theirs.ok();
+        } else if ram[DONE] == 1 && last == Some((count, PLAYERS_DONE)) {
+            last = Some((count, 1));
+            // Both parts of the step are here only now.
+            let Some(Known { players, enemies: rules, ground }) = &known else { continue };
+            let acted = read(&before);
+            let Ok(theirs) = read(&ram).and_then(|theirs| acted.map(|_| theirs)) else {
+                (world, playing) = (None, false);
+                continue;
+            };
+            let ours = world.get_or_insert(World {
+                player: theirs,
+                others: [None; OBJECTS],
+                thrown: [None; 5],
+                random: 0,
+            });
+            if let Ok(acted) = acted {
+                ours.player = acted
             }
+            ours.random = long(&before, RANDOM) as u32;
+            ours.thrown = std::array::from_fn(|i| slot(word(&before, THROWN + 2 * i)));
+            let mut foreign = false;
+            for (index, other) in ours.others.iter_mut().enumerate() {
+                let now = read_other(&before, index);
+                if !is_ours(&now) {
+                    foreign |= now.is_some() && index < 32;
+                    *other = now;
+                } else if !is_ours(other) {
+                    enemies.begun += 1;
+                    *other = now;
+                } else if *other != now {
+                    // The player only leaves messages.
+                    let mut told = *other;
+                    if let (Some(told), Some(now)) = (&mut told, now) {
+                        told.struck = now.struck
+                    }
+                    if told != now {
+                        enemies.wait("changed by the original");
+                    }
+                    *other = now;
+                }
+            }
+            let obstacles = obstacles(&before);
+            let around = around(ground, &obstacles);
+            let acting: Vec<bool> = ours.others.iter().map(is_ours).collect();
+            for (index, acts) in acting.iter().enumerate() {
+                if *acts {
+                    ours.act(index, players, rules, &around);
+                } else {
+                    let boxes = ours.others[index].map(|other| other.boxes);
+                    ours.others[index] = read_other(&ram, index).map(|other| Enemy {
+                        boxes: boxes.unwrap_or(other.boxes),
+                        doing: Doing::Foreign,
+                        ..other
+                    });
+                    // It may have touched the player.
+                    if theirs.other == Some(index as Slot) {
+                        let player = &mut ours.player;
+                        if player.other != theirs.other || player.contact != theirs.contact {
+                            (player.contact, player.message) = (theirs.contact, theirs.message);
+                            player.other = theirs.other;
+                        }
+                    }
+                }
+            }
+            ours.draw(rules, camera);
+            for index in (0..OBJECTS).filter(|index| acting[*index]) {
+                let now = read_other(&ram, index);
+                let was = read_other(&before, index).map_or(Doing::Foreign, |enemy| enemy.doing);
+                let what = format!("enemy {index}, step {count}: {was:?} foreign {foreign}");
+                enemies.compare(format!("{was:?}"), what, &ours.others[index], &now);
+                ours.others[index] = now;
+            }
+            if playing && ours.player != theirs {
+                player.wait("moved by another object");
+                if !foreign {
+                    println!(
+                        "player, step {count}: after\n  ours   {:x?}\n  theirs {theirs:x?}",
+                        ours.player
+                    );
+                    player.wrong += 1;
+                }
+            }
+            ours.player = theirs;
+            playing = !theirs.has_fallen() && !theirs.is_lost();
         }
     }
-    println!(
-        "{steps} steps played, up to {longest} in a row, begun {starts} times; {wrong} differ"
-    );
-    println!("  what the player did: {states:?}");
-    println!("  steps left out because of: {waits:?}");
-    if steps > 0 && wrong == 0 { Ok(()) } else { Err("the player does not do the same".into()) }
+    player.print("the player");
+    enemies.print("the enemies");
+    let wrong = player.wrong + enemies.wrong;
+    if player.steps > 0 && wrong == 0 { Ok(()) } else { Err("it is not the same".into()) }
 }

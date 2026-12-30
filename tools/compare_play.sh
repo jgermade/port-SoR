@@ -1,12 +1,14 @@
 #!/bin/bash
-# Compares, step by step, what a player does in our engine and in BlastEm: random play with the three players in the
-# eight rounds of the first game. Usage: tools/compare_play.sh [SEED [FRAMES]]
+# Compares, step by step, what a player and the enemies do in our engine and in BlastEm: random play with the three
+# players in the eight rounds of the first game. All the enemies are of the kind that we have; ENEMY= leaves them alone.
+# Usage: tools/compare_play.sh [SEED [FRAMES]]
 #
-# It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes less than a minute with four processors.
+# It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about a minute with four processors.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export seed=${1:-1} frames=${2:-4000}
 export out=dumps/play core=${BLASTEM:-.tmp/blastem/libblastem.so} viewer=target/release/port-sor-viewer
+export ENEMY=${ENEMY-0x22}
 mkdir -p "$out"
 cargo build --locked --release --quiet -p port-sor-viewer
 
@@ -14,7 +16,9 @@ one() { # PLAYER ROUND
     set -e
     name=$1-$2
     # Each game has its own script.
-    tools/refemu/random_inputs.py "$((seed * 8 + $2))" "$((frames / 2))" "$1" > "$out/$name.txt"
+    # In half of them the player goes nearer to the enemies.
+    close=$(((seed + $2) % 2)); close=${close#0}
+    tools/refemu/random_inputs.py "$((seed * 8 + $2))" "$((frames / 2))" "$1" ${close:+close} > "$out/$name.txt"
     ROUND=$2 python3 tools/refemu/play.py "$core" roms/sor1.zip "$out/$name.txt" "$frames" "$out/$name.wram"
     "$viewer" play roms/sor1.zip "$out/$name.wram"
 }
@@ -23,7 +27,7 @@ run() {
     if (one "$1" "$2") > "$out/$1-$2.log" 2>&1; then result=ok; else result=FAILED; fi
     # They are large, and can be made again.
     rm -f "$out/$1-$2.wram"
-    echo "$result: $1 in round $(($2 + 1)): $(grep -a 'steps played' "$out/$1-$2.log" || tail -n 1 "$out/$1-$2.log")"
+    echo "$result: $1 in round $(($2 + 1)): $(grep -a 'steps played' "$out/$1-$2.log" | paste -sd ' ' || tail -n 1 "$out/$1-$2.log")"
     [ "$result" = ok ]
 }
 export -f one run

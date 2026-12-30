@@ -8,6 +8,8 @@ frames in a row of every so many, the RAM, the memory of the video chip and the 
 
 ROUND=NUMBER, from 0 on, changes the RAM so that the game starts in another round.
 
+ENEMY=KIND, a number, changes the RAM so that all the enemies are of that kind.
+
 It is the second opinion on what MAME says (see tools/crosscheck.sh). The cores are not part of the
 project: the license of Genesis Plus GX is not a free one, and that of BlastEm is the GPL.
 """
@@ -25,6 +27,8 @@ PAD = {"start": 3, "up": 4, "down": 5, "left": 6, "right": 7}
 # Each core puts the buttons of the Mega Drive in its own places of the pad of libretro.
 BUTTONS = {"Genesis Plus GX": {"a": 1, "b": 0, "c": 8}, "BlastEm": {"a": 0, "b": 8, "c": 11}}
 RAM = 0x10000
+# The enemies: where they are, how many, how long each is, and which kinds there are.
+ENEMIES, COUNT, SIZE, KINDS = 0xB900, 32, 0x80, range(0x21, 0x27)
 READS = 0xFB08  # The game counts here how many times it has read the pads.
 
 
@@ -94,6 +98,7 @@ def main():
     frame = 0
     scenes = set()
     start_round = int(os.environ["ROUND"]) if "ROUND" in os.environ else None
+    enemy = int(os.environ.get("ENEMY") or "0", 0)
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
         scenes = {frame + i for frame in range(first, last + 1, every) for i in range(3)}
@@ -119,6 +124,10 @@ def main():
             if start_round is not None and ram[MODE] != PLAYING:
                 # The low byte of the number, in the order of this computer.
                 c.memset(memory + (ROUND + 1 ^ 1), start_round, 1)
+            for at in range(ENEMIES, ENEMIES + COUNT * SIZE, SIZE) if enemy else ():
+                # Only before they begin to do something.
+                if ram[at] in KINDS and ram[at + 0x30] == 0:
+                    c.memset(memory + (at ^ 1), enemy, 1)
             count = int.from_bytes(ram[READS:READS + 2])
             section += count < reads
             reads = count
