@@ -1,0 +1,13 @@
+[package]
+name = "port-sor-viewer"
+description = "Command-line tools to look at what the core reads from a ROM"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+port-sor-core = { path = "../core" }
+
+[lints]
+workspace = true
