@@ -141,7 +141,7 @@ Sending it to a device goes with the playable round.)*
 ### 7 and 8. The other games
 
 Each gets its own plan when it starts. They have other object layouts (see the
-[record](../../RECORD/2026-12-30.phase-0-research.WIP.md)), so how much is shared is unknown.
+record `2026-12-30.phase-0-research`), so how much is shared is unknown.
 
 ## Risks
 
