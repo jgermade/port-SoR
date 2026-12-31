@@ -122,10 +122,12 @@ Sending it to a device goes with the playable round.)*
 
 - [x] Round 2: its scenery, the enemy with axes (kind `$27`) and its boss (kind `$55`).
 - [x] Round 3: its scenery, the three that come together (kind `$2A`) and its boss (kind `$30`).
-- [ ] Rounds 4 to 8, with their bosses.
+- [x] Round 4: its holes, water and what stands in the street, and its boss (kind `$57`).
+- [ ] Rounds 5 to 8, with their bosses.
 - [x] Two players, in the rounds that there are: what they do to each other, the enemies and bosses that come only for two, and
       one going on when the other has no lives left.
-- [ ] Continues, the second player who joins in the middle, the names of the best ones, and the duel of the last round.
+- [x] Continues: the question, coming back, and the end of the game, for one player and for two.
+- [ ] The second player who joins in the middle, the names of the best ones, and the duel of the last round.
 - [ ] The other screens and both endings.
 
 ### 6. Widescreen and mods

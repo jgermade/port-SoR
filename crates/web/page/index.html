@@ -51,7 +51,7 @@
 <body>
 <form id="menu">
   <h1>port-SoR</h1>
-  <p>Rounds 1 to 3 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
+  <p>Rounds 1 to 4 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
   <input type="file" id="file" aria-label="ROM">
   <fieldset><legend>Player</legend>
     <label><input type="radio" name="character" value="0" checked><span>Axel</span></label>
@@ -74,6 +74,7 @@
     <label><input type="radio" name="round" value="0" checked><span>1</span></label>
     <label><input type="radio" name="round" value="1"><span>2</span></label>
     <label><input type="radio" name="round" value="2"><span>3</span></label>
+    <label><input type="radio" name="round" value="3"><span>4</span></label>
   </fieldset>
   <button id="begin" disabled>Play</button>
   <p id="error" role="alert"></p>
@@ -86,6 +87,7 @@
   <p id="keys"><kbd>←↑↓→</kbd> walk · <kbd>X</kbd> hit · <kbd>C</kbd> jump · <kbd>Z</kbd> police · <kbd>Enter</kbd> pause · or a gamepad</p>
   <p id="keys-first" hidden>First: <kbd>←↑↓→</kbd> walk · <kbd>,</kbd> hit · <kbd>.</kbd> jump · <kbd>/</kbd> police · <kbd>Enter</kbd> pause</p>
   <p id="keys-second" hidden>Second: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk · <kbd>F</kbd> hit · <kbd>G</kbd> jump · <kbd>H</kbd> police · or a gamepad. With two gamepads, one each</p>
+  <p>When it asks <em>Continue</em>: up or down to choose, and hit to answer.</p>
   <div id="touch"><div id="pad"></div><div id="buttons"><div data-bit="64">police</div><div data-bit="16">hit</div><div data-bit="32">jump</div></div></div>
 </main>
 <script type="module">

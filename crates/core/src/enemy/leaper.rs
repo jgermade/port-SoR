@@ -136,7 +136,9 @@ impl Enemy {
     pub(super) fn come_near(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.animated = true;
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             self.begin_to_player(rules, STAND, scene.player);
             (self.left_steps, self.pace) = (1, 0x200);
         }
@@ -252,6 +254,7 @@ impl Enemy {
             if self.is_far() {
                 return;
             }
+            // It jumps even if there is nobody.
             self.choose_target(scene);
             self.animated = false;
             scene.orders.ask(noise::JUMP);

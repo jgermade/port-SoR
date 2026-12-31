@@ -1,7 +1,7 @@
 //! What there is in the third round besides those who fight: a beach, at night.
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, Rules, Scene, Touch, Who, X, random, set_whole,
+    DEPTH, Doing, Enemy, HEIGHT, Rules, Scene, Touch, X, random, set_whole,
     thing::{ANY, PIECES, free},
     whole,
 };
@@ -272,12 +272,7 @@ impl Enemy {
                     self.solid = false;
                     scene.orders.ask(noise::TYRE);
                     self.leave(scene);
-                    let to_left = match self.toucher {
-                        Some(Who::Other(slot)) => {
-                            scene.others[usize::from(slot)].is_some_and(|by| by.left())
-                        }
-                        who => scene.fighter(who).animation & 2 != 0,
-                    };
+                    let to_left = self.is_hit_to_left(scene);
                     let mut place = self.place.map(|at| i32::from(whole(at)) << 16);
                     set_whole(&mut place[HEIGHT], whole(self.place[HEIGHT]) - TOP);
                     for [left, right, up] in rules.beach.tyres.into_iter().rev() {
@@ -294,21 +289,25 @@ impl Enemy {
                 }
                 _ => {}
             },
-            _ => {
-                self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0x8800);
-                self.advance_all();
-                let (floor, level) = self.floor(scene.around, [0; 3]);
-                if floor != Floor::Air {
-                    set_whole(&mut self.place[HEIGHT], level as i16);
-                    self.animated = true;
-                    self.timer += 1;
-                    if self.timer >= 2 {
-                        return false;
-                    }
-                    self.speed[HEIGHT] = -self.speed[HEIGHT] >> 1;
-                    scene.orders.ask(noise::TYRE);
-                }
+            _ => return self.bounce_away(scene),
+        }
+        true
+    }
+
+    /// Something that was hit flies, and touches the floor once. Says whether it is still there.
+    pub(super) fn bounce_away(&mut self, scene: &mut Scene) -> bool {
+        self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0x8800);
+        self.advance_all();
+        let (floor, level) = self.floor(scene.around, [0; 3]);
+        if floor != Floor::Air {
+            set_whole(&mut self.place[HEIGHT], level as i16);
+            self.animated = true;
+            self.timer += 1;
+            if self.timer >= 2 {
+                return false;
             }
+            self.speed[HEIGHT] = -self.speed[HEIGHT] >> 1;
+            scene.orders.ask(noise::TYRE);
         }
         true
     }

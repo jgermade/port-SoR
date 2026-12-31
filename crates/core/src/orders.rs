@@ -33,12 +33,18 @@ pub mod noise {
     pub const FOOD: u8 = 0xBB;
     /// Another life.
     pub const LIFE: u8 = 0xBE;
+    /// Another answer is chosen, of those of who has no lives left.
+    pub const CHOICE: u8 = 0xB9;
+    /// The music of the end, when nobody goes on.
+    pub const GAME_OVER: u8 = 0x82;
     /// The time is over.
     pub const TIME_OVER: u8 = 0xBF;
     /// A barrel breaks.
     pub const BREAK: u8 = 0xC0;
     /// A cone flies away.
     pub const CONE: u8 = 0xC1;
+    /// A cone of the bridge flies away.
+    pub const CONE_OF_BRIDGE: u8 = 0xC5;
     /// Points, or another call to the police.
     pub const PRIZE: u8 = 0xC7;
     /// Tyres that are hit, and that touch the floor.
@@ -59,10 +65,14 @@ pub mod noise {
     pub const BOSS_CRY: u8 = 0xDA;
     /// Its boomerang is thrown, or comes back.
     pub const BOOMERANG: u8 = 0xB5;
+    /// The one of the fourth round breathes fire.
+    pub const BREATH: u8 = 0xB6;
     /// Claws go through the air.
     pub const CLAWS: u8 = 0xB4;
     /// The player hits the boomerang.
     pub const BOOMERANG_FALLS: u8 = 0xB7;
+    /// A post flies away.
+    pub const POST: u8 = 0xB7;
     /// The car of the police comes, and stops.
     pub const CAR: u8 = 0xCE;
     /// See [`CAR`].

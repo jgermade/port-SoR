@@ -45,7 +45,9 @@ impl Enemy {
     pub(super) fn go_around(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
             self.animated = true;
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             self.begin_to_player(rules, STAND, scene.player);
             (self.left_steps, self.pace, self.timer) = (1, 0x200, 96);
         }
@@ -107,7 +109,12 @@ impl Enemy {
         }
         if matches!(
             scene.player.state,
-            State::Lie | State::Die | State::Dead | State::Stunned | State::Knocked
+            State::Lie
+                | State::Die
+                | State::Dead
+                | State::Stunned
+                | State::Knocked
+                | State::ArmedBackAttack
         ) {
             return self.go(Doing::Wander);
         }
@@ -138,7 +145,10 @@ impl Enemy {
         }
         self.timer = self.timer.wrapping_sub(1);
         if self.timer & 0x80 != 0
-            || matches!(scene.player.state, State::Knocked | State::Caught | State::Thrown)
+            || matches!(
+                scene.player.state,
+                State::Knocked | State::ArmedBackAttack | State::Caught | State::Thrown
+            )
         {
             return self.go(Doing::Decide);
         }

@@ -5,7 +5,7 @@ use crate::{
     progress::{PIECES, Progress},
 };
 use port_sor_core::{
-    enemy::{self, Doing, Enemy, Who, beach, boss, kind, strongman, thing, trio},
+    enemy::{self, Doing, Enemy, Who, beach, boss, bridge, fiery, kind, strongman, thing, trio},
     ground::Ground,
     orders::Orders,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
@@ -117,6 +117,7 @@ pub fn read(ram: &[u8], seat: usize) -> Result<Fighter, &'static str> {
         here: true,
         counted: ram[HERE] >> seat & 1 != 0,
         gone: false,
+        no_shadow: false,
         number: object[0x50],
         climbs: has(0x59, 6),
         shakes: false,
@@ -224,7 +225,8 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
     let only = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| who(word(object, at));
     let arrow = object[0] == thing::kind::ARROW;
-    let armed = matches!(object[0], kind::KNIFER | kind::BATTER);
+    // Who has not found a weapon is a common one from then on.
+    let armed = matches!(object[0], kind::KNIFER | kind::BATTER | kind::COMMON);
     let all = (object[0] != 0).then(|| Enemy {
         kind: object[0],
         doing: if object[0] == police::KIND {
@@ -252,7 +254,9 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
             _ if enemy => target(who(0x42)),
             strongman::KIND => target(who(0x5C)),
             enemy::shutter::KIND => target(who(0x42)),
-            kind if boss::is_boss(kind) || kind == boss::BOOMERANG => target(who(0x64)),
+            kind if boss::is_boss(kind) || matches!(kind, boss::BOOMERANG | fiery::FIRE) => {
+                target(who(0x64))
+            }
             _ => 0,
         },
         behavior: object[0x40],
@@ -329,6 +333,7 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
             holder: None,
             ..common
         }),
+        kind if bridge::is_here(kind) => all.map(|common| Enemy { part: object[0x0B], ..common }),
         police::CAR | police::FIRE | police::ROCKETS => {
             all.map(|common| read_police_object(object, common))
         }
@@ -424,6 +429,7 @@ fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
 
 /// Those of the end of a round use the bytes of the others for other things.
 fn read_boss(object: &[u8], common: Enemy) -> Enemy {
+    let fiery = object[0] == fiery::KIND;
     let own = boss::is_boss(object[0]);
     let kept = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| who(word(object, at));
@@ -436,7 +442,7 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
             hold: object[0x66],
             plan: object[0x67],
             wait: object[0x78],
-            coming: kept(own, 0x5C),
+            coming: kept(own, if fiery { 0x79 } else { 0x5C }),
             near: object[0x6A] & 1 != 0,
             barred: object[0x77] != 0,
             weave: object[0x6B],
@@ -449,8 +455,11 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
             pair: kept(own, 0x5D),
             other: slot(word(object, 0x5E)).filter(|_| own && object[0x5D] != 0),
             told: own && object[0x58] != 0,
-            chosen: (own && object[0] == enemy::clawed::KIND && word(object, 0x72) == 0xB880)
+            chosen: ((fiery || object[0] == enemy::clawed::KIND) && word(object, 0x72) == 0xB880)
                 .into(),
+            keeps: fiery && object[0x74] != 0,
+            pause: kept(fiery, 0x68),
+            lay: fiery && object[0x4B] & 1 != 0,
             warned: own && object[0x56] & 1 != 0,
             still: if own && object[0x30] == 0xA {
                 [word(object, 0x54), object[0x76].into()]

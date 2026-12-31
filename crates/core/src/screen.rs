@@ -87,10 +87,14 @@ const CALL_STEPS: u8 = 8;
 const SECOND: [u16; 15] =
     [0x10, 0x12, 5, 0x13, 0x13, 0, 0x1D, 0x15, 0x10, 0, 0x13, 0x14, 1, 0x12, 0x14];
 const LETTERS: u16 = 0x7C0;
+/// Two words, and how many letters they have.
+const GAME: (u32, usize) = (0x1_1758, 4);
+const OVER: (u32, usize) = (0x1_1760, 4);
 const NOTHING: u16 = 0x6D7;
 /// Sprites that say which round it is, and that the time is over.
 const ROUND_LETTERS: (u32, usize) = (0x1_079A, 11);
 const TIME_LETTERS: (u32, usize) = (0x1_0A6E, 8);
+const END_LETTERS: (u32, usize) = (0x1_0BB8, 8);
 const PLANES: [usize; 2] = [0xC000, 0xE000];
 const WINDOW: usize = 0xD000;
 const SPRITES: usize = 0xF000;
@@ -146,6 +150,8 @@ pub struct Screen {
     kept: Colors,
     /// The cells of the waves, and where those that are seen begin.
     waves: (Vec<u16>, Option<usize>),
+    /// The moment of the water below the bridge.
+    ripple: usize,
     /// The list and the piece that are being unpacked, and its cells.
     unpacking: Option<((u8, u8), Vec<u8>)>,
     /// Steps until the call to the second player changes, and whether it is seen.
@@ -158,7 +164,7 @@ pub struct Screen {
     animations: BTreeMap<(u32, u8), Option<Animation>>,
     covers: [[u16; 4]; 2],
     /// Which round it is, and that the time is over.
-    pub(crate) letters: [Vec<[u16; 4]>; 2],
+    pub(crate) letters: [Vec<[u16; 4]>; 3],
 }
 
 fn word_at(rom: &Rom, address: u32) -> Result<u16, DataError> {
@@ -222,13 +228,14 @@ impl Screen {
             enemies: [NO_COLORS, NO_COLORS, 0],
             kept: [0; COLORS],
             waves: (Vec::new(), None),
+            ripple: 0,
             unpacking: None,
             calling: (CALL_STEPS, false),
             named: [false; 2],
             over: [(CALL_STEPS, false); 2],
             animations: BTreeMap::new(),
             covers: [cover(COVER)?, cover(COVER + 8)?],
-            letters: [round_letters, letters(TIME_LETTERS)?],
+            letters: [round_letters, letters(TIME_LETTERS)?, letters(END_LETTERS)?],
         };
         for (place, data) in &round.cells {
             screen.put(*place, data);
@@ -275,13 +282,14 @@ impl Screen {
             enemies: [NO_COLORS; 3],
             kept: [0; COLORS],
             waves: (Vec::new(), None),
+            ripple: 0,
             unpacking: None,
             calling: (0, false),
             named: [false; 2],
             over: [(CALL_STEPS, false); 2],
             animations: BTreeMap::new(),
             covers: [[0; 4]; 2],
-            letters: [Vec::new(), Vec::new()],
+            letters: [Vec::new(), Vec::new(), Vec::new()],
         }
     }
 
@@ -564,7 +572,11 @@ impl Screen {
     }
 
     /// The call to the second player comes and goes.
-    pub fn call_second(&mut self) {
+    /// Not while the first one is asked whether they go on.
+    pub fn call_second(&mut self, asked: bool) {
+        if asked {
+            return self.clear_name(1);
+        }
         let (left, seen) = &mut self.calling;
         *left -= 1;
         if *left != 0 {
@@ -584,6 +596,7 @@ impl Screen {
         let bands = match self.round {
             0 => [&[(0, 0)][..], &[(0, 0)]],
             2 => [&[(0, 1), (96, 0)][..], &[(0, 2), (96, 1), (144, 0)]],
+            crate::police::BRIDGE => [&[(0, 0)][..], &[(0, 1)]],
             _ => [&[(0, 0)][..], &[(0, 2)]],
         };
         // Where the far plane has the ground too, both of them shake.
@@ -598,6 +611,37 @@ impl Screen {
             }
         }
         debug_assert_eq!(BLOCK, 2);
+        if self.round == crate::police::BRIDGE {
+            self.move_water(-x >> 1);
+        }
+    }
+
+    /// The far plane of the fourth round has water, whose lines go to one side and the other.
+    fn move_water(&mut self, x: i16) {
+        const SHORE: usize = 98;
+        const LINES: usize = 32;
+        /// Those that are further move the half.
+        const FAR: usize = 8;
+        for line in 0..SHORE {
+            self.put_word(SCROLL + 4 * line + 2, x as u16);
+        }
+        for line in 0..LINES {
+            let moment = (self.ripple + line) % LINES;
+            // In quarters of a pixel. The last line does not move.
+            let ahead = match moment {
+                _ if line == LINES - 1 => 0,
+                ..16 => 8 + moment,
+                _ => 38 - moment,
+            } as i16
+                / 4;
+            let ahead = if line < FAR { -ahead >> 1 } else { -ahead };
+            self.put_word(SCROLL + 4 * (SHORE + line) + 2, (x + ahead) as u16);
+        }
+        self.ripple = (self.ripple + 1) % LINES;
+        // Nothing of the far plane is seen below.
+        for line in SHORE + LINES..HEIGHT {
+            self.put_word(SCROLL + 4 * line + 2, 0);
+        }
     }
 
     /// Puts some lines of a plane where they are seen.
@@ -608,7 +652,8 @@ impl Screen {
         let plane = &self.planes[number];
         let [left, top] = [x, y].map(|at| usize::from(at.max(0) as u16));
         for down in (top + lines.start) / 8..=(top + lines.end - 1) / 8 {
-            for across in left / 8..=left / 8 + WIDTH / 8 {
+            // One more, because some lines of the far plane may move to it.
+            for across in left / 8..=left / 8 + WIDTH / 8 + 1 {
                 let mut cell = plane.cell(across, down).unwrap_or(0);
                 if let (1, (cells, Some(from))) = (number, &self.waves)
                     && let Some(row) = (down % 32).checked_sub(WAVE_ROW)
@@ -679,8 +724,8 @@ impl Screen {
         players: [&Fighter; 2],
         scores: [u32; 2],
     ) -> Result<(), DataError> {
-        /// Two words of four letters, and between them a cell with nothing.
-        const WORDS: [(u32, usize); 2] = [(0x1_1758, 0), (0x1_1760, 5)];
+        /// Between them there is a cell with nothing.
+        const WORDS: [(u32, usize); 2] = [(GAME.0, 0), (OVER.0, 5)];
         const WORDS_AT: [usize; 2] = [0x02, 0x36];
         for (seat, _) in
             players.into_iter().enumerate().filter(|(_, player)| player.gone && !player.counted)
@@ -703,6 +748,57 @@ impl Screen {
             }
         }
         Ok(())
+    }
+
+    /// Takes everything of a player out of the bar.
+    pub fn forget(&mut self, seat: usize) {
+        self.named[seat] = false;
+        self.clear_name(seat);
+    }
+
+    /// Some letters of the ROM in the bar, counting bytes from the first cell of the second row.
+    fn write_word(&mut self, rom: &Rom, at: usize, word: (u32, usize)) -> Result<(), DataError> {
+        for (i, address) in (word.0..).take(word.1).enumerate() {
+            let [letter] = rom.array::<1>(address).ok_or(DataError { address })?;
+            let at = at + 2 * i;
+            self.put_word(WINDOW + 128 * (1 + at / 80) + at % 80, LETTERS + u16::from(letter));
+        }
+        Ok(())
+    }
+
+    /// The words that say that a player does not go on.
+    pub fn say_over(&mut self, rom: &Rom, seat: usize) -> Result<(), DataError> {
+        const FIRST: [usize; 2] = [0x52, 0x86];
+        self.write_word(rom, FIRST[seat], GAME)?;
+        self.write_word(rom, FIRST[seat] + 10, OVER)
+    }
+
+    /// Asks a player without lives whether they go on, so many times yet. The other answer is a new game if there has
+    /// only been one player.
+    pub fn ask(&mut self, rom: &Rom, seat: usize, times: u8, new: bool) -> Result<(), DataError> {
+        const FIRST: [usize; 2] = [0x06, 0x3A];
+        const CONTINUE: (u32, usize) = (0x54EC, 8);
+        const NEW: (u32, usize) = (0x54F8, 3);
+        let first = FIRST[seat];
+        self.write_word(rom, first, CONTINUE)?;
+        self.put_word(WINDOW + 128 + first + 0x12, DIGITS + u16::from(times));
+        if new {
+            self.write_word(rom, first + 80, NEW)?;
+            self.write_word(rom, first + 88, GAME)
+        } else {
+            self.write_word(rom, first + 80, GAME)?;
+            self.write_word(rom, first + 90, OVER)
+        }
+    }
+
+    /// The mark next to the answer that is chosen.
+    pub fn mark_answer(&mut self, seat: usize, no: bool, hidden: bool) {
+        const FIRST: [usize; 2] = [0x02, 0x36];
+        const MARK: u16 = 0x7E7;
+        for (row, chosen) in [(1, !no), (2, no)] {
+            let cell = if chosen && !hidden { MARK } else { NOTHING };
+            self.put_word(WINDOW + 128 * row + FIRST[seat], cell);
+        }
     }
 
     /// The energy of a player. The cell that is partly full is another one for each of them.

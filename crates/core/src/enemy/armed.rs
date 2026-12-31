@@ -37,7 +37,9 @@ impl Enemy {
     pub(super) fn run_past(&mut self, rules: &Rules, scene: &mut Scene) {
         const PACE: u16 = 0x500;
         if self.first(0) {
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             if !core::mem::replace(&mut self.armed, true)
                 && !self.take_weapon(thing::kind::KNIFE, scene)
             {
@@ -77,11 +79,18 @@ impl Enemy {
     pub(super) fn come_armed(&mut self, rules: &Rules, scene: &mut Scene) {
         let knife = self.kind == kind::KNIFER;
         if self.first(0) {
-            self.choose_target(scene);
-            self.animated = true;
+            // The one with a bat gets ready before looking for somebody.
+            if !knife {
+                (self.animated, self.pace) = (true, 0x280);
+            }
+            if !self.choose_target(scene) {
+                return;
+            }
+            if knife {
+                (self.animated, self.pace) = (true, 0x240);
+            }
             self.begin_to_player(rules, self.walking(), scene.player);
             self.left_steps = 1;
-            self.pace = if knife { 0x240 } else { 0x280 };
         }
         let weapon = match (knife, self.behavior) {
             (true, _) => thing::kind::KNIFE,

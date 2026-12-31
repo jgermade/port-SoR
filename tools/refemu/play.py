@@ -19,7 +19,9 @@ LOG_ORDERS=1 changes the ROM so that the sounds that the game asks for are in th
 BOT=SEED has the players go to the enemies and hit them, so that rounds end; the buttons of the script count until the
 game begins. If there are two, they go to each other too now and then. They have nine lives, or LIVES=NUMBER, or
 LIVES=NUMBER,NUMBER if they do not have the same.
-CALLS=NUMBER gives them calls to the police, and they use them. CONTINUES=NUMBER, that they may continue so many times.
+CALLS=NUMBER gives them calls to the police, and they use them. CONTINUES=NUMBER, that they may continue so many times,
+and that nobody writes their name in the list of the best ones. With CONTINUES=NUMBER,YES they say yes more or less
+often: YES is from 0 to 1, and 0.7 if there is none.
 
 ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
 what is heard.
@@ -59,11 +61,17 @@ READS = 0xFB08  # The game counts here how many times it has read the pads.
 LIVES, CALLS = 0xFF20, 0xFF21
 # Two words, one for each player.
 CONTINUES = 0xFF1A
+# The last place of the list of the best ones. Whoever is above it writes their name, which takes a while.
+LAST_BEST = 0xFFB6
+# In what is left of a player without lives: they have to say whether they go on.
+ASKED = 4, 8, 13
 # The enemies, and those of the end of a round.
 FIGHTERS = {*range(0x20, 0x2B), 0x30, *range(0x55, 0x5D)}
 # The scene that counts the points of a round, and what comes before it.
 COUNTING = 0x18, 0x1A
 DONE = 0xFA00  # 1 when a step has ended.
+# The kinds of the floor, how many bytes a row has, and where the ROM says how high each kind is.
+FLOOR, FLOOR_WIDTH, FLOOR_LEVELS = 0xA000, 0xE02E, 0xFC38
 
 
 class SystemInfo(c.Structure):
@@ -179,13 +187,17 @@ def main():
     things = int(os.environ.get("THINGS") or "0")
     put = 0
     calls = int(os.environ.get("CALLS") or "0")
-    continues = os.environ.get("CONTINUES")
+    # How many times NUMBER,YES makes them choose again when they are about to say no.
+    continues, yes = ((os.environ.get("CONTINUES") or ",").split(",") + [""])[:2]
+    continues, yes = continues or None, float(yes or 0.7)
     # Whether the first round has begun. After it the others follow.
     begun = False
     lives = [int(number) for number in (os.environ.get("LIVES") or "9").split(",")]
     # Each player has other dice, and the buttons that they have down.
     dice = [random.Random(int(os.environ["BOT"]) + seat * 1000) for seat in (0, 1)] if "BOT" in os.environ else None
     alone = [set(), set()]
+    # How long each one has been at the same place, and where.
+    still, been = [0, 0], [0, 0]
     sound = [] if "SOUND" in os.environ else None
     if "SCENES" in os.environ:
         first, last, every = map(int, os.environ["SCENES"].split(":"))
@@ -221,11 +233,31 @@ def main():
             for at, byte in new.items() | {(0, kind)}:
                 c.memset(memory + (place + at ^ 1), byte, 1)
 
+        def is_hole(ram, x, depth):
+            word = lambda at: int.from_bytes(ram[at:at + 2])
+            pair = ram[(FLOOR + depth // 8 * word(FLOOR_WIDTH) + x // 16) % RAM]
+            level = int.from_bytes(ram[FLOOR_LEVELS:FLOOR_LEVELS + 4]) + 2 * (pair & 15 if x % 16 >= 8 else pair >> 4)
+            return rom[level] >= 0x10
+
         def play_alone(ram, seat, dice):
             """Chooses the buttons of a player that go down for the next step."""
             word = lambda at: int.from_bytes(ram[at:at + 2])
             here = PLAYERS[seat]
+            if ram[here] != 1:
+                # They are asked whether they go on, and take a while to say it. Most of the times they do.
+                if ram[here + 0x30] not in ASKED or dice.random() > 0.02:
+                    return set()
+                no = ram[here + 0x63]
+                return {dice.choice(["up", "down"] if no and dice.random() < yes else ["b", "start", "c", "up", "up"])}
             x, depth = word(here + 0x10), word(here + 0x14)
+            # Something in the way: they try other things for a while.
+            still[seat] = still[seat] + 1 if x == been[seat] else max(0, still[seat] - 30)
+            been[seat] = x
+            if still[seat] > 200:
+                return dice.choice([{"right"}, {"c", "right"}, {"up"}, {"down"}, {"b", "right"}, {"left"}, {"b"}])
+            # The holes of the fourth round are all at the front.
+            if any(is_hole(ram, x + ahead, depth + 24) for ahead in (-40, 0, 40)):
+                return {"up", dice.choice(["b", "right"])}
             enemies = [(abs(word(at + 0x10) - x) + 2 * abs(word(at + 0x14) - depth), at)
                        for at in range(ENEMIES, ENEMIES + COUNT * SIZE, SIZE)
                        if ram[at + 1] & 1 == 0 and ram[at] in FIGHTERS]
@@ -267,6 +299,7 @@ def main():
                 if continues is not None:
                     for seat in (0, 1):
                         c.memset(memory + (CONTINUES + 2 * seat + 1 ^ 1), int(continues), 1)
+                    c.memset(memory + LAST_BEST, 0x3F, 4)
                 if calls and not begun:
                     for seat in (0, 1):
                         c.memset(memory + (CALLS + 3 * seat ^ 1), calls, 1)

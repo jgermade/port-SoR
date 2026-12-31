@@ -5,8 +5,8 @@
 //! [`Enemy::second_timer`] is what its holder says, see [`order`].
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, beach, boss, clawed,
-    set_whole, shutter, strongman, whole,
+    DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, beach, boss, bridge,
+    clawed, fiery, set_whole, shutter, strongman, whole,
 };
 use crate::{
     DataError,
@@ -160,7 +160,7 @@ pub(super) struct Things {
     gust: [[i16; 4]; 4],
     winds: [i16; 6],
     /// What each number in [`Enemy::points`] means.
-    points: [u32; 24],
+    points: [u32; 25],
 }
 
 impl Things {
@@ -226,17 +226,24 @@ impl Things {
 
 /// The animations of the shadows go with the others.
 pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
-    ANIMATIONS.into_iter().chain(police::ANIMATIONS).chain(beach::ANIMATIONS).chain([
-        (SHADOW, SHADOWS),
-        (shutter::KIND, shutter::ANIMATIONS),
-        (boss::KIND, boss::ANIMATIONS),
-        (boss::BOOMERANG, boss::ANIMATIONS),
-        (clawed::KIND, clawed::ANIMATIONS),
-        (clawed::CLAWS, clawed::ANIMATIONS),
-        (clawed::ECHO, clawed::ANIMATIONS),
-        (strongman::KIND, strongman::ANIMATIONS),
-        (strongman::ARMS, strongman::ANIMATIONS),
-    ])
+    ANIMATIONS
+        .into_iter()
+        .chain(police::ANIMATIONS)
+        .chain(beach::ANIMATIONS)
+        .chain(bridge::ANIMATIONS)
+        .chain([
+            (SHADOW, SHADOWS),
+            (shutter::KIND, shutter::ANIMATIONS),
+            (boss::KIND, boss::ANIMATIONS),
+            (boss::BOOMERANG, boss::ANIMATIONS),
+            (fiery::KIND, fiery::ANIMATIONS),
+            (fiery::FIRE, fiery::ANIMATIONS),
+            (clawed::KIND, clawed::ANIMATIONS),
+            (clawed::CLAWS, clawed::ANIMATIONS),
+            (clawed::ECHO, clawed::ANIMATIONS),
+            (strongman::KIND, strongman::ANIMATIONS),
+            (strongman::ARMS, strongman::ANIMATIONS),
+        ])
 }
 
 /// Whether a kind is one of those that are here.
@@ -299,6 +306,7 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
         SHADOW | SPARK => &[(0, Appear), (1, Lie)],
         ARROW => &[(0, Appear), (1, Show), (2, Shown), (3, Hidden), (4, Rest)],
         kind if is_prize(kind) => &[(0, Appear), (1, Drop), (2, Lie)],
+        kind if bridge::is_here(kind) => bridge::OWN,
         kind => beach::own(kind),
     }
 }
@@ -444,6 +452,9 @@ impl Enemy {
     pub(super) fn act_as_thing(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
         if beach::is_here(self.kind) {
             return self.act_at_beach(rules, scene);
+        }
+        if bridge::is_here(self.kind) {
+            return self.act_on_bridge(rules, scene);
         }
         // In some rounds the street has things that would cover them.
         const COVERED: [bool; 8] = [false, true, false, true, true, true, false, false];
@@ -950,12 +961,7 @@ impl Enemy {
                 Touch::Struck | Touch::Thrown(true) => {
                     self.solid = false;
                     self.leave(scene);
-                    let left = match self.toucher {
-                        Some(Who::Other(slot)) => {
-                            scene.others[usize::from(slot)].is_some_and(|by| by.animation & 2 != 0)
-                        }
-                        who => scene.fighter(who).animation & 2 != 0,
-                    };
+                    let left = self.is_hit_to_left(scene);
                     let (speed, animation) = if left { (-4, 2) } else { (4, 4) };
                     set_whole(&mut self.speed[X], speed);
                     set_whole(&mut self.speed[HEIGHT], -9);
@@ -1159,7 +1165,8 @@ impl Enemy {
         let (place, stays) = match &owner {
             Some(owner) => (owner.place, !owner.no_shadow),
             None if matches!(self.toucher, Some(Who::Player(_))) => {
-                (scene.fighter(self.toucher).place, true)
+                let player = scene.fighter(self.toucher);
+                (player.place, !player.no_shadow)
             }
             None => ([0; 3], true),
         };
@@ -1236,7 +1243,7 @@ pub(super) mod tests {
     };
 
     pub const NOTHING: Pad = Pad { held: 0, pressed: 0 };
-    const HIT: Pad = Pad { held: button::B, pressed: button::B };
+    pub const HIT: Pad = Pad { held: button::B, pressed: button::B };
     const RIGHT: Pad = Pad { held: button::RIGHT, pressed: 0 };
 
     /// The floor is at 160, and the hands are 10 pixels ahead and 40 up. Weapons hit in the frame 1.

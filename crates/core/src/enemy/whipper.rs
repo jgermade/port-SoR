@@ -97,8 +97,10 @@ impl Enemy {
         /// In the third count, besides the steps, whether they looked to different sides.
         const DIFFERENT: u8 = 1 << 1;
         if self.first(0) {
+            if !self.choose_target(scene) {
+                return;
+            }
             self.animated = true;
-            self.choose_target(scene);
             self.begin_to_player(rules, STAND, scene.player);
             (self.left_steps, self.pace) = (1, 0x180);
             (self.timer, self.second_timer, self.third_timer) = (2, 0x50, 0x50);

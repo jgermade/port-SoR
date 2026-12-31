@@ -8,6 +8,7 @@ use crate::{
 use port_sor_core::{
     enemy::Doing,
     game::{Game, Moment, Setup, Start},
+    last::{Left, Question},
     orders::{Orders, noise},
     palette::rgb,
     player::Pad,
@@ -31,6 +32,9 @@ const LEVEL: usize = 0xFFC6;
 const LIVES: usize = 0xFF20;
 /// Extra lives that the points have given.
 const EXTRA: usize = 0xFF26;
+/// The low bytes of how many times each player may go on without lives, and of the option that says with how many.
+const CONTINUES: [usize; 2] = [0xFF1B, 0xFF1D];
+const OPTION: usize = 0xFFCB;
 const WAVE: usize = 0xFB1B;
 const CAMERA: [usize; 2] = [0xE002, 0xE00E];
 const TIME: [usize; 2] = [0xFB01, 0xFB59];
@@ -69,6 +73,8 @@ fn begin(rom: &Rom, ram: &[u8]) -> Result<Game, Box<dyn Error>> {
         }),
         gone: [0, 1]
             .map(|seat| (ram[TWO] == 3 && ram[HERE] >> seat & 1 == 0).then(|| score(ram, seat))),
+        continues: CONTINUES.map(|at| ram[at]),
+        lives_again: 2 * ram[OPTION] + 1,
     };
     println!("{setup:x?}");
     Ok(Game::new(rom.clone(), setup)?)
@@ -105,6 +111,28 @@ fn fields(ours: &str, theirs: &str) -> String {
     wrong.map(|(ours, theirs)| format!("{ours} |{theirs}")).collect::<Vec<_>>().join("; ")
 }
 
+/// What a player without lives left waits for.
+fn read_left(object: &[u8]) -> Left {
+    const WITHOUT_LIVES: u8 = 0xF;
+    if object[0] != WITHOUT_LIVES {
+        return Left::Nothing;
+    }
+    let state = object[0x30];
+    let question = Question {
+        alone: state < 6,
+        no: object[0x63] != 0,
+        mark: (object[0x60], object[0x62] != 0),
+    };
+    match state {
+        0 => Left::Begins,
+        4 | 8 | 13 => Left::Asked(question),
+        5 | 9 | 14 => Left::Answered(question),
+        10 | 15 => Left::Waits,
+        2 | 6 => Left::Done,
+        _ => Left::Ends(object[0x60]),
+    }
+}
+
 /// What is not the same, in a few lines.
 fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<String> {
     let mut all = Vec::new();
@@ -126,6 +154,10 @@ fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<
             tell(format!("player {seat}"), format!("{ours:x?}"), format!("{player:x?}"));
         } else if ram[PLAYER + 0x80 * seat] != 1 {
             tell(format!("player {seat} is here"), ours.here.to_string(), false.to_string());
+            let theirs = read_left(&ram[PLAYER + 0x80 * seat..][..0x80]);
+            tell(format!("player {seat}"), format!("{:?}", game.left[seat]), format!("{theirs:?}"));
+            let continues = ram[CONTINUES[seat]].to_string();
+            tell(format!("continues {seat}"), game.continues[seat].to_string(), continues);
         }
     }
     for index in 0..OBJECTS {
@@ -162,7 +194,7 @@ fn orders(ram: &[u8], before: u16) -> Orders {
 fn noted(ours: &Orders) -> Orders {
     let mut all = Orders::default();
     let written = |number: &u8| {
-        (0x81..0xA0).contains(number) && *number != noise::COUNT_MUSIC
+        (0x81..0xA0).contains(number) && ![noise::COUNT_MUSIC, noise::GAME_OVER].contains(number)
             || [noise::TIME_OVER, noise::HUSH].contains(number)
     };
     ours.iter().filter(|number| !written(number)).for_each(|number| all.ask(number));
@@ -284,7 +316,8 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
     let mut file = BufReader::new(File::open(path)?);
     let mut ram = vec![0; RAM];
     let mut game: Option<Game> = None;
-    let mut pads = [Pad::default(); 2];
+    // The buttons of the last steps. Sometimes the recording does not see the end of a step.
+    let mut pads: BTreeMap<u16, [Pad; 2]> = BTreeMap::new();
     // The step in which the players have acted.
     let mut acted = None;
     let mut played = 0;
@@ -317,7 +350,13 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         if ram[DONE] != 1 {
             // Sometimes the recording has a step before the players act, and not after that.
             if acted != Some(count) {
-                pads = PADS.map(|at| Pad { held: ram[at], pressed: ram[at + 1] });
+                let now = [0, 1].map(|seat| {
+                    // Who has no lives left does not keep them.
+                    let playing = ram[PLAYER + 0x80 * seat] == 1;
+                    let at = if playing { PADS[seat] } else { HELD[seat] };
+                    Pad { held: ram[at], pressed: ram[at + 1] }
+                });
+                pads.insert(count, now);
             }
             if ram[DONE] == PLAYERS_DONE {
                 acted = Some(count);
@@ -330,20 +369,23 @@ pub fn follow(rom: Rom, path: &str, scenes: Option<&str>) -> Result<(), Box<dyn 
         last = Some(count);
         let Some(ours) = &mut game else {
             game = Some(begin(&rom, &ram)?);
+            pads.clear();
             played += 1;
             asked = word(&ram, ORDERS);
             continue;
         };
         let mut heard = Orders::default();
         while ours.steps != count && ours.moment != Moment::Over {
-            ours.step(pads)?;
+            let next = ours.steps.wrapping_add(1);
+            let now = pads.range(..=next).next_back().map(|(_, pads)| *pads);
+            ours.step(now.unwrap_or_default())?;
             noted(&ours.orders).iter().for_each(|number| heard.ask(number));
         }
         if ours.moment == Moment::Over {
-            // The original goes on for some steps with nobody.
-            println!("nobody has lives left at step {count}");
+            println!("the game is over at step {count}");
             break;
         }
+        pads = pads.split_off(&count);
         pictures.compare(played - 1, ours)?;
         let mut all = differences(ours, &ram, &mut missing);
         // Without notes there is nothing to compare.

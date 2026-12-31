@@ -3,6 +3,7 @@
 
 use port_sor_core::{
     game,
+    last::Left,
     player::{Pad, button},
     rom::{Game, Rom},
     sound::Sound,
@@ -73,6 +74,8 @@ fn the_first_round_is_played() {
             steps: 0,
             players: [Some(game::Start { player, lives: 3, score: 0, calls: 1, extra: 0 }), None],
             gone: [None; 2],
+            continues: [0; 2],
+            lives_again: 3,
         };
         let mut game = game::Game::new(rom.clone(), setup).unwrap();
         let mut sum = 0xCBF2_9CE4_8422_2325_u64;
@@ -103,6 +106,11 @@ fn start(player: u8, lives: u8) -> Option<game::Start> {
     Some(game::Start { player, lives, score: 0, calls: 1, extra: 0 })
 }
 
+fn setup(round: u16, level: u8, players: [Option<game::Start>; 2], times: u8) -> game::Setup {
+    let (gone, continues) = ([None; 2], [times; 2]);
+    game::Setup { round, level, random: 0, steps: 0, players, gone, continues, lives_again: 3 }
+}
+
 fn mix(sum: &mut u64, number: u32) {
     *sum = (*sum ^ u64::from(number)).wrapping_mul(0x100_0000_01B3);
 }
@@ -113,9 +121,9 @@ fn mix(sum: &mut u64, number: u32) {
 fn two_play() {
     let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
     let rom = Rom::load(&file).unwrap();
-    let sums = [(0, [0, 1]), (1, [1, 2]), (2, [2, 0])].map(|(round, players)| {
+    let sums = [(0, [0, 1]), (1, [1, 2]), (2, [2, 0]), (3, [0, 2])].map(|(round, players)| {
         let players = players.map(|player| start(player, 3));
-        let setup = game::Setup { round, level: 1, random: 0, steps: 0, players, gone: [None; 2] };
+        let setup = setup(round, 1, players, 0);
         let mut game = game::Game::new(rom.clone(), setup).unwrap();
         let mut sum = 0xCBF2_9CE4_8422_2325_u64;
         for step in 0..1500 {
@@ -132,7 +140,12 @@ fn two_play() {
         }
         sum
     });
-    let right = [0xE9BE_5A99_BADC_8823, 0x3FF3_A907_2FD6_5E86, 0xB7DE_E3B8_EA4A_4552];
+    let right = [
+        0xE9BE_5A99_BADC_8823,
+        0x3FF3_A907_2FD6_5E86,
+        0xB7DE_E3B8_EA4A_4552,
+        0x5951_5F9C_A94A_14A2,
+    ];
     assert_eq!(sums, right, "{sums:#x?}");
 }
 
@@ -143,8 +156,7 @@ fn it_is_over_when_both_have_no_lives_left() {
     let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
     let rom = Rom::load(&file).unwrap();
     let players = [start(0, 1), start(2, 4)];
-    let setup = game::Setup { round: 0, level: 3, random: 0, steps: 0, players, gone: [None; 2] };
-    let mut game = game::Game::new(rom, setup).unwrap();
+    let mut game = game::Game::new(rom, setup(0, 3, players, 0)).unwrap();
     let mut here = vec![[true; 2]];
     for _ in 0..60_000 {
         game.step([Pad::default(); 2]).unwrap();
@@ -158,4 +170,47 @@ fn it_is_over_when_both_have_no_lives_left() {
     }
     assert_eq!(game.moment, game::Moment::Over);
     assert_eq!(here[..2], [[true; 2], [false, true]]);
+}
+
+/// Nobody plays, and who is asked whether they go on says yes, then changes the answer.
+#[test]
+#[cfg_attr(not(has_sor1), ignore = "needs the user's ROM in roms/sor1.zip")]
+fn who_has_no_lives_left_may_go_on() {
+    let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
+    let rom = Rom::load(&file).unwrap();
+    let mut game = game::Game::new(rom, setup(0, 3, [start(0, 0), None], 2)).unwrap();
+    let press = |pressed| [Pad { held: pressed, pressed }, Pad::default()];
+    let wait = |game: &mut game::Game, found: fn(&game::Game) -> bool| {
+        for _ in 0..30_000 {
+            if found(game) {
+                return;
+            }
+            game.step([Pad::default(); 2]).unwrap();
+        }
+        panic!("it never comes");
+    };
+    let is_asked = |game: &game::Game| matches!(game.left[0], Left::Asked(_));
+    wait(&mut game, is_asked);
+    assert!(!game.world.player.here && !game.world.player.gone);
+    let time = game.time.0;
+    for _ in 0..500 {
+        game.step([Pad::default(); 2]).unwrap();
+    }
+    assert_eq!((is_asked(&game), game.time.0), (true, time), "it waits for as long as it takes");
+    game.step(press(button::B)).unwrap();
+    game.step([Pad::default(); 2]).unwrap();
+    assert_eq!((game.left[0], game.continues), (Left::Nothing, [1, 2]));
+    let player = &game.world.player;
+    assert_eq!((player.here, player.lives, player.score), (true, 3, 0));
+    wait(&mut game, is_asked);
+    game.step(press(button::DOWN)).unwrap();
+    game.step(press(button::START)).unwrap();
+    game.step([Pad::default(); 2]).unwrap();
+    assert!(game.world.player.gone);
+    let mut steps = 0;
+    while game.moment != game::Moment::Over {
+        game.step(press(button::B)).unwrap();
+        steps += 1;
+    }
+    assert_eq!((steps, game.continues), (258, [0, 2]));
 }

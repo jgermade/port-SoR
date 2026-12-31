@@ -56,7 +56,7 @@ async function check(browser, name, options) {
   });
   // Each round can be begun, and its picture is another one.
   const seen = [before];
-  for (const round of [2, 3]) {
+  for (const round of [2, 3, 4]) {
     await page.reload();
     await page.setInputFiles('#file', path.join(root, 'roms/sor1.zip'));
     await page.waitForFunction(() => !document.getElementById('begin').disabled);

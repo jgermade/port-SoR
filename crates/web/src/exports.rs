@@ -8,6 +8,9 @@ use port_sor_core::{
 };
 use std::cell::RefCell;
 
+/// Times that each player may go on when they have no lives left, as in the original.
+const CONTINUES: u8 = 3;
+
 thread_local! {
     static PLAYER: RefCell<Player> = RefCell::default();
 }
@@ -39,7 +42,8 @@ exports! {
     fn start(round: u16, first: u8, second: u8, level: u8, lives: u8, random: u32) -> bool { |player| {
         let start = |character| Start { player: character, lives, score: 0, calls: 1, extra: 0 };
         let players = [Some(first), (usize::from(second) < PLAYERS.len()).then_some(second)].map(|it| it.map(start));
-        player.start(Setup { round, level, random, steps: 0, players, gone: [None; 2] })
+        let (gone, continues, lives_again) = ([None; 2], [CONTINUES; 2], lives);
+        player.start(Setup { round, level, random, steps: 0, players, gone, continues, lives_again })
     } }
     /// A step: see [`Player::step`].
     fn step(first: u8, second: u8) -> u8 { |player| player.step([first, second]) }

@@ -6,7 +6,9 @@
 mod armed;
 pub mod beach;
 pub mod boss;
+pub mod bridge;
 pub mod clawed;
+pub mod fiery;
 mod holder;
 mod juggler;
 mod leaper;
@@ -791,6 +793,9 @@ fn negate_whole(value: &mut i32) {
     set_whole(value, pixels);
 }
 
+/// The bit of what an enemy that stops has done if there is no player. The police leave it too.
+const NOBODY: u8 = 1 << 1;
+
 impl Enemy {
     /// An object that has done nothing yet.
     pub fn new(kind: u8, doing: Doing) -> Self {
@@ -997,6 +1002,7 @@ impl Enemy {
         match self.kind {
             kind if boss::is_boss(kind) => return self.act_as_boss(rules, scene),
             boss::BOOMERANG => return self.act_as_boomerang(rules, scene),
+            fiery::FIRE => return self.act_as_flame(rules, scene),
             clawed::CLAWS => return self.act_as_claws(scene),
             clawed::ECHO => return self.act_as_echo(),
             strongman::KIND => return self.act_as_strongman(rules, scene),
@@ -1033,10 +1039,9 @@ impl Enemy {
             Doing::Decide if self.kind == kind::HOLDER => self.go_behind(rules, scene),
             Doing::Decide if self.kind == kind::THROWER => self.go_around(rules, scene),
             Doing::Decide => {
-                if self.kind != kind::LEAPER {
-                    self.choose_target(scene);
+                if self.kind == kind::LEAPER || self.choose_target(scene) {
+                    (self.doing, self.done) = rules.decision(self);
                 }
-                (self.doing, self.done) = rules.decision(self);
             }
             Doing::Hurt if self.kind == kind::WHIPPER => self.suffer(rules, scene),
             Doing::Down if self.kind == kind::LEAPER => self.begin_to_fall(rules, scene),
@@ -1119,9 +1124,10 @@ impl Enemy {
         }
         (self.visible, self.behavior) = (true, self.behavior & !BEHIND);
         self.have_values_of_kind(rules, scene);
-        self.choose_target(scene);
-        self.doing = Doing::Decide;
         self.begin(rules, STAND, false);
+        if self.choose_target(scene) {
+            self.doing = Doing::Decide;
+        }
         // Some hide until the player is near.
         let hides = [(kind::COMMON, 4), (kind::LEAPER, 3), (kind::WHIPPER, 1)];
         self.visible = !hides.contains(&(self.kind, self.behavior & 15));
@@ -1153,12 +1159,18 @@ impl Enemy {
     }
 
     /// Waiting for the fire of the police. Those that it does not touch look at the player for a while.
+    /// Waits for the police, for the pepper, or until there is some player.
     fn stop(&mut self, rules: &Rules, scene: &mut Scene) {
         const SURPRISED: u8 = 0xC;
         if scene.around.police.is_none() {
-            if self.has_done(1) {
-                self.done |= 1;
-                return self.go(Doing::Decide);
+            if self.done & NOBODY != 0 {
+                if self.first(0) {
+                    self.animated = false;
+                }
+                if [0, 1].iter().any(|seat| scene.see_fighter(*seat).counted) {
+                    self.go(Doing::Decide);
+                }
+                return;
             }
             if self.first(0) {
                 self.animated = true;
@@ -1347,7 +1359,9 @@ impl Enemy {
 
     fn stalk(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             (self.timer, self.pace, self.animated) = (80, 0x280, true);
             self.begin_to_player(rules, STAND, scene.player);
             (self.frame, self.left_steps) = (1, 1);
@@ -1371,7 +1385,9 @@ impl Enemy {
         use crate::player::State;
         const FAST: u8 = 2;
         if self.first(0) {
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             self.animated = true;
             self.begin_to_player(rules, STAND, scene.player);
             (self.pace, self.timer) = (0x400, 96);
@@ -1954,15 +1970,19 @@ impl Enemy {
         true
     }
 
-    /// Looks for the player that is nearer along the street.
-    fn choose_target(&mut self, scene: &mut Scene) {
+    /// Looks for the player that is nearer along the street. If there is nobody, it stops until there is.
+    fn choose_target(&mut self, scene: &mut Scene) -> bool {
         let far = |seat| self.distance_along(scene.see_fighter(seat));
         self.target = match [0, 1].map(|seat| scene.see_fighter(seat).counted) {
-            [false, false] => return,
+            [false, false] => {
+                (self.doing, self.done) = (Doing::Stop, NOBODY);
+                return false;
+            }
             [true, true] => u8::from(far(1) <= far(0)),
             [_, second] => second.into(),
         };
         scene.turn_to(self.target);
+        true
     }
 
     /// Who has the points when it dies: the player who has touched it, or who touched or threw what did.

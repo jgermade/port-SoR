@@ -783,4 +783,21 @@ mod tests {
         assert_eq!(after(true), Some(Doing::Stalk));
         assert_eq!(after(false), Some(Doing::Decide));
     }
+
+    #[test]
+    fn the_enemies_stop_until_there_is_somebody() {
+        let mut world = two(100);
+        let mut enemy = enemy::tests::enemy(300);
+        (enemy.doing, enemy.done) = (Doing::Decide, 0);
+        world.others[0] = Some(enemy);
+        let players = (world.player, world.mate);
+        (world.player, world.mate) = (Fighter::absent(), Fighter::absent());
+        for _ in 0..50 {
+            step(&mut world, NOTHING);
+        }
+        assert_eq!(doing(&world, 0), Some(Doing::Stop));
+        (world.player, world.mate) = players;
+        step(&mut world, NOTHING);
+        assert_eq!(doing(&world, 0), Some(Doing::Decide));
+    }
 }

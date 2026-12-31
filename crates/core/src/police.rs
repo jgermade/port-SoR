@@ -54,7 +54,7 @@ const GONE: u16 = 0x220;
 /// Heights and depths of the car. In the round of the bridge it is somewhere else.
 const CAR_PLACE: [i16; 2] = [0x40, 0xA8];
 const CAR_ON_BRIDGE: i16 = 0x20;
-const BRIDGE: u16 = 3;
+pub(crate) const BRIDGE: u16 = 3;
 /// Rounds, a bit for each, in which the scene goes in front of the street.
 const IN_FRONT: u8 = 0b0011_1010;
 /// Flames that there are to each side of the first one, and the one that burns whoever is left.

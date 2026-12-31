@@ -172,7 +172,9 @@ impl Enemy {
     fn come_juggling(&mut self, rules: &Rules, scene: &mut Scene) {
         const FAR: i16 = 0x6C;
         if self.first(0) {
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             self.take_axes(scene);
             if !self.is_seen() {
                 return self.go(Doing::Wander);
@@ -516,6 +518,10 @@ impl Enemy {
             touch => {
                 if touch != Touch::None {
                     self.tell_that_it_hits(scene);
+                }
+                if ![0, 1].iter().any(|seat| scene.see_fighter(*seat).counted) {
+                    self.go(Doing::Drop);
+                    return true;
                 }
                 self.done &= !(1 << STRUCK);
             }

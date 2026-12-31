@@ -8,7 +8,7 @@ use crate::{
     boxes::{BoxNumber, Owner, Volume},
     cast,
     enemy::{
-        self, Doing, Enemy, Who, boss, strongman, struck,
+        self, Doing, Enemy, Who, boss, fiery, strongman, struck,
         thing::{self, kind, order},
     },
     ground::{Floor, Ground},
@@ -51,6 +51,7 @@ const OVER_FROM: u8 = 0x70;
 const OVERS: usize = 15;
 const OVER_CLAWED: u32 = 0x4BAA;
 const OVER_STRONGMAN: u32 = 0x4BE6;
+const OVER_FIERY: u32 = 0x4B32;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
@@ -435,7 +436,7 @@ pub struct Rules {
     edges: Vec<u8>,
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
-    over_boss: [[[[i8; 2]; FRAMES]; 2]; 3],
+    over_boss: [[[[i8; 2]; FRAMES]; 2]; 4],
     /// The same over the other player, by who that is, and whether it is the other one who moves.
     over_mate: Vec<Option<(bool, OverMate)>>,
     /// The same, from the enemy that throws the player.
@@ -533,6 +534,7 @@ impl Rules {
                 [over(OVER_CLAWED, 6)?, over(OVER_CLAWED, 24)?],
                 [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
                 [over(OVER_STRONGMAN, 6)?, over(OVER_STRONGMAN, 24)?],
+                [over(OVER_FIERY, 6)?, over(OVER_FIERY, 24)?],
             ],
             over_mate: (0..OVERS as u32).map(over_mate).collect::<Result<_, _>>()?,
             thrown: over(OVER, 14)?,
@@ -575,6 +577,8 @@ pub struct Fighter {
     pub counted: bool,
     /// They have played, and have no lives left.
     pub gone: bool,
+    /// They are asked whether they go on, or the game ends. Until then the shadow that they had stays a step more.
+    pub no_shadow: bool,
     /// 0 is Axel, 1 is Adam and 2 is Blaze.
     pub number: u8,
     /// What they are doing.
@@ -826,6 +830,7 @@ impl Fighter {
             here: true,
             counted: true,
             gone: false,
+            no_shadow: false,
             number: 0,
             state: State::Stand,
             left: false,
@@ -919,7 +924,7 @@ impl Fighter {
     }
 
     /// Comes from above, at the start of a round or with another life. Only the lives and the points stay.
-    pub(crate) fn come_in(&mut self, rules: &Rules, camera: i16, seat: usize) {
+    pub(crate) fn come_in(&mut self, rules: &Rules, ground: &Ground, camera: i16, seat: usize) {
         const SAFE: u8 = 48;
         const DEPTHS_IN: [i16; 2] = [64, 32];
         *self = Self {
@@ -932,6 +937,13 @@ impl Fighter {
         self.place = [camera, DEPTHS_IN[seat], 0].map(|at| i32::from(at) << 16);
         self.speed[HEIGHT] = 3 * ONE / 2;
         self.change(rules, State::Fall);
+        self.go_in_front(ground);
+    }
+
+    /// Who fell through a hole only begins to come down in the next step, in which they may walk.
+    pub(crate) fn wait_above(&mut self, rules: &Rules) {
+        self.speed = [0; 3];
+        self.change(rules, State::Stand);
     }
 
     /// A spark where a hit has touched somebody, unless they are behind.
@@ -948,6 +960,7 @@ impl Fighter {
             return;
         }
         let mut spark = Enemy::new(thing::kind::SPARK, Doing::Appear);
+        spark.in_front = self.in_front;
         spark.timer = self.damage_of(rules) >> 4;
         spark.place = self.place.map(|at| i32::from(whole(at)) << 16);
         if let Some([along, up]) = offsets.map(|all| all[usize::from(rules.number)]) {
@@ -983,10 +996,9 @@ impl Fighter {
         self.state == State::Dead && self.down_steps <= 1
     }
 
-    /// Whether the next step takes the last life from them.
-    pub(crate) fn is_out(&self) -> bool {
-        let after = if self.energy == 0 { self.lives } else { one_less(self.lives) };
-        self.is_lost() && self.lives == 0 || self.has_fallen() && after == 0
+    /// Whether the next step begins another life, or ends the game for them.
+    pub(crate) fn loses_life(&self) -> bool {
+        self.is_lost() || self.has_fallen()
     }
 
     /// Whether they call the police in this step.
@@ -2083,6 +2095,7 @@ impl Fighter {
         let path = match (self.animation & !3, self.passing_back) {
             (OVER_ENEMY, back) if enemy::ends_round(enemy.kind) => {
                 let list = match enemy.kind {
+                    fiery::KIND => 3,
                     strongman::KIND => 2,
                     boss::KIND => 1,
                     _ => 0,
@@ -2483,7 +2496,7 @@ pub(crate) mod tests {
             ends: vec![0x11; codes / 2],
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
-            over_boss: [[[[30, -20]; FRAMES]; 2]; 3],
+            over_boss: [[[[30, -20]; FRAMES]; 2]; 4],
             thrown: [[0; 2]; FRAMES],
             // The first hit has it 30 pixels ahead and 50 up.
             sparks: core::array::from_fn(|place| (place == 4).then_some([[30, -50]; 3])),
@@ -2524,6 +2537,7 @@ pub(crate) mod tests {
             here: true,
             counted: true,
             gone: false,
+            no_shadow: false,
             number: 0,
             climbs: false,
             shakes: false,
@@ -2717,7 +2731,7 @@ pub(crate) mod tests {
     #[test]
     fn comes_in_from_above_with_the_same_points() {
         let mut lost = Fighter { score: 1200, lives: 2, energy: 0, armed: 8, ..fighter() };
-        lost.come_in(&rules(0), 500, 0);
+        lost.come_in(&rules(0), &Ground::flat(Floor::Still, 160), 500, 0);
         assert_eq!((lost.score, lost.lives, lost.energy, lost.armed), (1200, 2, ENERGY, 0));
         assert_eq!(lost.place.map(whole), [500, 64, 0]);
         assert_eq!((lost.state, lost.returning, lost.safe), (State::Fall, true, Some(48)));
@@ -2772,14 +2786,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn who_loses_the_last_life_is_out_in_the_next_step() {
+    fn a_life_ends_on_the_floor_or_below_it() {
         let lost = Fighter { state: State::Dead, down_steps: 1, ..fighter() };
-        assert!(Fighter { lives: 0, ..lost }.is_out());
-        assert!(!Fighter { lives: 1, ..lost }.is_out());
-        assert!(!Fighter { lives: 0, ..fighter() }.is_out());
-        // A fall takes one that is still counted.
-        let fallen = Fighter { place: [0, 0, 448 * ONE], energy: 5, ..fighter() };
-        assert!(Fighter { lives: 1, ..fallen }.is_out());
-        assert!(!Fighter { lives: 2, ..fallen }.is_out());
+        assert!(lost.loses_life());
+        assert!(!Fighter { down_steps: 2, ..lost }.loses_life());
+        assert!(!fighter().loses_life());
+        assert!(Fighter { place: [0, 0, 448 * ONE], ..fighter() }.loses_life());
     }
 }

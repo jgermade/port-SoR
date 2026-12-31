@@ -183,7 +183,9 @@ impl Enemy {
     /// Goes to its place, with the others.
     fn take_place(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             self.animated = true;
             self.begin_to_player(rules, STAND, scene.player);
             self.frame = 1;

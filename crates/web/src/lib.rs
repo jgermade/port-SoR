@@ -12,7 +12,7 @@ use port_sor_core::{
 pub mod exports;
 
 /// The rounds that can be played.
-pub const ROUNDS: u16 = 3;
+pub const ROUNDS: u16 = 4;
 
 /// Everything that the page sees.
 #[derive(Default)]
@@ -157,6 +157,8 @@ mod tests {
         steps: 0,
         players: [Some(Start { player: 0, lives: 3, score: 0, calls: 1, extra: 0 }), None],
         gone: [None; 2],
+        continues: [0; 2],
+        lives_again: 3,
     };
 
     #[test]

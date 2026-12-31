@@ -25,8 +25,10 @@ impl Enemy {
     /// What it does when it decides: going near the player.
     pub(super) fn go_behind(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
+            if !self.choose_target(scene) {
+                return;
+            }
             self.animated = true;
-            self.choose_target(scene);
             self.begin_to_player(rules, STAND, scene.player);
             (self.pace, self.left_steps, self.timer) = (0x200, 1, 80);
         }
@@ -68,7 +70,9 @@ impl Enemy {
 
     pub(super) fn sneak(&mut self, rules: &Rules, scene: &mut Scene) {
         if self.first(0) {
-            self.choose_target(scene);
+            if !self.choose_target(scene) {
+                return;
+            }
             (self.steps, self.pace) = (3, 0x480);
         }
         if !self.is_behind(scene.player) {

@@ -1,11 +1,12 @@
 //! The enemy at the end of the first round, and its boomerang, and what those of other rounds share with it.
 //!
-//! The program has four of these enemies, which share most of their code; two are here, and the other one is in
-//! [`super::clawed`]. The states of the first one are at `$016CE4`, and those of the boomerang at `$017262`. When it is alone it follows plans: it goes round the player, throws
+//! The program has four of these enemies, which share most of their code; the others that are here are in
+//! [`super::clawed`] and [`super::fiery`]. The states of the first one are at `$016CE4`, and those of the boomerang at `$017262`. When it is alone it follows plans: it goes round the player, throws
 //! the boomerang, and waits for it to come back.
 
 use super::{
-    DEPTH, Doing, Enemy, HEIGHT, LAST, Rules, STAND, Scene, Touch, Who, X, clawed, noise, thing,
+    DEPTH, Doing, Enemy, HEIGHT, LAST, Rules, STAND, Scene, Touch, Who, X, clawed, fiery, noise,
+    thing,
 };
 use crate::{
     DataError,
@@ -23,7 +24,7 @@ pub(super) const ANIMATIONS: u32 = 0x2_E8B4;
 
 /// The first of the four kinds that share the tables, which have a value for each one.
 const FIRST: u8 = 0x55;
-const HERE: usize = 2;
+const HERE: usize = 3;
 const STRENGTHS: u32 = 0x1_7F26;
 const ENERGIES: u32 = 0x1_7F2A;
 const POINTS: u32 = 0x1_6564;
@@ -50,7 +51,7 @@ const STRIKE: u8 = 4;
 const HURT: u8 = 8;
 const HELD: u8 = 0xC;
 const HELD_BEHIND: u8 = 0x10;
-const LIFTED: u8 = 0x14;
+pub(super) const LIFTED: u8 = 0x14;
 const FALLING: u8 = 0x18;
 const LYING: u8 = 0x1C;
 const UPSIDE_DOWN: u8 = 0x20;
@@ -131,7 +132,7 @@ impl Tables {
             *hand = rom.array(address).ok_or(DataError { address })?;
         }
         Ok(Self {
-            values: [Values::read(rom, 0)?, Values::read(rom, 1)?],
+            values: [Values::read(rom, 0)?, Values::read(rom, 1)?, Values::read(rom, 2)?],
             in_hands: rom.array(IN_HANDS).ok_or(DataError { address: IN_HANDS })?,
             hands,
         })
@@ -197,15 +198,21 @@ pub struct Memory {
     pub other: Option<Slot>,
     /// The other one has already told everybody that both have no energy.
     pub told: bool,
-    /// The player that the one with claws has chosen.
+    /// The player that the one with claws, or the one with fire, has chosen.
     pub chosen: u8,
+    /// The one with fire goes on with that one until it has run.
+    pub keeps: bool,
+    /// Steps until the one with fire does something else.
+    pub pause: u8,
+    /// The one with fire was on the floor in the step before.
+    pub lay: bool,
 }
 
 /// What the values of the program are for each kind.
 pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
     use Doing::*;
     match kind {
-        KIND | clawed::KIND => &[
+        KIND | clawed::KIND | fiery::KIND => &[
             (0, Arrive),
             (1, Decide),
             (2, Hit),
@@ -219,6 +226,7 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
             (0xA, Stop),
         ],
         clawed::CLAWS | clawed::ECHO => &[(0, Carried)],
+        fiery::FIRE => &[(0, Carried), (1, Fly)],
         BOOMERANG => &[(0, Carried), (1, Fly), (2, ComeBack), (3, Bounce)],
         _ => &[],
     }
@@ -226,12 +234,12 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
 
 /// Whether a kind is one of these enemies, or of what they have.
 pub fn is_here(kind: u8) -> bool {
-    is_boss(kind) || matches!(kind, BOOMERANG | clawed::CLAWS | clawed::ECHO)
+    is_boss(kind) || matches!(kind, BOOMERANG | clawed::CLAWS | clawed::ECHO | fiery::FIRE)
 }
 
 /// Whether a kind is one of these enemies.
 pub fn is_boss(kind: u8) -> bool {
-    matches!(kind, KIND | clawed::KIND)
+    matches!(kind, KIND | clawed::KIND | fiery::KIND)
 }
 
 /// Whom one of these enemies looks at in the rest of a step: the player, or what has just hit it.
@@ -270,10 +278,20 @@ impl Enemy {
         if clawed {
             self.stop_dodging();
         }
+        let fiery = self.kind == fiery::KIND;
+        if fiery {
+            // It only hurts when it falls on somebody.
+            self.strength = 0;
+        }
         match self.doing {
             Doing::Arrive => self.begin_as_boss(rules, scene),
             Doing::Decide if clawed => self.plan_with_claws(rules, scene),
             Doing::Hit if clawed => self.strike_with_claws(rules, scene),
+            Doing::Decide if fiery => self.plan_with_fire(rules, scene),
+            Doing::Hit if fiery => self.strike_with_fire(rules, scene),
+            Doing::Overturned if fiery => self.fall_on_player(rules, scene),
+            Doing::Lifted if fiery => self.fall_from_behind(rules, scene),
+            Doing::Rolled if fiery => self.fall_to_front(rules, scene),
             Doing::Decide => self.plan(rules, scene),
             Doing::Hit => self.punch_as_boss(rules, scene),
             Doing::Hurt => self.fly_back(rules, scene),
@@ -308,6 +326,7 @@ impl Enemy {
         self.boss.attacker = Some(Who::Player(police.by_second.into()));
         self.boss.still = [STEPS[usize::from(police.by_second)], IN_THE_AIR];
         (self.boss.hold, self.boss.plan, self.boss.near) = (0, plan::START, false);
+        self.boss.pause = 0;
         (self.doing, self.animated) = (Doing::Stop, false);
         true
     }
@@ -409,10 +428,10 @@ impl Enemy {
         if self.behavior != 0 {
             self.find_other(scene);
         }
-        self.target = if self.kind == clawed::KIND {
-            self.choose_for_claws(scene).0
-        } else {
-            self.choose_player(scene)
+        self.target = match self.kind {
+            clawed::KIND => self.choose_for_claws(scene).0,
+            fiery::KIND => self.choose_with_fire(scene),
+            _ => self.choose_player(scene),
         };
         scene.turn_to(self.target);
         if scene.stage.flags & flag::LAST != 0 {
@@ -423,6 +442,9 @@ impl Enemy {
         }
         (self.visible, self.animated, self.stays) = (true, true, true);
         (self.energy, self.strength, self.boss.strength) = (energy.into(), strength, strength);
+        if self.kind == fiery::KIND {
+            self.strength = 0;
+        }
         self.boss.floor = self.place[HEIGHT];
         self.attributes = LOOKS;
         if self.kind == clawed::KIND {
@@ -1096,6 +1118,7 @@ impl Enemy {
         const HIDDEN: u8 = 0x5A;
         self.timer = self.timer.wrapping_sub(1);
         if self.energy > 0 {
+            self.boss.lay = self.kind == fiery::KIND;
             if self.timer == 0 {
                 self.be_alone(rules);
             }
@@ -1125,7 +1148,7 @@ impl Enemy {
     }
 
     /// Falls a bit faster. Says whether it touches the floor.
-    fn sink(&mut self) -> bool {
+    pub(super) fn sink(&mut self) -> bool {
         if self.is_down() {
             return true;
         }
@@ -1135,7 +1158,7 @@ impl Enemy {
     }
 
     /// Goes where a throw puts it.
-    fn be_moved(&mut self, rules: &Rules, moment: usize, looks_away: bool, sign: i16) {
+    pub(super) fn be_moved(&mut self, rules: &Rules, moment: usize, looks_away: bool, sign: i16) {
         let [along, up] = rules.boss.of(self.kind).moved[moment].map(i16::from);
         if looks_away {
             self.animation |= 2;
@@ -1160,7 +1183,7 @@ impl Enemy {
     }
 
     /// The end of a step of a throw.
-    fn go_on_flying(&mut self, rules: &Rules, scene: &mut Scene) {
+    pub(super) fn go_on_flying(&mut self, rules: &Rules, scene: &mut Scene) {
         self.timer = self.timer.wrapping_sub(1);
         if self.timer != 0 {
             return self.slide_on();
@@ -1297,7 +1320,7 @@ impl Enemy {
         }
         self.timer = self.timer.wrapping_sub(1);
         if self.timer == 0 {
-            self.boss.plan = plan::START;
+            (self.boss.plan, self.boss.pause) = (plan::START, 0);
             return self.be_alone(rules);
         }
         self.animated = false;
