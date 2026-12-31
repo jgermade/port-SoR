@@ -199,7 +199,7 @@ enum Turn {
 /// A player begins another life, and all the enemies fall.
 fn come_back(world: &mut World, seat: usize, rules: &Rules, around: &Around) {
     world.fighter_mut(seat).come_in(rules, around.ground, around.camera[0], seat);
-    world.knock_all();
+    world.knock_all(around.ground.round >= stage::LIFT);
     world.end_player(seat as u8);
 }
 
@@ -243,6 +243,15 @@ fn player_part(
         }
         return Turn::Back;
     }
+    let pad = match &mut world.stage.leaves {
+        Some(left) => {
+            let player = if seat == 0 { &mut world.player } else { &mut world.mate };
+            let (pad, ends) = player.leave(pad, left);
+            world.stage.ends |= ends;
+            pad
+        }
+        None => pad,
+    };
     let stays = world.move_one(seat as u8, rules, pad, around);
     let player = world.fighter_mut(seat);
     if *extra < EXTRA_LIVES && player.score >= life_points(*extra) {
@@ -702,7 +711,7 @@ impl Game {
             steps: self.steps,
             easy: self.level == 0,
             police: None,
-            alone: false,
+            alone: self.camera.is_busy(&self.world.stage),
         };
         let stage = &mut self.world.stage;
         let mut caller = None;
@@ -715,7 +724,10 @@ impl Game {
         }
         if caller.is_some() {
             // The picture does not shake any more.
-            (self.camera.shakes, self.camera.place[1]) = (0, 0);
+            self.camera.shakes = 0;
+            if self.camera.lift.is_none() {
+                self.camera.place[1] = 0;
+            }
             self.camera.calm();
         }
         let mut advances = false;
@@ -805,12 +817,12 @@ impl Game {
                 matches!(turn, Turn::Back | Turn::Lost | Turn::Acts { stays: true })
             };
             if caller == Some(seat) {
-                let police = Police::called(from, seat == 1);
+                let police = Police::called(from, seat == 1, self.camera.lift.is_some());
                 (self.world.police, around.police) = (Some(police), Some(police));
                 self.screen.keep_colors();
             }
         }
-        if advances {
+        if advances && self.camera.lift.is_none() {
             show_sign(&mut self.world.others, Enemy::new(ARROW, Doing::Appear));
         }
         if renews {
@@ -845,6 +857,7 @@ impl Game {
             police: self.world.police,
             alone: start,
         };
+        self.world.stage.shakes = self.camera.shakes > 0;
         self.world.move_enemies(&self.enemies, &around);
         self.camera.start_shaking(core::mem::take(&mut self.world.stage.shaken));
         if let Some(police) = &mut self.world.police
@@ -882,6 +895,13 @@ impl Game {
 
     /// Gives everything to the video chip.
     fn show(&mut self, moment: Moment) -> Result<(), DataError> {
+        if self.world.police.is_none() {
+            let x = self.camera.pixels()[0];
+            for (number, lit) in self.world.others.iter().flatten().filter_map(Enemy::lamp_of_press)
+            {
+                self.screen.light(&self.rom, number, lit, x)?;
+            }
+        }
         self.screen.move_planes(&self.camera);
         let players = [&self.world.player, &self.world.mate];
         self.screen.write_bar(&self.rom, players, self.scores, self.seen_time);

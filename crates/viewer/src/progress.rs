@@ -66,6 +66,7 @@ fn read_camera(ram: &[u8]) -> Camera {
         limits: [CAMERA + 0x1E, CAMERA + 0x1A].map(|at| long(ram, at)),
         shakes: if ram[SHAKES[0]] != 0 { ram[SHAKES[1]] } else { 0 },
         ship: None,
+        lift: None,
     }
 }
 

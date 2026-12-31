@@ -6,7 +6,7 @@
 
 use super::{
     DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, beach, boss, bridge,
-    clawed, fiery, set_whole, shutter, strongman, twins, whole,
+    clawed, factory, fiery, lift, set_whole, shutter, strongman, twins, whole,
 };
 use crate::{
     DataError,
@@ -79,7 +79,7 @@ pub mod order {
 
 /// The numbers of the objects where the program looks for a free place, in its order.
 pub(crate) const HANDS: Range<usize> = 32..40;
-const SIGNS: Range<usize> = 48..66;
+pub(super) const SIGNS: Range<usize> = 48..66;
 pub(super) const PIECES: Range<usize> = 40..48;
 /// From the last one to the first one.
 pub(super) const ANY: Range<usize> = 0..48;
@@ -231,6 +231,8 @@ pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
         .chain(police::ANIMATIONS)
         .chain(beach::ANIMATIONS)
         .chain(bridge::ANIMATIONS)
+        .chain(factory::ANIMATIONS)
+        .chain(lift::ANIMATIONS)
         .chain([
             (SHADOW, SHADOWS),
             (shutter::KIND, shutter::ANIMATIONS),
@@ -308,6 +310,8 @@ pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
         ARROW => &[(0, Appear), (1, Show), (2, Shown), (3, Hidden), (4, Rest)],
         kind if is_prize(kind) => &[(0, Appear), (1, Drop), (2, Lie)],
         kind if bridge::is_here(kind) => bridge::OWN,
+        kind if factory::is_here(kind) => factory::own(kind),
+        kind if lift::is_here(kind) => lift::own(kind),
         kind => beach::own(kind),
     }
 }
@@ -356,7 +360,7 @@ pub(crate) fn show_sign(others: &mut [Option<Enemy>], sign: Enemy) {
     }
 }
 
-fn shift(place: &mut i32, pixels: i16) {
+pub(super) fn shift(place: &mut i32, pixels: i16) {
     set_whole(place, whole(*place).wrapping_add(pixels));
 }
 
@@ -456,6 +460,12 @@ impl Enemy {
         }
         if bridge::is_here(self.kind) {
             return self.act_on_bridge(rules, scene);
+        }
+        if factory::is_here(self.kind) {
+            return self.act_in_factory(rules, scene);
+        }
+        if lift::is_here(self.kind) {
+            return self.act_in_lift(rules, scene);
         }
         // In some rounds the street has things that would cover them.
         const COVERED: [bool; 8] = [false, true, false, true, true, true, false, false];
@@ -909,11 +919,7 @@ impl Enemy {
                 }
                 true
             }
-            Doing::Drop => {
-                self.advance_all();
-                self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0xF000);
-                self.floor(scene.around, [0; 3]).0 == Floor::Air
-            }
+            Doing::Drop => self.fall_as_piece(scene),
             _ => {
                 self.blinks.1 = self.blinks.1.wrapping_sub(1);
                 if self.blinks.1 != 0 {
@@ -926,6 +932,13 @@ impl Enemy {
                 true
             }
         }
+    }
+
+    /// A piece of something falls. Says whether it is still there.
+    pub(super) fn fall_as_piece(&mut self, scene: &Scene) -> bool {
+        self.advance_all();
+        self.speed[HEIGHT] = self.speed[HEIGHT].wrapping_add(0xF000);
+        self.floor(scene.around, [0; 3]).0 == Floor::Air
     }
 
     fn be_broken(&mut self, rules: &Rules, scene: &mut Scene) {

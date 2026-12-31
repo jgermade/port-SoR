@@ -77,10 +77,14 @@ pub enum Way {
     /// It is where it was.
     #[default]
     Here,
+    /// It goes up from the lift, before it goes to see the car.
+    Up,
     /// It goes to see the car, and waits there.
     Away,
     /// It comes back.
     Back,
+    /// It goes down to the lift again.
+    Down,
 }
 
 /// What the ROM says about the fire.
@@ -158,12 +162,12 @@ fn put(others: &mut [Option<Enemy>], place: Option<usize>, new: Enemy) -> Option
 
 impl Police {
     /// A player has called when the left side of the picture was at some place.
-    pub(crate) fn called(from: i32, by_second: bool) -> Self {
+    pub(crate) fn called(from: i32, by_second: bool, in_lift: bool) -> Self {
         const FIRST_WAIT: u8 = 0x30;
         Self {
             by_second,
             wait: FIRST_WAIT,
-            way: Way::Away,
+            way: if in_lift { Way::Up } else { Way::Away },
             view: whole(from),
             from,
             ..Self::default()
@@ -202,19 +206,35 @@ impl Police {
     ) {
         let speed = match self.way {
             Way::Here => return,
+            Way::Up | Way::Down => {
+                if camera.climb(self.way == Way::Up) {
+                    if self.way == Way::Up {
+                        self.way = Way::Away;
+                    } else {
+                        self.end(camera, others);
+                    }
+                }
+                return;
+            }
             Way::Away => -FAST,
             Way::Back => FAST,
         };
         let least = (self.from - BACK).max(0);
-        camera.place[0] = (camera.place[0] + speed).min(camera.limits[1]).max(least);
+        let place = if camera.lift.is_some() {
+            i32::from(camera.slide(whole(speed))) << 16
+        } else {
+            camera.place[0] = (camera.place[0] + speed).min(camera.limits[1]).max(least);
+            camera.place[0]
+        };
         // The program compares words without a sign.
-        let (from, now) = (whole(self.from) as u16, camera.pixels()[0] as u16);
+        let (from, now) = (whole(self.from) as u16, whole(place) as u16);
         if self.way == Way::Away {
             let near = from.wrapping_sub(MADE);
             if !self.car && now <= near {
                 let mut car = Enemy::new(CAR, Doing::Drive);
                 let [depth, height] = CAR_PLACE;
                 let depth = if round == BRIDGE { CAR_ON_BRIDGE } else { depth };
+                let height = height + camera.rise_of_scene();
                 car.place =
                     [near as i16 - CAR_AT, depth, height].map(|place| i32::from(place) << 16);
                 put(others, thing::free(others, None, PLACES), car);
@@ -238,11 +258,21 @@ impl Police {
             }
         }
         if now >= from {
-            self.way = Way::Here;
-            let mut fire = Enemy::new(if self.by_second { ROCKETS } else { FIRE }, Doing::Burn);
-            set_whole(&mut fire.place[0], camera.pixels()[0]);
-            put(others, thing::free(others, None, PLACES), fire);
+            if camera.lift.is_some() {
+                self.way = Way::Down;
+                camera.come_down(whole(self.from));
+            } else {
+                self.end(camera, others);
+            }
         }
+    }
+
+    /// The picture is where it was, and the fire comes.
+    fn end(&mut self, camera: &Camera, others: &mut [Option<Enemy>]) {
+        self.way = Way::Here;
+        let mut fire = Enemy::new(if self.by_second { ROCKETS } else { FIRE }, Doing::Burn);
+        set_whole(&mut fire.place[0], camera.pixels()[0]);
+        put(others, thing::free(others, None, PLACES), fire);
     }
 }
 
@@ -644,8 +674,13 @@ mod tests {
     /// Somebody has just called.
     fn called(others: &[Enemy]) -> Street {
         let from = i32::from(FROM) << 16;
-        let camera =
-            Camera { place: [from, 0], limits: [0, i32::from(FROM) << 17], shakes: 0, ship: None };
+        let camera = Camera {
+            place: [from, 0],
+            limits: [0, i32::from(FROM) << 17],
+            shakes: 0,
+            ship: None,
+            lift: None,
+        };
         let mut rules = enemy_rules();
         rules.police.flame = [0xFF; 12];
         rules.police.flame[..3].copy_from_slice(&[4, 8, BURNS]);
@@ -655,7 +690,7 @@ mod tests {
             *place = Some(*other);
         }
         call(&mut world.others);
-        world.police = Some(Police::called(from, false));
+        world.police = Some(Police::called(from, false, false));
         Street { world, camera, rules, heard: Vec::new(), most: 0 }
     }
 

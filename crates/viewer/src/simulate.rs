@@ -6,7 +6,8 @@ use crate::{
 };
 use port_sor_core::{
     enemy::{
-        self, Doing, Enemy, Who, beach, boss, bridge, fiery, kind, strongman, thing, trio, twins,
+        self, Doing, Enemy, Who, beach, boss, bridge, factory, fiery, kind, lift, strongman, thing,
+        trio, twins,
     },
     ground::Ground,
     orders::Orders,
@@ -175,6 +176,7 @@ pub fn read(ram: &[u8], seat: usize) -> Result<Fighter, &'static str> {
         struck: object[0x37],
         calls: ram[LIVES + NEXT * seat + 1],
         armed: object[0x60],
+        leaving: 0,
         weapon: slot(word(object, 0x5E)),
         shadow: has(1, 5),
         lives: ram[LIVES + NEXT * seat],
@@ -337,6 +339,24 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
             ..common
         }),
         kind if bridge::is_here(kind) => all.map(|common| Enemy { part: object[0x0B], ..common }),
+        kind if lift::is_here(kind) => all.map(|common| Enemy {
+            timer: if kind == lift::SWITCH { object[0x60] } else { 0 },
+            second_timer: 0,
+            holder: None,
+            goal: [0; 2],
+            ..common
+        }),
+        factory::BOX => all.map(|common| Enemy { part: object[0x0B], ..common }),
+        factory::PRESS => all.map(|common| Enemy {
+            done: object[0x52],
+            second_timer: object[0x57],
+            puffs: object[0x55] / 2,
+            holder: None,
+            ..common
+        }),
+        factory::ROD => {
+            all.map(|common| Enemy { holder: who(0x50), timer: 0, second_timer: 0, ..common })
+        }
         police::CAR | police::FIRE | police::ROCKETS => {
             all.map(|common| read_police_object(object, common))
         }

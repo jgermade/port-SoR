@@ -8,10 +8,12 @@ pub mod beach;
 pub mod boss;
 pub mod bridge;
 pub mod clawed;
+pub mod factory;
 pub mod fiery;
 mod holder;
 mod juggler;
 mod leaper;
+pub mod lift;
 pub mod shutter;
 pub mod strongman;
 pub mod thing;
@@ -29,7 +31,7 @@ use crate::{
     police,
     rom::Rom,
     sprite::Animation,
-    stage::{Looks, Stage},
+    stage::{FACTORY, LIFT, Looks, Stage},
 };
 use alloc::vec::Vec;
 
@@ -393,6 +395,7 @@ pub struct Rules {
     strongman: strongman::Tables,
     juggler: juggler::Tables,
     beach: beach::Tables,
+    factory: factory::Tables,
     pub(crate) police: police::Tables,
     pub(crate) looks: Looks,
     energies: [[[u8; 3]; 2]; ALL_KINDS],
@@ -507,6 +510,7 @@ impl Rules {
             strongman: strongman::Tables::read(rom)?,
             juggler: juggler::Tables::read(rom)?,
             beach: beach::Tables::read(rom)?,
+            factory: factory::Tables::read(rom)?,
             police: police::Tables::read(rom)?,
             looks: Looks::read(rom)?,
             energies: {
@@ -777,8 +781,6 @@ const NEAR: u8 = 0x12;
 const REACH: u8 = 0x3E;
 /// Rounds with something special, from 0 on.
 const BRIDGE: u16 = 3;
-const FACTORY: u16 = 5;
-const LIFT: u16 = 6;
 const LAST: u16 = 7;
 /// Under this height there is only a fall.
 const BOTTOM: i16 = 252;
@@ -886,16 +888,17 @@ impl Enemy {
         }
     }
 
-    /// Falls because a player comes back.
-    pub(crate) fn fall_back(&mut self) {
+    /// Falls because a player comes back. In the last two rounds, to the left.
+    pub(crate) fn fall_back(&mut self, to_left: bool) {
         const THROWN: u8 = 3;
         if !self.can_be_felled() {
             return;
         }
         (self.doing, self.done, self.part) = (Doing::from_code(self.kind, THROWN), 1, 0);
-        set_whole(&mut self.speed[X], 4);
+        set_whole(&mut self.speed[X], if to_left { -4 } else { 4 });
         set_whole(&mut self.speed[HEIGHT], -7);
-        (self.animated, self.animation, self.frame) = (true, FALLING | 2, 0);
+        let side = if to_left { 0 } else { 2 };
+        (self.animated, self.animation, self.frame) = (true, FALLING | side, 0);
     }
 
     fn can_be_felled(&self) -> bool {
@@ -2573,6 +2576,7 @@ pub(crate) mod tests {
             strongman: strongman::tests::tables(),
             juggler: juggler::tests::tables(),
             beach: beach::Tables::default(),
+            factory: factory::Tables::default(),
             police: police::Tables::default(),
             energies: [[[6, 9, 11], [8; 3]]; ALL_KINDS],
             given: [[0; 3]; ALL_KINDS],

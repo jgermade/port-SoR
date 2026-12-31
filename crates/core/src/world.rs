@@ -62,6 +62,8 @@ pub struct World {
     pub(crate) second_first: bool,
     /// What an object leaves in a register of the processor for the next one. See [`Enemy::choose_as_twin`].
     left_over: u8,
+    /// See [`Others::carried`].
+    carried: bool,
     /// What this step has asked the sound for. Who counts the steps takes it.
     pub orders: Orders,
 }
@@ -83,6 +85,7 @@ impl World {
             players_behind: [false; 2],
             second_first: false,
             left_over: 0,
+            carried: false,
             orders: Orders::default(),
         }
     }
@@ -102,19 +105,20 @@ impl World {
             0 => (&mut self.player, &mut self.mate),
             _ => (&mut self.mate, &mut self.player),
         };
-        (one, Others { all: &mut self.others, mate, seat })
+        (one, Others { all: &mut self.others, mate, seat, carried: &mut self.carried })
     }
 
     /// The first part with one player.
     pub fn move_player(&mut self, rules: &Rules, pad: Pad, around: &Around) {
         if self.move_one(0, rules, pad, around) {
-            self.player.stay(rules, around);
+            self.player.stay(rules, around, self.stage.leaves.is_some());
         }
         self.player_rows[0] = row_of(whole(self.player.place[1]));
     }
 
     /// What each player does before anything looks at both. Says whether they have to stay in the picture.
     pub(crate) fn move_one(&mut self, seat: u8, rules: &Rules, pad: Pad, around: &Around) -> bool {
+        self.carried &= seat != 0;
         let (player, mut others) = self.pair(seat);
         let stays = player.move_with(rules, pad, around, &mut others);
         self.end_player(seat);
@@ -132,7 +136,7 @@ impl World {
     pub(crate) fn end_players(&mut self, rules: [Option<&Rules>; 2], around: &Around) {
         for (player, rules) in [&mut self.player, &mut self.mate].into_iter().zip(rules) {
             if let Some(rules) = rules {
-                player.stay(rules, around);
+                player.stay(rules, around, self.stage.leaves.is_some());
             }
         }
         self.player_rows = [&self.player, &self.mate].map(|player| row_of(whole(player.place[1])));
@@ -223,7 +227,7 @@ impl World {
     }
 
     /// A player comes back, and all the enemies that are standing fall.
-    pub(crate) fn knock_all(&mut self) {
+    pub(crate) fn knock_all(&mut self, to_left: bool) {
         const ENEMIES: usize = 32;
         self.stage.knocked = 3;
         let held = [&self.player, &self.mate].map(|player| player.held);
@@ -232,7 +236,7 @@ impl World {
             enemies.filter(|(index, _)| !held.contains(&Some(Who::Other(*index as Slot))))
         {
             if let Some(enemy) = enemy {
-                enemy.fall_back();
+                enemy.fall_back(to_left);
             }
         }
     }
@@ -690,7 +694,7 @@ mod tests {
         let hidden = world.others[2].as_mut().unwrap();
         hidden.visible = false;
         let before = world.others;
-        world.knock_all();
+        world.knock_all(false);
         assert_ne!(world.others[0], before[0]);
         assert_eq!(world.others[0].map(|enemy| enemy.speed), Some([4 << 16, 0, -7 << 16]));
         assert_eq!(world.others[1..], before[1..]);
@@ -805,5 +809,25 @@ mod tests {
         (world.player, world.mate) = players;
         step(&mut world, NOTHING);
         assert_eq!(doing(&world, 0), Some(Doing::Decide));
+    }
+
+    #[test]
+    fn a_floor_that_moves_carries_once_those_who_hold_each_other() {
+        let mut world = two(20);
+        let [ground, still] =
+            [Floor::ToRight, Floor::Still].map(|floor| crate::ground::Ground::flat(floor, 160));
+        let rules = [0, 1].map(crate::player::tests::rules);
+        let pad = Pad { held: 0, pressed: 0 };
+        let mut moved = |ground, held: Option<Who>| {
+            (world.player.held, world.mate.held) = (held, held.map(|_| Who::Player(0)));
+            let before = [world.player.place[0], world.mate.place[0]];
+            for (seat, rules) in (0..).zip(&rules) {
+                world.move_one(seat, rules, pad, &around(ground));
+            }
+            [world.player.place[0] - before[0], world.mate.place[0] - before[1]]
+        };
+        assert_eq!(moved(&still, None), [0, 0]);
+        assert_eq!(moved(&ground, None), [ONE, ONE]);
+        assert_eq!(moved(&ground, Some(Who::Player(1))), [ONE, ONE]);
     }
 }

@@ -1584,7 +1584,7 @@ pub(super) mod tests {
     #[test]
     fn it_falls_when_a_player_comes_back() {
         let mut street = street(380);
-        street.world.knock_all();
+        street.world.knock_all(false);
         street.step(NOTHING);
         assert_eq!(street.doing(0), Some(Doing::Hurt));
         assert_eq!(street.world.stage.knocked, 0);

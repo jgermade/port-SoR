@@ -4,7 +4,7 @@ use crate::{
     player::{ONE, set_whole, whole},
     rom::Rom,
     round::ROUNDS,
-    stage::Stage,
+    stage::{LIFT, Stage},
 };
 
 /// Offsets from here to where the picture stops in each segment. The last round goes to the left, and has its own.
@@ -68,6 +68,84 @@ impl Ship {
     }
 }
 
+/// The lift of the seventh round. The picture stays with it, and what is far goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rise {
+    /// The left and upper sides of what is seen of the far plane, and those of the step before.
+    pub(crate) far: [i16; 2],
+    before: [i16; 2],
+    /// Where it stops.
+    to: i16,
+    /// Steps until the next push, those that it has had, and whether it is being pushed.
+    left: u8,
+    pushes: u8,
+    pushed: bool,
+    /// It has already moved in this segment.
+    moved: bool,
+    /// In the scene of the police the near plane goes behind the far one, and then it comes down.
+    follows: bool,
+    sinks: bool,
+}
+
+impl Rise {
+    /// Steps between pushes.
+    const EACH: u8 = 2;
+
+    fn new(far: [i16; 2]) -> Self {
+        Self {
+            far,
+            before: far,
+            to: far[1],
+            left: 0,
+            pushes: 0,
+            pushed: false,
+            moved: false,
+            follows: false,
+            sinks: false,
+        }
+    }
+
+    /// A push when it begins to move, or stops. Says how much the picture moves.
+    fn push(&mut self, stage: &mut Stage) -> i16 {
+        /// Between two of the places where it stops.
+        const FLOOR: i16 = 0x100;
+        if !self.pushed {
+            return 0;
+        }
+        self.left = self.left.wrapping_sub(1);
+        if self.left != 0 {
+            return 0;
+        }
+        (self.left, self.pushes) = (Self::EACH, self.pushes + 1);
+        if self.pushes < 3 {
+            stage.lift.shook = true;
+            return if self.pushes == 1 { -3 } else { 3 };
+        }
+        self.pushed = false;
+        if !core::mem::replace(&mut self.moved, true) {
+            stage.lift.moves = true;
+            self.to = FIRST - FLOOR * stage.segment as i16;
+        }
+        0
+    }
+
+    /// The far plane goes down until the lift stops.
+    fn go_by(&mut self, stage: &mut Stage) {
+        self.before = self.far;
+        if stage.lift.moves {
+            if self.far[1] == self.to {
+                stage.lift.moves = false;
+                (self.pushes, self.pushed) = (0, true);
+            } else {
+                self.far[1] -= 1;
+            }
+        }
+    }
+}
+
+/// Where the far plane is before the lift moves, and where the scene of the police is.
+const FIRST: i16 = 0x500;
+
 /// The part of the street that is in the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Camera {
@@ -79,17 +157,21 @@ pub struct Camera {
     pub shakes: u8,
     /// Only in the round that has it.
     pub ship: Option<Ship>,
+    /// Only in the round that has it.
+    pub lift: Option<Rise>,
 }
 
 impl Camera {
     /// At the start of a round, where the picture can go until some place.
     pub(crate) fn at_start(round: u16, start: [i16; 2], stop: i16) -> Self {
         let long = |at: i16| i32::from(at) << 16;
+        let stop = if round == LIFT { start[0] } else { stop };
         Self {
             place: start.map(long),
             limits: [start[0], stop].map(long),
             shakes: 0,
             ship: (round == SHIP).then(|| Ship::new(start[0])),
+            lift: (round == LIFT).then(|| Rise::new([start[0], FIRST])),
         }
     }
 
@@ -117,6 +199,80 @@ impl Camera {
         self.place[1] = self.place[1].wrapping_add(ship.speed);
     }
 
+    /// Whether the police cannot come, because the lift is going to move, or moves.
+    pub(crate) fn is_busy(&self, stage: &Stage) -> bool {
+        self.lift.is_some_and(|lift| stage.goes_on || lift.pushed || stage.lift.moves)
+    }
+
+    /// What the near plane does in the lift. Says whether it begins to move.
+    fn ride(&mut self, stage: &mut Stage) -> bool {
+        self.follow_far();
+        let Some(lift) = self.lift.as_mut().filter(|lift| !lift.follows) else { return false };
+        let y = whole(self.place[1]).wrapping_add(lift.push(stage));
+        set_whole(&mut self.place[1], y);
+        let begins = core::mem::take(&mut stage.goes_on);
+        if begins {
+            stage.segment += 1;
+            (lift.left, lift.pushes, lift.pushed, lift.moved) = (Rise::EACH, 0, true, false);
+        }
+        lift.go_by(stage);
+        begins
+    }
+
+    /// The police come to the lift: how much higher the street is where they are.
+    pub(crate) fn rise_of_scene(&self) -> i16 {
+        self.lift.map_or(0, |lift| FIRST - lift.to)
+    }
+
+    /// What is far goes up or down in the scene of the police. Says whether it gets there.
+    pub(crate) fn climb(&mut self, up: bool) -> bool {
+        const FAST: i16 = 16;
+        self.follow_far();
+        let Some(lift) = &mut self.lift else { return true };
+        (lift.before, lift.follows) = (lift.far, true);
+        let goal = if up { FIRST } else { lift.to };
+        lift.far[1] =
+            if up { (lift.far[1] + FAST).min(goal) } else { (lift.far[1] - FAST).max(goal) };
+        if lift.far[1] == goal && !up {
+            self.place[1] = 0;
+        }
+        lift.far[1] == goal
+    }
+
+    /// The same along the street. Says where it is.
+    pub(crate) fn slide(&mut self, speed: i16) -> i16 {
+        self.follow_far();
+        let most = whole(self.limits[1]);
+        let Some(lift) = &mut self.lift else { return 0 };
+        lift.before = lift.far;
+        lift.far[0] = (lift.far[0] + speed).min(most).max(0);
+        lift.far[0]
+    }
+
+    /// It is again where it was along the street, and only has to go down.
+    pub(crate) fn come_down(&mut self, x: i16) {
+        set_whole(&mut self.place[0], x);
+        if let Some(lift) = &mut self.lift {
+            lift.sinks = true;
+        }
+    }
+
+    /// In the scene of the police, the near plane does what the far one has done in the step before.
+    fn follow_far(&mut self) {
+        const NEAR: i16 = 8;
+        let Some(lift) = self.lift.as_mut().filter(|lift| lift.follows) else { return };
+        let most = [whole(self.limits[1]), i16::MAX];
+        for (i, most) in most.into_iter().enumerate() {
+            let moved = lift.far[i].wrapping_sub(lift.before[i]);
+            let at = whole(self.place[i]).wrapping_add(moved);
+            set_whole(&mut self.place[i], at.min(most).max(0));
+        }
+        if lift.sinks && whole(self.place[1]) < NEAR {
+            (self.place[1], lift.follows, lift.sinks) = (0, false, false);
+        }
+        lift.before = lift.far;
+    }
+
     /// Its left and upper sides, in pixels.
     pub fn pixels(&self) -> [i16; 2] {
         self.place.map(whole)
@@ -137,9 +293,9 @@ impl Camera {
         begins
     }
 
-    /// A step of that.
+    /// A step of that. The lift does not do it, so there it never ends.
     pub(crate) fn shake(&mut self) {
-        if self.shakes > 0 {
+        if self.shakes > 0 && self.lift.is_none() {
             self.shakes -= 1;
             let moved = if self.shakes % 2 == 1 { 3 } else { -3 };
             let y = whole(self.place[1]).wrapping_add(moved);
@@ -162,6 +318,9 @@ impl Camera {
         seen: [Option<u16>; 2],
         calls: bool,
     ) -> bool {
+        if self.lift.is_some() {
+            return self.ride(stage);
+        }
         let goes_on = core::mem::take(&mut stage.goes_on);
         if goes_on {
             stage.segment += 1;
@@ -192,7 +351,7 @@ mod tests {
     const STOPS: Stops = Stops([100, 900, 0xFFFF, 0, 0, 0, 0]);
 
     fn camera(x: i32) -> Camera {
-        Camera { place: [x * ONE, 0], limits: [0, 100 * ONE], shakes: 0, ship: None }
+        Camera { place: [x * ONE, 0], limits: [0, 100 * ONE], shakes: 0, ship: None, lift: None }
     }
 
     #[test]
@@ -273,5 +432,78 @@ mod tests {
         let mut camera = Camera { limits: [0, 100 * ONE], ..camera(50) };
         camera.look(&STOPS, &mut Stage::default(), [Some(0x100), None], true);
         assert_eq!(camera.pixels()[0], 47);
+    }
+
+    /// The lift has just begun to move in the first segment.
+    fn lift() -> (Camera, Stage) {
+        let camera = Camera::at_start(LIFT, [0x300, 0], 0x4C0);
+        let mut stage = Stage::default();
+        stage.goes_on = true;
+        (camera, stage)
+    }
+
+    fn far(camera: &Camera) -> [i16; 2] {
+        camera.lift.unwrap().far
+    }
+
+    #[test]
+    fn the_lift_goes_up_with_a_push_at_each_end() {
+        let (mut camera, mut stage) = lift();
+        assert!(camera.is_busy(&stage));
+        assert!(camera.follow(&STOPS, &mut stage, 0x180));
+        let mut ys = alloc::vec![];
+        while !stage.lift.moves {
+            assert!(!camera.follow(&STOPS, &mut stage, 0x180));
+            assert!(camera.is_busy(&stage));
+            ys.push(camera.pixels()[1]);
+        }
+        assert_eq!(ys, [0, -3, -3, 0, 0, 0]);
+        assert_eq!((stage.segment, core::mem::take(&mut stage.lift.shook)), (1, true));
+        let mut steps = 0;
+        while stage.lift.moves {
+            camera.follow(&STOPS, &mut stage, 0x180);
+            steps += 1;
+        }
+        // The first one was in the step before.
+        assert_eq!((steps, far(&camera)), (0x100, [0x300, 0x400]));
+        assert!(!stage.lift.shook && camera.is_busy(&stage));
+        let pushes = [0; 7].map(|_| {
+            camera.follow(&STOPS, &mut stage, 0x180);
+            camera.pixels()
+        });
+        assert_eq!(pushes.map(|[_, y]| y), [0, -3, -3, 0, 0, 0, 0]);
+        // The picture does not follow anybody, nor shakes with what falls.
+        assert!(pushes.iter().all(|[x, _]| *x == 0x300));
+        assert!(stage.lift.shook && !stage.lift.moves && !camera.is_busy(&stage));
+        assert!(camera.start_shaking(true) && !camera.start_shaking(true));
+        camera.follow(&STOPS, &mut stage, 0x180);
+        assert_eq!(camera.pixels(), [0x300, 0]);
+        assert!(!camera.start_shaking(true));
+    }
+
+    #[test]
+    fn what_is_near_goes_behind_what_is_far_when_the_police_come_to_the_lift() {
+        let (mut camera, mut stage) = lift();
+        while stage.segment == 0 || camera.is_busy(&stage) {
+            camera.follow(&STOPS, &mut stage, 0x180);
+        }
+        assert_eq!(camera.rise_of_scene(), 0x100);
+        assert!(!camera.climb(true));
+        assert_eq!((far(&camera), camera.pixels()), ([0x300, 0x410], [0x300, 0]));
+        assert!(!camera.climb(true));
+        assert_eq!((far(&camera), camera.pixels()), ([0x300, 0x420], [0x300, 0x10]));
+        assert_eq!((3..100).find(|_| camera.climb(true)), Some(16));
+        while camera.slide(-16) > 0 {}
+        camera.slide(0);
+        assert_eq!((far(&camera), camera.pixels()), ([0, 0x500], [0, 0x100]));
+        while camera.slide(16) < 0x300 {}
+        camera.come_down(0x300);
+        assert_eq!((1..100).find(|_| camera.climb(false)), Some(16));
+        // Only the last step of what is near is left.
+        assert_eq!((far(&camera), camera.pixels()), ([0x300, 0x400], [0x300, 0]));
+        assert!(camera.lift.unwrap().follows);
+        camera.follow(&STOPS, &mut stage, 0x180);
+        assert!(!camera.lift.unwrap().follows);
+        assert_eq!((camera.pixels(), stage.segment), ([0x300, 0], 1));
     }
 }

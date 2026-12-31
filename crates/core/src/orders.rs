@@ -49,6 +49,14 @@ pub mod noise {
     pub const PRIZE: u8 = 0xC7;
     /// Tyres that are hit, and that touch the floor.
     pub const TYRE: u8 = 0xC4;
+    /// A box breaks.
+    pub const BOX: u8 = 0xC2;
+    /// A press falls.
+    pub const PRESS: u8 = 0xC6;
+    /// The lift moves.
+    pub const LIFT: u8 = 0xC8;
+    /// It stops.
+    pub const LIFT_STOPS: u8 = 0xC9;
     /// A shutter goes up.
     pub const SHUTTER: u8 = 0xCA;
     /// The arrow that says that the street goes on.

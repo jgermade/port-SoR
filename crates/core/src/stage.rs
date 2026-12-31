@@ -5,7 +5,7 @@
 
 use crate::{
     DataError,
-    enemy::{Doing, Enemy, beach, kind, strongman, thing},
+    enemy::{Doing, Enemy, beach, kind, lift, strongman, thing},
     ground::Ground,
     orders::{Orders, noise},
     pack,
@@ -57,6 +57,10 @@ const ENEMIES: usize = 32;
 const TWIN_PIECES: u8 = 42;
 /// The third round, and where it has things that no other one has.
 pub(crate) const BEACH: u16 = 2;
+/// The sixth round, whose floor moves in some places.
+pub(crate) const FACTORY: u16 = 5;
+/// The seventh round, which is a lift. In each of its segments the enemies come when it stops.
+pub(crate) const LIFT: u16 = 6;
 const GATES: [i16; 2] = [0x288, 0x2B8];
 /// Moments of the waves, and steps of each one.
 pub(crate) const WAVES: usize = 5;
@@ -140,7 +144,11 @@ impl Rules {
         let first = table + u32::from(word(table)?);
         let thirds = THIRDS + u32::from(word(first + 4)?);
         let load = |segment: u32| {
-            let address = first + 6 + 6 * segment;
+            // The lift does not stop where it begins, and there are the same for the first two.
+            let address = match segment {
+                0 => first + 6,
+                _ => table + u32::from(word(table + 2 * segment)?),
+            };
             rom.array(address).ok_or(DataError { address })
         };
         let cells = |number: usize| {
@@ -221,6 +229,8 @@ pub enum Phase {
     Last,
     /// The cells of the enemies of the segment.
     Prepare,
+    /// The lift to stop.
+    Rise,
     /// Something of other rounds, which is not here.
     Other,
 }
@@ -237,6 +247,7 @@ impl Phase {
             0xA => Self::Load,
             0xC => Self::Clear,
             0xE => Self::Last,
+            0x10 => Self::Rise,
             0x12 => Self::Prepare,
             _ => Self::Other,
         }
@@ -321,6 +332,15 @@ impl Loader {
     }
 }
 
+/// What a round needs to know of its lift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lift {
+    /// It goes up.
+    pub moves: bool,
+    /// It has begun to move, or to stop.
+    pub shook: bool,
+}
+
 /// How a round goes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stage {
@@ -362,6 +382,12 @@ pub struct Stage {
     pub goes_on: bool,
     /// Something heavy has fallen, and the picture will shake.
     pub shaken: bool,
+    /// It is already shaking.
+    pub shakes: bool,
+    /// What the lift does.
+    pub lift: Lift,
+    /// The players go out of the lift on their own, and the steps that they still have for it.
+    pub leaves: Option<u8>,
     /// The one of the end of the round has no energy, and the time does not count.
     pub beaten: bool,
     /// A player has come back, and the one of the end of the round falls when it finds it.
@@ -407,6 +433,11 @@ impl Stage {
         let mut stage =
             Self { level, two, at: rules.start, third: rules.thirds[1], ..Self::default() };
         stage.load(rules, 0);
+        if rules.round == LIFT {
+            for (place, kind) in others.iter_mut().zip(lift::ALL) {
+                *place = Some(Enemy::new(kind, Doing::from_code(kind, 0)));
+            }
+        }
         stage.fill(rules, others, ground, camera);
         if rules.round == BEACH {
             for x in GATES {
@@ -539,7 +570,13 @@ impl Stage {
                 self.room = 0;
                 self.load(rules, self.segment + 1);
                 if self.segment >= segments(rules.round) {
-                    self.go(Phase::Last);
+                    if rules.round == LIFT {
+                        // Nobody waits at the end of this one.
+                        (self.beaten, self.leaves) = (true, self.leaves.or(Some(0)));
+                        self.go(Phase::Clear);
+                    } else {
+                        self.go(Phase::Last);
+                    }
                 } else {
                     self.fill(rules, others, ground, camera);
                     self.go(Phase::Prepare);
@@ -550,6 +587,24 @@ impl Stage {
                     self.flags &= !flag::TIMED;
                     self.go(Phase::Timed);
                     return true;
+                }
+            }
+            Phase::Rise => {
+                const STEPS: u16 = 16;
+                if self.first(0) {
+                    self.steps = STEPS;
+                }
+                if self.done & 1 << 1 == 0 {
+                    self.steps -= 1;
+                    if self.steps != 0 {
+                        return false;
+                    }
+                    self.done |= 1 << 1;
+                    self.lift.shook = false;
+                }
+                if self.lift.shook {
+                    self.flags &= !flag::TIMED;
+                    self.go(Phase::Timed);
                 }
             }
             Phase::Timed => self.time(rules, others, ground, camera),
@@ -623,7 +678,7 @@ impl Stage {
                         self.go(Phase::Timed);
                     } else {
                         self.goes_on |= self.done & 1 << 2 == 0;
-                        self.go(Phase::Walk);
+                        self.go(if rules.round == LIFT { Phase::Rise } else { Phase::Walk });
                     }
                     return;
                 }
@@ -868,8 +923,7 @@ fn list(set: u8, place: usize) -> u8 {
 
 /// An object of a list, on the floor.
 fn put(entry: &Entry, x: i16, ground: &Ground, camera: i16) -> Enemy {
-    /// The rounds where the floor is not in the map, or the objects are in front of it.
-    const LIFT: u16 = 6;
+    /// The round where the objects are in front of the street.
     const IN_FRONT: u16 = 4;
     let depth = i16::from(entry.depth);
     let height = if ground.round == LIFT { 0x88 } else { ground.at(x, depth, 0).1 as i16 };
@@ -1141,5 +1195,31 @@ mod tests {
         let pieces: Vec<u8> = core::iter::from_fn(|| stage.draw()).collect();
         assert_eq!(pieces, (0..TWIN_PIECES).collect::<Vec<_>>());
         assert_eq!((stage.drawing, stage.draw()), (None, None));
+    }
+
+    #[test]
+    fn in_the_lift_they_come_when_it_stops_and_nobody_waits_at_the_end() {
+        let rules = Rules { round: LIFT, ..rules() };
+        let mut others = vec![None; 40];
+        let mut ground = Ground::flat(Floor::Still, 160);
+        ground.round = LIFT;
+        let stage = Stage::start(&rules, 0, false, &mut others, &ground, 0x300);
+        let mut street = Street { rules, stage, others, ground };
+        let kinds: Vec<_> = street.others.iter().flatten().map(|other| other.kind).collect();
+        assert_eq!(kinds[..4], lift::ALL);
+        street.until(Phase::Rise);
+        assert!(!street.stage.goes_on);
+        // It does not look at how it began to move, for some steps.
+        street.stage.lift.shook = true;
+        (0..16).for_each(|_| assert!(!street.step(0)));
+        assert_eq!((street.stage.phase, street.stage.lift.shook), (Phase::Rise, false));
+        street.stage.lift.shook = true;
+        street.step(0);
+        assert_eq!(street.stage.phase, Phase::Timed);
+
+        (street.stage.phase, street.stage.segment) = (Phase::Next, 5);
+        street.step(0);
+        assert_eq!((street.stage.phase, street.stage.leaves), (Phase::Clear, Some(0)));
+        assert!(street.stage.beaten && street.stage.flags & flag::LAST == 0);
     }
 }

@@ -67,6 +67,9 @@ const BOSS_PARTS: u32 = 0x1_1930;
 const BOSS_FRAME: [u16; 3] = [0x86D6, 0x86D7, 0x8ED6];
 /// The register with the lines that the bar has.
 const BAR_LINES: usize = 0x12;
+/// Those of how lines move, and of how big the planes are. In the lift, which goes up a lot, they are others.
+const LINES: usize = 0x0B;
+const SIZES: usize = 0x10;
 /// Colors of the enemies, by number.
 const ENEMY_COLORS: u32 = 0x1_FACC;
 /// Colors that change with time, by round.
@@ -154,6 +157,8 @@ pub struct Screen {
     waves: (Vec<u16>, Option<usize>),
     /// The moment of the water below the bridge.
     ripple: usize,
+    /// The cells of the lamps of the presses that have been written, by where they are in the near plane.
+    lamps: BTreeMap<(usize, usize), u16>,
     /// The list and the piece that are being unpacked, and its cells.
     unpacking: Option<((u8, u8), Vec<u8>)>,
     /// Steps until the call to the second player changes, and whether it is seen.
@@ -187,6 +192,14 @@ fn long_at(rom: &Rom, address: u32) -> Result<u32, DataError> {
     rom.u32(address).ok_or(DataError { address })
 }
 
+/// The columns of the near plane that the program has in the chip for a place of the picture.
+fn columns(x: i16) -> Range<usize> {
+    /// Those that are to the left of the picture, by pairs.
+    const BEFORE: usize = 5;
+    let first = 2 * (x.max(0) as usize / 16).saturating_sub(BEFORE);
+    first..first + 64
+}
+
 impl Screen {
     /// What a round has at its start, still in black.
     pub fn new(rom: &Rom, number: u16, round: Round, stage: &Stage) -> Result<Self, DataError> {
@@ -199,7 +212,11 @@ impl Screen {
             memory: vec![0; 0x1_0000],
             colors: core::array::from_fn(|i| if i < BAR_LINE { goal[i] } else { 0 }),
             columns: [0; 40],
-            registers: REGISTERS,
+            registers: core::array::from_fn(|i| match i {
+                LINES if number == stage::LIFT => 0,
+                SIZES if number == stage::LIFT => 1,
+                _ => REGISTERS[i],
+            }),
         };
         let cover = |at| {
             Ok([
@@ -231,6 +248,7 @@ impl Screen {
             kept: [0; COLORS],
             waves: (Vec::new(), None),
             ripple: 0,
+            lamps: BTreeMap::new(),
             unpacking: None,
             calling: (CALL_STEPS, false),
             named: [false; 2],
@@ -285,6 +303,7 @@ impl Screen {
             kept: [0; COLORS],
             waves: (Vec::new(), None),
             ripple: 0,
+            lamps: BTreeMap::new(),
             unpacking: None,
             calling: (0, false),
             named: [false; 2],
@@ -309,7 +328,9 @@ impl Screen {
         self.video.memory[SPRITES..SPRITES + 8 * (MOST + 2)].fill(0);
         self.video.memory[SCROLL..SCROLL + 4 * HEIGHT].fill(0);
         self.video.columns = [0; 40];
-        self.video.registers[BAR_LINES] = REGISTERS[BAR_LINES];
+        for i in [BAR_LINES, LINES, SIZES] {
+            self.video.registers[i] = REGISTERS[i];
+        }
         self.put_list(rom, cells)?;
         self.put_bar(rom)?;
         (self.goal, self.video.colors) = ([0; COLORS], [0; COLORS]);
@@ -620,26 +641,33 @@ impl Screen {
         true
     }
 
-    /// Puts the planes where the camera is. What is far goes at a half or a quarter of its speed.
+    /// Puts the planes where the camera is. What is far goes at some quarters of its speed.
     pub fn move_planes(&mut self, camera: &Camera) {
         let [x, y] = camera.pixels();
+        const NEAR: (usize, i32) = (0, 4);
         let bands = match self.round {
-            0 => [&[(0, 0)][..], &[(0, 0)]],
-            2 => [&[(0, 1), (96, 0)][..], &[(0, 2), (96, 1), (144, 0)]],
-            SHIP => [&[(0, 0)][..], &[]],
-            crate::police::BRIDGE => [&[(0, 0)][..], &[(0, 1)]],
-            _ => [&[(0, 0)][..], &[(0, 2)]],
+            0 => [&[NEAR][..], &[NEAR]],
+            2 => [&[(0, 2), (96, 4)][..], &[(0, 1), (96, 2), (144, 4)]],
+            SHIP => [&[NEAR][..], &[]],
+            crate::police::BRIDGE => [&[NEAR][..], &[(0, 2)]],
+            stage::FACTORY => [&[NEAR][..], &[(0, 3), (64, 1)]],
+            _ => [&[NEAR][..], &[(0, 1)]],
         };
         // Where the far plane has the ground too, both of them shake.
-        let shakes = if self.round == crate::stage::BEACH { y } else { 0 };
+        let shakes = if matches!(self.round, stage::BEACH | stage::FACTORY) { y } else { 0 };
         let start = self.planes[1].start[1] as i16 + shakes;
         for (number, (bands, y)) in bands.into_iter().zip([y, start]).enumerate() {
             self.video.columns[number] = y as u16;
-            for (i, (from, shift)) in bands.iter().enumerate() {
+            for (i, (from, quarters)) in bands.iter().enumerate() {
                 let line = |row: usize| row.saturating_add_signed(-isize::from(shakes));
                 let end = bands.get(i + 1).map_or(HEIGHT, |(next, _)| line(*next));
-                self.move_band(number, line(*from)..end, x >> shift, y);
+                self.move_band(number, line(*from)..end, (i32::from(x) * quarters / 4) as i16, y);
             }
+        }
+        if let Some(lift) = &camera.lift {
+            let [x, y] = lift.far;
+            self.video.columns[1] = y as u16;
+            self.move_band(1, 0..HEIGHT, x, y);
         }
         if let Some(ship) = &camera.ship {
             // Nothing of the far plane is seen below, as in the round before.
@@ -655,8 +683,34 @@ impl Screen {
             }
         }
         debug_assert_eq!(BLOCK, 2);
+        self.draw_lamps(x);
         if self.round == crate::police::BRIDGE {
             self.move_water(-x >> 1);
+        }
+    }
+
+    /// The lamp of one of the presses of the sixth round, which is part of the street. What the program writes stays
+    /// until the picture has gone on, and not all the lamps are where the program thinks.
+    pub fn light(&mut self, rom: &Rom, number: u8, lit: bool, x: i16) -> Result<(), DataError> {
+        /// Orders for the chip with the place of each of them.
+        const LAMPS: u32 = 0x7B28;
+        const CELLS: [[u16; 2]; 2] = [[0x6004, 0x6005], [0x9C, 0x9D]];
+        let place = place_of(long_at(rom, LAMPS + 4 * u32::from(number))?) - PLANES[0];
+        let first = columns(x).start;
+        for (i, cell) in CELLS[usize::from(lit)].into_iter().enumerate() {
+            let (across, down) = (place / 2 % 64 + i, place / 128);
+            let across = first + (across + 64 - first % 64) % 64;
+            self.lamps.insert((across, down), cell);
+        }
+        Ok(())
+    }
+
+    /// Those that are still there.
+    fn draw_lamps(&mut self, x: i16) {
+        let seen = columns(x);
+        self.lamps.retain(|(across, _), _| seen.contains(across));
+        for ((across, down), cell) in self.lamps.clone() {
+            self.put_word(PLANES[0] + 2 * (down * 64 + across % 64), cell);
         }
     }
 

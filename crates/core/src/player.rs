@@ -17,6 +17,7 @@ use crate::{
     police::{self, Police},
     rom::Rom,
     sprite::Animation,
+    stage::LIFT,
 };
 use alloc::vec::Vec;
 
@@ -688,6 +689,8 @@ pub struct Fighter {
     pub returning: bool,
     /// The kind of what they have in the hands, or 0.
     pub armed: u8,
+    /// What they have done to go out of the lift: nothing, to go to the left, and to go to the middle.
+    pub leaving: u8,
     /// What they had in the hands the last time.
     pub weapon: Option<Slot>,
     /// They have a shadow, because they are in the air.
@@ -709,6 +712,8 @@ pub(crate) struct Others<'a> {
     pub mate: &'a mut Fighter,
     /// Which player acts.
     pub seat: u8,
+    /// The floor has moved the one who is held together with the one who holds them, and does not do it again.
+    pub carried: &'a mut bool,
 }
 
 impl core::ops::Deref for Others<'_> {
@@ -824,7 +829,6 @@ fn one_less(count: u8) -> u8 {
 impl Fighter {
     /// Whether the street does not cover them: in two whole rounds, and where they would fall from the lift.
     fn go_in_front(&mut self, ground: &Ground) {
-        const LIFT: u16 = 6;
         const OUTSIDE: u16 = 0x1000;
         let [x, depth, height] = self.place.map(whole);
         self.in_front = match ground.round {
@@ -891,6 +895,7 @@ impl Fighter {
             calls: 1,
             returning: false,
             armed: 0,
+            leaving: 0,
             weapon: None,
             shadow: false,
             lives,
@@ -937,6 +942,10 @@ impl Fighter {
     pub(crate) fn come_in(&mut self, rules: &Rules, ground: &Ground, camera: i16, seat: usize) {
         const SAFE: u8 = 48;
         const DEPTHS_IN: [i16; 2] = [64, 32];
+        /// In the factory they come in further down, and in the lift further to the right.
+        const MORE: [(u16, [i16; 2]); 2] = [(5, [0, 40]), (6, [48, 0])];
+        let more = MORE.into_iter().find(|(round, _)| *round == ground.round);
+        let [along, across] = more.map_or([0; 2], |(_, more)| more);
         *self = Self {
             number: rules.number,
             score: self.score,
@@ -944,7 +953,7 @@ impl Fighter {
             ..Self::new(self.lives)
         };
         (self.safe, self.returning) = (Some(SAFE), true);
-        self.place = [camera, DEPTHS_IN[seat], 0].map(|at| i32::from(at) << 16);
+        self.place = [camera + along, DEPTHS_IN[seat] + across, 0].map(|at| i32::from(at) << 16);
         self.speed[HEIGHT] = 3 * ONE / 2;
         self.change(rules, State::Fall);
         self.go_in_front(ground);
@@ -995,10 +1004,11 @@ impl Fighter {
         self.lives = one_more(self.lives);
     }
 
-    /// Whether they are so far down that a life is lost. The program looks at it before anything else in a step.
+    /// Whether they are so far down that a life is lost. The program looks at it before anything else in a step, and
+    /// without a sign: whoever goes out through the top of the lift is far down too.
     pub fn has_fallen(&self) -> bool {
-        const BOTTOM: i16 = 448;
-        whole(self.place[HEIGHT]) >= BOTTOM
+        const BOTTOM: u16 = 448;
+        whole(self.place[HEIGHT]) as u16 >= BOTTOM
     }
 
     /// Whether the next step takes a life from them.
@@ -1017,18 +1027,55 @@ impl Fighter {
         asks && self.energy != 0 && self.calls != 0 && around.police.is_none() && !around.alone
     }
 
+    /// They go out of the lift on their own: to the left, to the middle of the street, and to the left again for some
+    /// steps, which both of them count. Gives the buttons for it, and says whether the round ends.
+    pub(crate) fn leave(&mut self, pad: Pad, left: &mut u8) -> (Pad, bool) {
+        const EXIT: u16 = 0x380;
+        const ROAD: core::ops::Range<u16> = 0x4C..0x50;
+        const STEPS: u8 = 0x80;
+        self.armed = 0;
+        if self.held.take().is_some() {
+            (self.state, self.left) = (State::Stand, true);
+        }
+        if self.speed[HEIGHT] != 0 {
+            return (pad, false);
+        }
+        let [x, depth, _] = self.place.map(whole).map(|at| at as u16);
+        let way = if self.leaving == 0 && x >= EXIT {
+            button::LEFT
+        } else {
+            self.leaving = self.leaving.max(1);
+            if self.leaving == 1 && depth < ROAD.start {
+                button::DOWN
+            } else if self.leaving == 1 && depth >= ROAD.end {
+                button::UP
+            } else {
+                if self.leaving == 1 {
+                    (self.leaving, *left) = (2, STEPS);
+                }
+                *left = left.wrapping_sub(1);
+                if *left == 0 {
+                    return (pad, true);
+                }
+                button::LEFT
+            }
+        };
+        let with = |held: u8| held & button::START | way;
+        (Pad { held: with(pad.held), pressed: with(pad.pressed) }, false)
+    }
+
     /// One step of the game. Two moments of the program are here: what the player does, and the edges of the picture.
     pub fn step(&mut self, rules: &Rules, pad: Pad, around: &Around, others: &mut [Option<Enemy>]) {
         let mut nobody = Self::absent();
-        let mut others = Others { all: others, mate: &mut nobody, seat: 0 };
+        let mut others = Others { all: others, mate: &mut nobody, seat: 0, carried: &mut false };
         if self.move_with(rules, pad, around, &mut others) {
-            self.stay(rules, around);
+            self.stay(rules, around, false);
         }
     }
 
     /// The edges of the picture and of the street.
-    pub(crate) fn stay(&mut self, rules: &Rules, around: &Around) {
-        self.stay_inside(around, rules.edges[self.state as usize / 2] & 0x80 == 0);
+    pub(crate) fn stay(&mut self, rules: &Rules, around: &Around, leaves: bool) {
+        self.stay_inside(around, !leaves && rules.edges[self.state as usize / 2] & 0x80 == 0);
     }
 
     /// The first of those moments. Says whether the second one follows.
@@ -1259,9 +1306,10 @@ impl Fighter {
             let is_mate = others.mate_in(Some(held)).is_some();
             self.struck |= if is_mate { struck::LET_GO } else { struck::ALONE };
         }
-        let from = self.other.and_then(|other| others.see(other));
-        if let Some(enemy) = from {
-            self.left = whole(self.place[X]) as u16 > whole(enemy.place[X]) as u16;
+        if let Some(other) = self.other {
+            // What is not there any more has only zeros.
+            let from = others.see(other).unwrap_or_default();
+            self.left = whole(self.place[X]) as u16 > whole(from.place[X]) as u16;
         }
         self.bounces = 0;
         self.change(rules, State::Die);
@@ -2339,7 +2387,6 @@ impl Fighter {
     }
 
     fn meet_walls(&mut self, ground: &Ground, before: [i32; 3]) {
-        const LIFT: u16 = 6;
         const STEP: i16 = 8;
         let [x, depth, height] = self.place.map(whole);
         if self.speed[DEPTH] != 0 && ground.round != LIFT {
@@ -2368,6 +2415,17 @@ impl Fighter {
         if self.can_land && pad.pressed & button::C != 0 && pad.held & button::UP != 0 {
             (self.can_land, self.on_feet) = (false, true);
         }
+    }
+
+    /// The floor moves, and carries whom they hold if it is the other player. Then it does not carry that one again.
+    fn be_carried(&mut self, far: i32, others: &mut Others) {
+        if matches!(self.held, Some(Who::Player(_))) {
+            if core::mem::replace(others.carried, true) {
+                return;
+            }
+            others.mate.place[X] += far;
+        }
+        self.place[X] += far;
     }
 
     /// Says whether they have bounced.
@@ -2430,8 +2488,8 @@ impl Fighter {
                 return false;
             }
             Floor::Still => {}
-            Floor::ToRight => self.place[X] += ONE,
-            Floor::ToLeft => self.place[X] -= ONE,
+            Floor::ToRight => self.be_carried(ONE, others),
+            Floor::ToLeft => self.be_carried(-ONE, others),
         }
         self.returning = false;
         if level == 0 {
@@ -2494,9 +2552,9 @@ impl Fighter {
             around.ground.at(x, depth, height).1
         };
         let x = whole(self.place[X]);
-        if floor(x) == 0 {
-            // Out of the street: to the nearest place that is in it.
-            let first = if around.ground.round == 6 { -24 } else { 8 };
+        if self.here && floor(x) == 0 {
+            // Out of the street: to the nearest place that is in it. Not who has just lost the last life.
+            let first = if around.ground.round == LIFT { -24 } else { 8 };
             let near = (0..64).map(|i| first + 8 * i).find_map(|far| {
                 [far, -far].into_iter().find(|far| floor(x.wrapping_add(*far)) != 0)
             });
@@ -2509,7 +2567,7 @@ impl Fighter {
         if at_edges && !(start..=start + ROOM).contains(&x) {
             set_whole(&mut self.place[X], x.clamp(start, start + ROOM));
         }
-        let end = if around.ground.round == 6 { 160 } else { 112 };
+        let end = if around.ground.round == LIFT { 160 } else { 112 };
         let depth = whole(self.place[DEPTH]);
         if !(2..=end).contains(&depth) {
             set_whole(&mut self.place[DEPTH], depth.clamp(2, end));
@@ -2534,6 +2592,7 @@ pub(crate) mod tests {
         let codes = usize::from(STATES);
         let mut speeds = vec![[0, 0]; codes / 2];
         speeds[State::Walk as usize / 2] = [3 * ONE, 0];
+        speeds[State::WalkDown as usize / 2] = [0, 2 * ONE];
         speeds[State::WalkUpAcross as usize / 2] = [2 * ONE, -2 * ONE];
         Rules {
             number,
@@ -2639,6 +2698,7 @@ pub(crate) mod tests {
             calls: 1,
             returning: false,
             armed: 0,
+            leaving: 0,
             weapon: None,
             shadow: false,
             lives: 3,
@@ -2805,7 +2865,7 @@ pub(crate) mod tests {
         let mut others = [None; crate::world::OBJECTS];
         others[0] = Some(crate::enemy::tests::enemy(x));
         let mut nobody = Fighter::absent();
-        let mut all = Others { all: &mut others, mate: &mut nobody, seat: 0 };
+        let mut all = Others { all: &mut others, mate: &mut nobody, seat: 0, carried: &mut false };
         hitting.spark(&armed_rules(), &mut all);
         let mut found = others.iter().flatten().filter(|other| other.kind == thing::kind::SPARK);
         found.next().map(|spark| spark.place.map(whole))
@@ -2843,5 +2903,36 @@ pub(crate) mod tests {
         assert!(!Fighter { down_steps: 2, ..lost }.loses_life());
         assert!(!fighter().loses_life());
         assert!(Fighter { place: [0, 0, 448 * ONE], ..fighter() }.loses_life());
+    }
+
+    #[test]
+    fn they_go_out_of_the_lift_on_their_own() {
+        let ground = Ground::flat(Floor::Still, 160);
+        let (rules, mut left) = (rules(0), 0);
+        let mut player = fighter();
+        player.place = [0x390 * ONE, 0x30 * ONE, 160 * ONE];
+        player.held = Some(Who::Other(3));
+        let mut others = [None; 4];
+        let mut before = player.place;
+        let mut steps = [0; 3];
+        let ends = (0..1000).any(|_| {
+            // Whatever they press, except the button of the pause.
+            let pressed = Pad { held: button::RIGHT | button::START, pressed: button::B };
+            let (pad, ends) = player.leave(pressed, &mut left);
+            if ends {
+                return true;
+            }
+            assert_eq!((pad.held & button::START, pad.held & button::RIGHT), (button::START, 0));
+            assert_eq!(pad.pressed & button::B, 0);
+            let around = Around { camera: [0x300, 0], ..around(&ground) };
+            player.step(&rules, pad, &around, &mut others);
+            steps[usize::from(player.leaving)] += 1;
+            assert!(player.place[X] <= before[X] && player.place[DEPTH] >= before[DEPTH]);
+            before = player.place;
+            false
+        });
+        assert!(ends && player.held.is_none(), "{steps:?} {:x?}", player.place);
+        assert!(steps[0] > 4 && steps[1] > 4 && steps[2] == 0x7F, "{steps:?}");
+        assert!((0x4C * ONE..0x50 * ONE).contains(&player.place[DEPTH]));
     }
 }
