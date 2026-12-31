@@ -3,7 +3,7 @@
 
 use crate::{
     DataError,
-    camera::Camera,
+    camera::{Camera, SHIP, STRIPS},
     cast::{self, PLAYERS},
     enemy::{self, Enemy},
     pack,
@@ -90,6 +90,8 @@ const LETTERS: u16 = 0x7C0;
 /// Two words, and how many letters they have.
 const GAME: (u32, usize) = (0x1_1758, 4);
 const OVER: (u32, usize) = (0x1_1760, 4);
+/// The letter that ends a name.
+const END_OF_NAME: u16 = 0x28;
 const NOTHING: u16 = 0x6D7;
 /// Sprites that say which round it is, and that the time is over.
 const ROUND_LETTERS: (u32, usize) = (0x1_079A, 11);
@@ -472,9 +474,34 @@ impl Screen {
         Ok(())
     }
 
+    /// Copies a piece of the cells of the twins. Their cells are those of Blaze.
+    pub fn draw_twins(&mut self, rom: &Rom, piece: u8) -> Result<(), DataError> {
+        /// Which part of the cells of the players goes in each step, and orders for the video chip: how much, and where.
+        const PIECES: u32 = 0x1_8018;
+        /// From this piece on they are in the table of the second halves.
+        const SECOND: u8 = 36;
+        let address = PIECES + 10 * u32::from(piece);
+        let [_, part, _, low, _, high, to @ .., _, bank] =
+            rom.array::<10>(address).ok_or(DataError { address })?;
+        let words = usize::from(high) << 8 | usize::from(low);
+        let place = usize::from(bank & 3) << 14 | usize::from(u16::from_be_bytes(to) & 0x3FFF);
+        let from = cast::source(rom, usize::from(piece >= SECOND), part)?;
+        for (at, to) in (from..).zip(place..).take(2 * words) {
+            self.video.memory[to] = rom.u8(at).ok_or(DataError { address: at })?;
+        }
+        Ok(())
+    }
+
     /// Loads the colors of the enemies that have just come.
     pub fn enemy_colors(&mut self, rom: &Rom, stage: &Stage, start: bool) -> Result<(), DataError> {
         for (place, number) in stage.colors.into_iter().enumerate() {
+            if self.enemies[place] != number && place != 1 && stage.big == Some(number) {
+                self.enemies[place] = number;
+                let list = long_at(rom, stage::BIG + 6 * u32::from(number & 0xF) + 2)?;
+                let list = long_at(rom, list + 4 * u32::from(number >> 4))?;
+                palette::load(rom, list, &mut self.video.colors)?;
+                continue;
+            }
             // The last place has none until it is needed.
             if self.enemies[place] == number || place == 2 && number == 0 {
                 continue;
@@ -573,21 +600,24 @@ impl Screen {
 
     /// The call to the second player comes and goes.
     /// Not while the first one is asked whether they go on.
-    pub fn call_second(&mut self, asked: bool) {
+    pub fn call_second(&mut self, asked: bool, joins: bool) -> bool {
         if asked {
-            return self.clear_name(1);
+            self.clear_name(1);
+            return false;
         }
         let (left, seen) = &mut self.calling;
         *left -= 1;
         if *left != 0 {
-            return;
+            return false;
         }
-        (*left, *seen) = (CALL_STEPS, !*seen);
-        let seen = *seen;
+        *left = CALL_STEPS;
+        *seen ^= !joins;
+        let seen = *seen && !joins;
         for (i, letter) in SECOND.into_iter().enumerate().filter(|(_, letter)| *letter != 0) {
             let cell = if seen { LETTERS + letter } else { NOTHING };
             self.put_word(WINDOW + 128 + 0x30 + 2 * i, cell);
         }
+        true
     }
 
     /// Puts the planes where the camera is. What is far goes at a half or a quarter of its speed.
@@ -596,6 +626,7 @@ impl Screen {
         let bands = match self.round {
             0 => [&[(0, 0)][..], &[(0, 0)]],
             2 => [&[(0, 1), (96, 0)][..], &[(0, 2), (96, 1), (144, 0)]],
+            SHIP => [&[(0, 0)][..], &[]],
             crate::police::BRIDGE => [&[(0, 0)][..], &[(0, 1)]],
             _ => [&[(0, 0)][..], &[(0, 2)]],
         };
@@ -608,6 +639,19 @@ impl Screen {
                 let line = |row: usize| row.saturating_add_signed(-isize::from(shakes));
                 let end = bands.get(i + 1).map_or(HEIGHT, |(next, _)| line(*next));
                 self.move_band(number, line(*from)..end, x >> shift, y);
+            }
+        }
+        if let Some(ship) = &camera.ship {
+            // Nothing of the far plane is seen below, as in the round before.
+            const SEA_ENDS: usize = 160;
+            let ends = STRIPS.into_iter().skip(1).map(|(line, ..)| line).chain([SEA_ENDS]);
+            for ((from, end), far) in
+                STRIPS.map(|(line, ..)| line).into_iter().zip(ends).zip(ship.far)
+            {
+                self.move_band(1, from..end, far, start);
+            }
+            for line in SEA_ENDS..HEIGHT {
+                self.put_word(SCROLL + 4 * line + 2, 0);
             }
         }
         debug_assert_eq!(BLOCK, 2);
@@ -650,11 +694,15 @@ impl Screen {
             self.put_word(SCROLL + 4 * line + 2 * number, x.wrapping_neg() as u16);
         }
         let plane = &self.planes[number];
-        let [left, top] = [x, y].map(|at| usize::from(at.max(0) as u16));
+        // The sea has no end: what the chip has at the start is seen again and again.
+        let around = (number, self.round) == (1, SHIP);
+        let [left, top] =
+            [x, y].map(|at| usize::from(if around { at as u16 } else { at.max(0) as u16 }));
         for down in (top + lines.start) / 8..=(top + lines.end - 1) / 8 {
             // One more, because some lines of the far plane may move to it.
             for across in left / 8..=left / 8 + WIDTH / 8 + 1 {
-                let mut cell = plane.cell(across, down).unwrap_or(0);
+                let from = if around { across % 64 } else { across };
+                let mut cell = plane.cell(from, down).unwrap_or(0);
                 if let (1, (cells, Some(from))) = (number, &self.waves)
                     && let Some(row) = (down % 32).checked_sub(WAVE_ROW)
                     && row < WAVE_SIZE[1]
@@ -771,6 +819,36 @@ impl Screen {
         const FIRST: [usize; 2] = [0x52, 0x86];
         self.write_word(rom, FIRST[seat], GAME)?;
         self.write_word(rom, FIRST[seat] + 10, OVER)
+    }
+
+    /// Asks a player for their name, next to their points.
+    pub fn ask_name(&mut self, rom: &Rom, seat: usize, score: u32) -> Result<(), DataError> {
+        const WHO: [(u32, usize); 2] = [(0x57C6, 4), (0x57CE, 4)];
+        const NAME: [u16; 4] = [14, 1, 13, 5];
+        const FIRST: usize = 0x02;
+        const OTHER: usize = 0x34;
+        let first = FIRST + OTHER * seat;
+        self.write_word(rom, first, WHO[seat])?;
+        for i in 0..6 {
+            let digit = (score >> (20 - 4 * i) & 0xF) as u16;
+            self.put_word(WINDOW + 128 + first + 8 + 2 * i, DIGITS + digit);
+        }
+        for (i, letter) in NAME.into_iter().enumerate() {
+            self.put_word(WINDOW + 128 * 2 + first + 2 * i, LETTERS + letter);
+        }
+        self.put_word(WINDOW + 128 * 2 + first + 0x10, LETTERS + END_OF_NAME);
+        self.write_letter(seat, 0, Some(0));
+        Ok(())
+    }
+
+    /// A letter of the name of a player: 0 is A, and 26 is the end. Without it, nothing.
+    pub fn write_letter(&mut self, seat: usize, at: u8, letter: Option<u8>) {
+        const FIRST: [usize; 2] = [0x0C, 0x40];
+        const Z: u8 = 25;
+        let cell = letter.map_or(NOTHING, |letter| {
+            LETTERS + if letter > Z { END_OF_NAME } else { u16::from(letter) + 1 }
+        });
+        self.put_word(WINDOW + 128 * 2 + FIRST[seat] + 2 * usize::from(at), cell);
     }
 
     /// Asks a player without lives whether they go on, so many times yet. The other answer is a new game if there has

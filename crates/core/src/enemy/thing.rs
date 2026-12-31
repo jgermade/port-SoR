@@ -6,7 +6,7 @@
 
 use super::{
     DEPTH, Doing, Enemy, HEIGHT, LAST, LIFT, Rules, Scene, Touch, Who, X, beach, boss, bridge,
-    clawed, fiery, set_whole, shutter, strongman, whole,
+    clawed, fiery, set_whole, shutter, strongman, twins, whole,
 };
 use crate::{
     DataError,
@@ -160,7 +160,7 @@ pub(super) struct Things {
     gust: [[i16; 4]; 4],
     winds: [i16; 6],
     /// What each number in [`Enemy::points`] means.
-    points: [u32; 25],
+    points: [u32; 26],
 }
 
 impl Things {
@@ -241,6 +241,7 @@ pub(super) fn tables() -> impl Iterator<Item = (u8, u32)> {
             (clawed::KIND, clawed::ANIMATIONS),
             (clawed::CLAWS, clawed::ANIMATIONS),
             (clawed::ECHO, clawed::ANIMATIONS),
+            (twins::KIND, twins::ANIMATIONS),
             (strongman::KIND, strongman::ANIMATIONS),
             (strongman::ARMS, strongman::ANIMATIONS),
         ])

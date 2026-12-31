@@ -2,7 +2,9 @@
 //! the buttons that are down; the picture and the sound are read from the memory of this module.
 
 use port_sor_core::{
+    best::Best,
     game::{Game, Moment, Setup},
+    last::Left,
     palette::rgb,
     player::{Pad, button},
     rom::{self, Rom},
@@ -12,7 +14,7 @@ use port_sor_core::{
 pub mod exports;
 
 /// The rounds that can be played.
-pub const ROUNDS: u16 = 4;
+pub const ROUNDS: u16 = 5;
 
 /// Everything that the page sees.
 #[derive(Default)]
@@ -30,6 +32,8 @@ pub struct Player {
     game: Option<Game>,
     sound: Option<Sound<'static>>,
     held: [u8; 2],
+    /// The table of the best ones, which stays from one game to another.
+    pub best: Option<Best>,
 }
 
 impl Player {
@@ -86,15 +90,27 @@ impl Player {
             self.fail(error.to_string());
             return 0;
         }
+        self.best = Some(game.best);
         let pictures = match game.moment {
             Moment::Playing => 2,
             Moment::Coming(_) | Moment::Late(_) | Moment::Leaving(_) | Moment::Counting(_) => 1,
             Moment::Finished => return self.go_on(),
-            Moment::Over => 0,
+            Moment::Over => {
+                self.message = table(&game.best);
+                0
+            }
         };
         self.ask();
         self.draw();
         pictures
+    }
+
+    /// Whether there are two players, or were.
+    pub fn has_two(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| {
+            let mate = &game.world.mate;
+            mate.here || mate.gone || mate.counted || game.left[1] != Left::Nothing
+        })
     }
 
     /// Begins the next round. Says for how many pictures its first picture stays.
@@ -145,10 +161,25 @@ impl Player {
     }
 }
 
+/// The end of a game, and the best ones, with a mark next to those who have just written their name.
+fn table(best: &Best) -> String {
+    let mut all = String::from("Game over\n");
+    for (i, entry) in best.0.iter().enumerate() {
+        let letter =
+            |letter: u8| if (1..=26).contains(&letter) { (b'@' + letter) as char } else { ' ' };
+        let name: String = entry.name.into_iter().map(letter).collect();
+        let marks = [1, 2].map(|bit| if entry.marks & bit != 0 { "◂" } else { "" }).concat();
+        let place = i + 1;
+        all +=
+            &format!("\n{place:2}  {name}  {:06x}  round {} {marks:1}", entry.score, entry.round);
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use port_sor_core::{count::Count, game::Start};
+    use port_sor_core::{best::Entry, count::Count, game::Start};
 
     const SETUP: Setup = Setup {
         round: 0,
@@ -157,9 +188,20 @@ mod tests {
         steps: 0,
         players: [Some(Start { player: 0, lives: 3, score: 0, calls: 1, extra: 0 }), None],
         gone: [None; 2],
+        joins: None,
         continues: [0; 2],
         lives_again: 3,
+        best: None,
     };
+
+    #[test]
+    fn the_best_ones_are_written() {
+        let mut best = Best::default();
+        best.0[1] = Entry { score: 0x01_2300, marks: 2, round: 5, name: [1, 26, 27], level: 1 };
+        let all = table(&best);
+        assert_eq!(all.lines().count(), 12);
+        assert_eq!(all.lines().nth(3), Some(" 2  AZ   012300  round 5 ◂"));
+    }
 
     #[test]
     fn says_what_is_wrong_with_a_file() {
@@ -202,5 +244,31 @@ mod tests {
         }
         assert!(player.game.is_none() && !player.message.is_empty());
         assert_eq!(player.step([0; 2]), 0);
+    }
+
+    #[test]
+    #[cfg_attr(not(has_sor1), ignore = "needs the user's ROM in roms/sor1.zip")]
+    fn the_second_one_comes_in_and_who_ends_writes_their_name() {
+        let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
+        let mut player = Player { file, ..Player::default() };
+        let mut setup = Setup { joins: Some(0), ..SETUP };
+        setup.players[0].as_mut().unwrap().lives = 0;
+        assert!(player.load() && player.start(setup));
+        (0..100).for_each(|_| assert_ne!(player.step([0; 2]), 0));
+        assert!(!player.has_two());
+        (0..9).for_each(|_| assert_ne!(player.step([0, button::START]), 0));
+        assert!(player.has_two());
+        let game = player.game.as_mut().unwrap();
+        // The time ends for both, and only the first one has enough points.
+        (game.time, game.world.player.score) = ((1, 1), 90_500);
+        let mut steps = 0;
+        while player.step([if steps % 8 == 0 { button::C } else { 0 }, 0]) != 0 {
+            steps += 1;
+            assert!(steps < 3000);
+        }
+        assert!(player.message.contains(" AAA  090500  round 1 ◂"), "{}", player.message);
+        // It stays for the next game.
+        assert!(player.start(Setup { best: player.best, ..SETUP }));
+        assert!(player.game.unwrap().best.0.iter().any(|entry| entry.score == 0x09_0500));
     }
 }

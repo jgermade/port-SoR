@@ -1,5 +1,6 @@
 // Plays dist/index.html in Chromium, on a computer and on a phone, with the ROM in roms/sor1.zip. Makes sure that the
-// player walks, that it is heard, that it goes fast enough, and that the other rounds and a game for two begin too. Needs Playwright.
+// player walks, that it is heard, that it goes fast enough, and that the other rounds and a game for two begin too, and that
+// somebody can come in later. Needs Playwright.
 // Usage: tools/build_web.sh && node tools/check_web.js [DIRECTORY for the pictures]
 const { chromium, devices } = require('playwright');
 const path = require('path');
@@ -56,7 +57,7 @@ async function check(browser, name, options) {
   });
   // Each round can be begun, and its picture is another one.
   const seen = [before];
-  for (const round of [2, 3, 4]) {
+  for (const round of [2, 3, 4, 5]) {
     await page.reload();
     await page.setInputFiles('#file', path.join(root, 'roms/sor1.zip'));
     await page.waitForFunction(() => !document.getElementById('begin').disabled);
@@ -86,6 +87,19 @@ async function check(browser, name, options) {
   await page.waitForTimeout(700);
   await page.screenshot({ path: path.join(pictures, `web-${name}-two.png`) });
   if (seen.includes(await look()) || !await page.isVisible('#game')) wrong.push('two do not begin');
+  // In a game for one, somebody else can come in later.
+  await page.reload();
+  await page.setInputFiles('#file', path.join(root, 'roms/sor1.zip'));
+  await page.waitForFunction(() => !document.getElementById('begin').disabled);
+  await page.click('#begin');
+  await page.waitForTimeout(3500);
+  if (await page.evaluate(() => window.core.two())) wrong.push('there are two already');
+  await page.keyboard.down('Digit2');
+  await page.waitForTimeout(1000);
+  await page.keyboard.up('Digit2');
+  await page.waitForTimeout(1500);
+  await page.screenshot({ path: path.join(pictures, `web-${name}-joined.png`) });
+  if (!await page.evaluate(() => window.core.two())) wrong.push('nobody else comes in');
   if (loud < 0.01) wrong.push('it is not heard');
   if (speed < 60) wrong.push('it is slow');
   console.log(`${name}: ${speed} steps in a second, where 30 are needed; ${wrong.join('; ') || 'all right'}`);

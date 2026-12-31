@@ -8,7 +8,7 @@
 
 use crate::{
     DataError,
-    camera::Camera,
+    camera::{Camera, SHIP},
     enemy::{Doing, Enemy, Rules, Scene, Who, thing},
     ground::Floor,
     orders::noise,
@@ -229,7 +229,9 @@ impl Police {
             const COMMON: usize = 1;
             const LAST: usize = 3;
             let (common, last) = (stage.sets[COMMON], stage.sets[LAST]);
-            if last != 0 || stage.flags & flag::LAST != 0 {
+            if round == SHIP && stage.flags & flag::LAST != 0 {
+                stage.drawing = Some(0);
+            } else if last != 0 || stage.flags & flag::LAST != 0 {
                 stage.loader.want(last);
             } else if common != 0 {
                 stage.loader.want((common - 1) * 3 + ENEMY_CELLS);
@@ -642,7 +644,8 @@ mod tests {
     /// Somebody has just called.
     fn called(others: &[Enemy]) -> Street {
         let from = i32::from(FROM) << 16;
-        let camera = Camera { place: [from, 0], limits: [0, i32::from(FROM) << 17], shakes: 0 };
+        let camera =
+            Camera { place: [from, 0], limits: [0, i32::from(FROM) << 17], shakes: 0, ship: None };
         let mut rules = enemy_rules();
         rules.police.flame = [0xFF; 12];
         rules.police.flame[..3].copy_from_slice(&[4, 8, BURNS]);

@@ -74,8 +74,10 @@ fn the_first_round_is_played() {
             steps: 0,
             players: [Some(game::Start { player, lives: 3, score: 0, calls: 1, extra: 0 }), None],
             gone: [None; 2],
+            joins: Some(3),
             continues: [0; 2],
             lives_again: 3,
+            best: None,
         };
         let mut game = game::Game::new(rom.clone(), setup).unwrap();
         let mut sum = 0xCBF2_9CE4_8422_2325_u64;
@@ -108,7 +110,18 @@ fn start(player: u8, lives: u8) -> Option<game::Start> {
 
 fn setup(round: u16, level: u8, players: [Option<game::Start>; 2], times: u8) -> game::Setup {
     let (gone, continues) = ([None; 2], [times; 2]);
-    game::Setup { round, level, random: 0, steps: 0, players, gone, continues, lives_again: 3 }
+    game::Setup {
+        round,
+        level,
+        random: 0,
+        steps: 0,
+        players,
+        gone,
+        joins: None,
+        continues,
+        lives_again: 3,
+        best: None,
+    }
 }
 
 fn mix(sum: &mut u64, number: u32) {
@@ -121,30 +134,33 @@ fn mix(sum: &mut u64, number: u32) {
 fn two_play() {
     let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
     let rom = Rom::load(&file).unwrap();
-    let sums = [(0, [0, 1]), (1, [1, 2]), (2, [2, 0]), (3, [0, 2])].map(|(round, players)| {
-        let players = players.map(|player| start(player, 3));
-        let setup = setup(round, 1, players, 0);
-        let mut game = game::Game::new(rom.clone(), setup).unwrap();
-        let mut sum = 0xCBF2_9CE4_8422_2325_u64;
-        for step in 0..1500 {
-            let pads = [(8, 200), (10, 170)].map(|(hits, walks)| {
-                let pressed = if step % hits == 0 { button::B } else { 0 };
-                let held = pressed | if step % walks < 100 { button::RIGHT } else { 0 };
-                Pad { held, pressed }
-            });
-            game.step(pads).unwrap();
-            game.orders.iter().for_each(|number| mix(&mut sum, number.into()));
-            if step % 50 == 0 {
-                game.draw().unwrap().into_iter().for_each(|color| mix(&mut sum, color.into()));
+    let sums = [(0, [0, 1]), (1, [1, 2]), (2, [2, 0]), (3, [0, 2]), (4, [1, 0])].map(
+        |(round, players)| {
+            let players = players.map(|player| start(player, 3));
+            let setup = setup(round, 1, players, 0);
+            let mut game = game::Game::new(rom.clone(), setup).unwrap();
+            let mut sum = 0xCBF2_9CE4_8422_2325_u64;
+            for step in 0..1500 {
+                let pads = [(8, 200), (10, 170)].map(|(hits, walks)| {
+                    let pressed = if step % hits == 0 { button::B } else { 0 };
+                    let held = pressed | if step % walks < 100 { button::RIGHT } else { 0 };
+                    Pad { held, pressed }
+                });
+                game.step(pads).unwrap();
+                game.orders.iter().for_each(|number| mix(&mut sum, number.into()));
+                if step % 50 == 0 {
+                    game.draw().unwrap().into_iter().for_each(|color| mix(&mut sum, color.into()));
+                }
             }
-        }
-        sum
-    });
+            sum
+        },
+    );
     let right = [
         0xE9BE_5A99_BADC_8823,
         0x3FF3_A907_2FD6_5E86,
         0xB7DE_E3B8_EA4A_4552,
         0x5951_5F9C_A94A_14A2,
+        0x2ABE_6C70_4E82_8611,
     ];
     assert_eq!(sums, right, "{sums:#x?}");
 }

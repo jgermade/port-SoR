@@ -6,11 +6,12 @@
 # games; THINGS=STEPS says how often in all of them.
 # In six more games, one in each of the first rounds, a player goes alone against the enemies of the round, twice as long;
 # there the camera and the program of the round are compared too.
-# In the last eight, two in each round that can be played, ours has only the buttons and the start: in one of them two players go
-# together, and in the other one a player with a single life is asked again and again whether they go on.
+# In the last fifteen, three in each round that can be played, ours has only the buttons and the start: in one of them two
+# players go together, in another one a player with a single life is asked again and again whether they go on, and in the
+# last one, longer, a second player comes in later, and whoever has enough points writes their name at the end.
 # Usage: tools/compare_play.sh [SEED [FRAMES]]
 #
-# It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about two minutes with four processors.
+# It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about three minutes with four processors.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export seed=${1:-1} frames=${2:-4000}
@@ -30,12 +31,14 @@ one() { # PLAYER ROUND
         "$viewer" play roms/sor1.zip "$out/$name.wram"
         return
     fi
-    if [ "$1" = two ] || [ "$1" = asked ]; then
-        who=(axel+blaze adam+axel blaze+adam) lives=9,2 continues=0
+    if [ "$1" = two ] || [ "$1" = asked ] || [ "$1" = joined ]; then
+        who=(axel+blaze adam+axel blaze+adam) lives=9,2 continues=0 length=$((frames * 2))
         [ "$1" = two ] || who=(blaze axel adam) lives=0 continues=9
+        [ "$1" != joined ] || export JOIN=500 lives=1 continues= length=$((frames * 4))
         tools/refemu/random_inputs.py 1 100 "${who[$(((seed + $2) % 3))]}" > "$out/$name.txt"
-        BOT=$((seed * 8 + $2)) LIVES=$lives CONTINUES=$continues LOG_ORDERS=1 ROUND=$2 python3 tools/refemu/play.py "$core" roms/sor1.zip \
-            "$out/$name.txt" "$((frames * 2))" "$out/$name.wram"
+        [ -z "$continues" ] || export CONTINUES=$continues
+        BOT=$((seed * 8 + $2)) LIVES=$lives LOG_ORDERS=1 ROUND=$2 python3 tools/refemu/play.py "$core" roms/sor1.zip \
+            "$out/$name.txt" "$length" "$out/$name.wram"
         "$viewer" game roms/sor1.zip "$out/$name.wram"
         return
     fi
@@ -60,7 +63,7 @@ run() {
     [ "$result" = ok ]
 }
 export -f one run
-if printf '%s\n' alone" "{0..5} two" "{0..3} asked" "{0..3} {axel,adam,blaze}" "{0..7} | xargs -P "$(nproc)" -L 1 bash -c 'run "$@" || exit 1' run; then
+if printf '%s\n' alone" "{0..5} two" "{0..4} asked" "{0..4} joined" "{0..4} {axel,adam,blaze}" "{0..7} | xargs -P "$(nproc)" -L 1 bash -c 'run "$@" || exit 1' run; then
     echo "All the same."
 else
     echo "There are differences: see $out/*.log" >&2

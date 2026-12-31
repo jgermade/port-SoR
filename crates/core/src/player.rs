@@ -10,6 +10,7 @@ use crate::{
     enemy::{
         self, Doing, Enemy, Who, boss, fiery, strongman, struck,
         thing::{self, kind, order},
+        twins,
     },
     ground::{Floor, Ground},
     orders::{Orders, noise},
@@ -52,6 +53,7 @@ const OVERS: usize = 15;
 const OVER_CLAWED: u32 = 0x4BAA;
 const OVER_STRONGMAN: u32 = 0x4BE6;
 const OVER_FIERY: u32 = 0x4B32;
+const OVER_TWIN: u32 = 0x4C86;
 /// More than any animation has.
 const FRAMES: usize = 12;
 /// All states are below.
@@ -221,6 +223,8 @@ pub enum State {
     Slammed = 0x72,
     /// The same, before that.
     Suplexed = 0x84,
+    /// A twin of the fifth round throws them.
+    Flung = 0x88,
     /// Hit by the other player, who holds them.
     Kneed = 0x8A,
     /// Lifted by the enemy of the end of the third round.
@@ -234,7 +238,7 @@ pub enum State {
 }
 
 impl State {
-    const ALL: [Self; 66] = [
+    const ALL: [Self; 67] = [
         Self::Stand,
         Self::Idle,
         Self::Walk,
@@ -297,6 +301,7 @@ impl State {
         Self::Tossed,
         Self::Slammed,
         Self::Suplexed,
+        Self::Flung,
         Self::Kneed,
         Self::Climb,
         Self::Somersault,
@@ -436,11 +441,13 @@ pub struct Rules {
     edges: Vec<u8>,
     /// Along and up: when an enemy that is held is passed over, and when it is passed again.
     over: [[[i8; 2]; FRAMES]; 2],
-    over_boss: [[[[i8; 2]; FRAMES]; 2]; 4],
+    over_boss: [[[[i8; 2]; FRAMES]; 2]; 5],
     /// The same over the other player, by who that is, and whether it is the other one who moves.
     over_mate: Vec<Option<(bool, OverMate)>>,
     /// The same, from the enemy that throws the player.
     thrown: [[i8; 2]; FRAMES],
+    /// The same when a twin throws them, over her or backwards.
+    thrown_by_twin: [[[i8; 2]; FRAMES]; 2],
     /// Along and across, for each state.
     speeds: Vec<[i32; 2]>,
     jump: i32,
@@ -535,9 +542,11 @@ impl Rules {
                 [over(OVER_BOSS, 6)?, over(OVER_BOSS, 24)?],
                 [over(OVER_STRONGMAN, 6)?, over(OVER_STRONGMAN, 24)?],
                 [over(OVER_FIERY, 6)?, over(OVER_FIERY, 24)?],
+                [over(OVER_TWIN, 6)?, over(OVER_TWIN, 24)?],
             ],
             over_mate: (0..OVERS as u32).map(over_mate).collect::<Result<_, _>>()?,
             thrown: over(OVER, 14)?,
+            thrown_by_twin: [over(OVER_TWIN, 14)?, over(OVER_TWIN, 16)?],
             speeds: (0..u32::from(STATES) / 2)
                 .map(|state| Ok([speed(speeds + 2 * state)?, speed(speeds + 2 * state + 1)?]))
                 .collect::<Result<_, _>>()?,
@@ -783,6 +792,7 @@ const WALKING_ARMED: u8 = 0x30;
 const OVER_ENEMY: u8 = 0x7C;
 /// The same, when an enemy throws the player.
 const THROWN: u8 = 0x8C;
+const OVER_HEAD: u8 = 0x90;
 /// Over the other player, in [`State::Climb`].
 const CLIMBING: u8 = 0x9C;
 const ADAM: u8 = 1;
@@ -1130,8 +1140,9 @@ impl Fighter {
         if self.state != State::Stand {
             self.rest(rules, State::Stand);
             (self.damage, self.knocks, self.contact, self.message) = (0, false, Contact::None, 0);
-            (self.attack, self.body, self.other, self.held, self.owed) =
-                (None, None, None, None, None);
+            (self.attack, self.body, self.other, self.held) = (None, None, None, None);
+            // What they were going to lose is still there.
+            self.owed = self.owed.filter(|owed| *owed != 0);
             (self.kept, self.keep, self.keep_speed, self.walked) = ((0, 0), false, false, false);
             (self.again, self.series, self.series_steps) = (false, State::Hit4, 0);
             (self.landed, self.stopped, self.hold_steps) = (false, None, 0);
@@ -1476,6 +1487,7 @@ impl Fighter {
                 }
             }
             State::Thrown => self.be_thrown(rules, others),
+            State::Flung => self.be_flung(rules, others),
             State::Tossed => self.be_tossed(rules, others),
             State::Suplexed => self.be_suplexed(rules, others),
             State::Kneed => {
@@ -1841,6 +1853,10 @@ impl Fighter {
                 self.down_steps = 8;
                 self.change(rules, State::Kneed);
             }
+            9 => {
+                self.thrown_steps = 5;
+                self.change(rules, State::Flung);
+            }
             0xB => self.change(rules, State::Tossed),
             0xC => {
                 let hits = if others.mate.number == BLAZE { 3 } else { 1 };
@@ -1896,7 +1912,10 @@ impl Fighter {
         }
         let passes = |mate: &mut Self| matches!(mate.state, State::Vault | State::VaultBack);
         let passed = others.mate_in(self.held).is_some_and(passes);
-        if pad.pressed & button::C != 0 && !passed {
+        // Nobody is thrown off a twin.
+        let twin =
+            self.held.and_then(|held| others.see(held)).is_some_and(|it| it.kind == twins::KIND);
+        if pad.pressed & button::C != 0 && !passed && !twin {
             self.orders.ask(noise::JUMP);
             return self.change(rules, State::Kick);
         }
@@ -1942,6 +1961,33 @@ impl Fighter {
             self.frame += 1;
             return;
         }
+        self.leave_hands(rules);
+    }
+
+    /// A twin throws them over her.
+    fn be_flung(&mut self, rules: &Rules, others: &Others) {
+        const MOVED: u8 = 1 << 1;
+        self.owe(others);
+        self.thrown_steps = self.thrown_steps.wrapping_sub(1);
+        if self.thrown_steps != 0 {
+            return;
+        }
+        let moved = self.bounces & MOVED != 0;
+        if self.frame == 0 && !moved {
+            self.bounces |= MOVED;
+            let [x, height] = [X, HEIGHT].map(|i| whole(self.place[i]));
+            set_whole(&mut self.place[X], x + if self.left { -30 } else { 30 });
+            set_whole(&mut self.place[HEIGHT], height + 8);
+        } else if self.frame == 1 {
+            return self.leave_hands(rules);
+        } else {
+            self.frame += 1;
+        }
+        self.thrown_steps = 3;
+    }
+
+    /// Flies away from who has thrown them.
+    fn leave_hands(&mut self, rules: &Rules) {
         let x = whole(self.place[X]) + if self.left { -32 } else { 32 };
         set_whole(&mut self.place[X], x);
         self.hurt = true;
@@ -1981,7 +2027,6 @@ impl Fighter {
 
     /// The other one throws them backwards. They go around with them, and then fly.
     fn be_suplexed(&mut self, rules: &Rules, others: &mut Others) {
-        const OVER_HEAD: u8 = 0x90;
         self.owe(others);
         self.down_steps = self.down_steps.wrapping_sub(1);
         if self.down_steps != 0 {
@@ -2020,6 +2065,7 @@ impl Fighter {
                 // The program changes only the number of the state.
                 self.state = State::Slammed;
                 self.shakes = true;
+                self.orders.ask(noise::CRASH);
                 let owed = self.owed.take().unwrap_or(0);
                 self.lose(owed);
                 if self.energy == 0 {
@@ -2095,6 +2141,7 @@ impl Fighter {
         let path = match (self.animation & !3, self.passing_back) {
             (OVER_ENEMY, back) if enemy::ends_round(enemy.kind) => {
                 let list = match enemy.kind {
+                    twins::KIND => 4,
                     fiery::KIND => 3,
                     strongman::KIND => 2,
                     boss::KIND => 1,
@@ -2103,6 +2150,8 @@ impl Fighter {
                 &rules.over_boss[list][usize::from(back)]
             }
             (OVER_ENEMY, back) => &rules.over[usize::from(back)],
+            (THROWN, _) if enemy.kind == twins::KIND => &rules.thrown_by_twin[0],
+            (OVER_HEAD, _) if enemy.kind == twins::KIND => &rules.thrown_by_twin[1],
             (THROWN, _) => &rules.thrown,
             _ => return,
         };
@@ -2356,6 +2405,7 @@ impl Fighter {
                         | State::Tossed
                         | State::Slammed
                         | State::Suplexed
+                        | State::Flung
                         | State::Climb
                         | State::Somersault
                         | State::Dive
@@ -2496,8 +2546,9 @@ pub(crate) mod tests {
             ends: vec![0x11; codes / 2],
             edges: vec![0; codes / 2],
             over: [[[0; 2]; FRAMES]; 2],
-            over_boss: [[[[30, -20]; FRAMES]; 2]; 4],
+            over_boss: [[[[30, -20]; FRAMES]; 2]; 5],
             thrown: [[0; 2]; FRAMES],
+            thrown_by_twin: [[[0; 2]; FRAMES]; 2],
             // The first hit has it 30 pixels ahead and 50 up.
             sparks: core::array::from_fn(|place| (place == 4).then_some([[30, -50]; 3])),
             speeds,

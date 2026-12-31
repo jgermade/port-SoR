@@ -1,12 +1,12 @@
 //! The enemy at the end of the first round, and its boomerang, and what those of other rounds share with it.
 //!
-//! The program has four of these enemies, which share most of their code; the others that are here are in
-//! [`super::clawed`] and [`super::fiery`]. The states of the first one are at `$016CE4`, and those of the boomerang at `$017262`. When it is alone it follows plans: it goes round the player, throws
+//! The program has four of these enemies, which share most of their code; the others are in [`super::clawed`],
+//! [`super::fiery`] and [`super::twins`]. The states of the first one are at `$016CE4`, and those of the boomerang at `$017262`. When it is alone it follows plans: it goes round the player, throws
 //! the boomerang, and waits for it to come back.
 
 use super::{
     DEPTH, Doing, Enemy, HEIGHT, LAST, Rules, STAND, Scene, Touch, Who, X, clawed, fiery, noise,
-    thing,
+    thing, twins,
 };
 use crate::{
     DataError,
@@ -24,7 +24,7 @@ pub(super) const ANIMATIONS: u32 = 0x2_E8B4;
 
 /// The first of the four kinds that share the tables, which have a value for each one.
 const FIRST: u8 = 0x55;
-const HERE: usize = 3;
+const HERE: usize = 4;
 const STRENGTHS: u32 = 0x1_7F26;
 const ENERGIES: u32 = 0x1_7F2A;
 const POINTS: u32 = 0x1_6564;
@@ -132,7 +132,12 @@ impl Tables {
             *hand = rom.array(address).ok_or(DataError { address })?;
         }
         Ok(Self {
-            values: [Values::read(rom, 0)?, Values::read(rom, 1)?, Values::read(rom, 2)?],
+            values: [
+                Values::read(rom, 0)?,
+                Values::read(rom, 1)?,
+                Values::read(rom, 2)?,
+                Values::read(rom, 3)?,
+            ],
             in_hands: rom.array(IN_HANDS).ok_or(DataError { address: IN_HANDS })?,
             hands,
         })
@@ -168,7 +173,7 @@ pub struct Memory {
     pub plan: u8,
     /// Steps of that part.
     pub wait: u8,
-    /// Steps to come into the picture.
+    /// Steps to come into the picture. For the twins, what they tell the player whom they have.
     pub coming: u8,
     /// The player is near.
     pub near: bool,
@@ -184,7 +189,7 @@ pub struct Memory {
     pub attacker: Option<Who>,
     /// The boomerang, or whose it is.
     pub partner: Option<Slot>,
-    /// Steps that the boomerang falls after being hit.
+    /// Steps that the boomerang falls after being hit. For the twins, a bit says whether they throw.
     pub falling: u8,
     /// It has already stood still for the police that is here.
     pub warned: bool,
@@ -198,21 +203,23 @@ pub struct Memory {
     pub other: Option<Slot>,
     /// The other one has already told everybody that both have no energy.
     pub told: bool,
-    /// The player that the one with claws, or the one with fire, has chosen.
+    /// The player that the one with claws, the one with fire or a twin has chosen.
     pub chosen: u8,
-    /// The one with fire goes on with that one until it has run.
+    /// The one with fire goes on with that one until it has run, and a twin until it stops.
     pub keeps: bool,
     /// Steps until the one with fire does something else.
     pub pause: u8,
-    /// The one with fire was on the floor in the step before.
+    /// The one with fire, or a twin, was on the floor before this.
     pub lay: bool,
+    /// The twin who throws has already waited once.
+    pub waited: bool,
 }
 
 /// What the values of the program are for each kind.
 pub(super) fn own(kind: u8) -> &'static [(u8, Doing)] {
     use Doing::*;
     match kind {
-        KIND | clawed::KIND | fiery::KIND => &[
+        KIND | clawed::KIND | fiery::KIND | twins::KIND => &[
             (0, Arrive),
             (1, Decide),
             (2, Hit),
@@ -239,7 +246,7 @@ pub fn is_here(kind: u8) -> bool {
 
 /// Whether a kind is one of these enemies.
 pub fn is_boss(kind: u8) -> bool {
-    matches!(kind, KIND | clawed::KIND | fiery::KIND)
+    matches!(kind, KIND | clawed::KIND | fiery::KIND | twins::KIND)
 }
 
 /// Whom one of these enemies looks at in the rest of a step: the player, or what has just hit it.
@@ -259,6 +266,11 @@ const GOES: Goes = true;
 
 impl Enemy {
     pub(super) fn act_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> bool {
+        let twin = self.kind == twins::KIND;
+        if twin {
+            // It only hurts when it hits.
+            self.strength = 0;
+        }
         if self.doing != Doing::Arrive && !scene.player.counted && !scene.mate.counted {
             self.animated = false;
             return true;
@@ -283,8 +295,13 @@ impl Enemy {
             // It only hurts when it falls on somebody.
             self.strength = 0;
         }
+        if twin && self.doing == Doing::Arrive && self.waits_for_cells(scene) {
+            return true;
+        }
         match self.doing {
             Doing::Arrive => self.begin_as_boss(rules, scene),
+            Doing::Decide if twin => self.plan_as_twin(rules, scene),
+            Doing::Hit if twin => self.strike_as_twin(rules, scene),
             Doing::Decide if clawed => self.plan_with_claws(rules, scene),
             Doing::Hit if clawed => self.strike_with_claws(rules, scene),
             Doing::Decide if fiery => self.plan_with_fire(rules, scene),
@@ -431,6 +448,7 @@ impl Enemy {
         self.target = match self.kind {
             clawed::KIND => self.choose_for_claws(scene).0,
             fiery::KIND => self.choose_with_fire(scene),
+            twins::KIND => self.choose_as_twin(scene),
             _ => self.choose_player(scene),
         };
         scene.turn_to(self.target);
@@ -447,6 +465,10 @@ impl Enemy {
         }
         self.boss.floor = self.place[HEIGHT];
         self.attributes = LOOKS;
+        if self.kind == twins::KIND {
+            self.strength = 0;
+            self.begin_as_twin(scene);
+        }
         if self.kind == clawed::KIND {
             self.speed[X] = -ONE;
         }
@@ -488,7 +510,7 @@ impl Enemy {
         self.place[HEIGHT] = (height as u32).min(self.boss.floor as u32) as i32;
     }
 
-    fn is_down(&self) -> bool {
+    pub(super) fn is_down(&self) -> bool {
         whole(self.place[HEIGHT]) == whole(self.boss.floor)
     }
 
@@ -584,7 +606,7 @@ impl Enemy {
     /// Its last shout. The time does not count any more.
     fn cry_as_boss(&mut self, scene: &mut Scene) {
         scene.stage.beaten |= scene.stage.flags & flag::LAST != 0 && !self.has_other(scene);
-        scene.orders.ask(noise::BOSS_CRY);
+        scene.orders.ask(if self.kind == twins::KIND { noise::WHIPPER } else { noise::BOSS_CRY });
     }
 
     /// Does what the player who holds it says.
@@ -666,6 +688,9 @@ impl Enemy {
 
     /// Looks for what touches it. `None` if the step ends there.
     fn touch_as_boss(&mut self, rules: &Rules, scene: &mut Scene) -> Option<Touch> {
+        if self.kind == twins::KIND {
+            self.fill_register(rules, scene);
+        }
         let touch = self.touch(rules, scene);
         if let (Touch::Hits | Touch::Struck | Touch::Near, Some(Who::Player(seat))) =
             (touch, self.toucher)
@@ -1118,7 +1143,7 @@ impl Enemy {
         const HIDDEN: u8 = 0x5A;
         self.timer = self.timer.wrapping_sub(1);
         if self.energy > 0 {
-            self.boss.lay = self.kind == fiery::KIND;
+            self.boss.lay = matches!(self.kind, fiery::KIND | twins::KIND);
             if self.timer == 0 {
                 self.be_alone(rules);
             }
@@ -1562,7 +1587,7 @@ pub(super) mod tests {
         street.world.knock_all();
         street.step(NOTHING);
         assert_eq!(street.doing(0), Some(Doing::Hurt));
-        assert!(street.world.stage.checks);
+        assert_eq!(street.world.stage.knocked, 0);
         assert!(street.until(|world| world.others[0].unwrap().doing == Doing::Decide));
         assert_eq!(boss(&mut street).energy, 10);
     }
@@ -1591,6 +1616,7 @@ pub(super) mod tests {
                 random: &mut world.random,
                 stage: &mut world.stage,
                 police: &mut world.police,
+                left_over: &mut 0,
                 orders: &mut world.orders,
             });
             world.others[0] = Some(this);

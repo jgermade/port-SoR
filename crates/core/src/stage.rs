@@ -25,6 +25,10 @@ const THIRDS: u32 = 0x1_C1BC;
 pub(crate) const LAST: u32 = 0x1_C378;
 /// The number of the colors of the one of the end, which are not with the others.
 pub(crate) const LAST_COLORS: u8 = 15;
+/// What the big ones need when they come with the others, 6 bytes for each: the list of cells is the second one, and
+/// then where the lists of colors are.
+pub(crate) const BIG: u32 = 0x1_C3A8;
+const BIG_ONES: usize = 5;
 /// Lists of cells to load.
 const CELLS: u32 = 0x8672;
 const CELL_LISTS: usize = 0x1F;
@@ -42,11 +46,15 @@ const SETS: usize = 5;
 /// Where the cells of the enemy of the end of a round go among them.
 const LAST_SET: usize = 3;
 /// Segments that a round has before its end.
-const SEGMENTS: u16 = 3;
+const fn segments(round: u16) -> u16 {
+    if round < crate::camera::SHIP { 3 } else { 5 }
+}
 /// Cells that are unpacked while there is no picture.
 const SPEED: u16 = 5;
 /// The places of the enemies among the objects.
 const ENEMIES: usize = 32;
+/// The cells of the twins are copied in so many steps.
+const TWIN_PIECES: u8 = 42;
 /// The third round, and where it has things that no other one has.
 pub(crate) const BEACH: u16 = 2;
 const GATES: [i16; 2] = [0x288, 0x2B8];
@@ -112,6 +120,8 @@ pub struct Rules {
     looks: Looks,
     /// The cells of the enemy of the end.
     last: u8,
+    /// The cells of the big ones that come with the others.
+    big: [u8; BIG_ONES],
     /// How many cells each piece of each list has.
     cells: Vec<Vec<u16>>,
 }
@@ -145,15 +155,20 @@ impl Rules {
                 .collect::<Result<Vec<_>, _>>()
         };
         let last = LAST + 6 * u32::from(round) + 4;
+        let mut big = [0; BIG_ONES];
+        for (i, set) in (0..).zip(&mut big) {
+            *set = byte(BIG + 6 * i + 1)?;
+        }
         Ok(Self {
             round,
             // The program unpacks the lists to an address that ends in $6800.
             start: word(first + 2)?.wrapping_sub(0x6800),
             list,
-            loads: (0..=u32::from(SEGMENTS) + 1).map(load).collect::<Result<_, _>>()?,
+            loads: (0..=u32::from(segments(round)) + 1).map(load).collect::<Result<_, _>>()?,
             thirds: [word(thirds)? as u8, byte(thirds + 2)?],
             looks: Looks::read(rom)?,
             last: byte(last)?,
+            big,
             cells: (0..CELL_LISTS).map(cells).collect::<Result<_, _>>()?,
         })
     }
@@ -339,6 +354,8 @@ pub struct Stage {
     pub colors: [u8; 3],
     /// Enemies that use each of them.
     pub colored: [u8; 3],
+    /// The colors of the big one that has come with the others.
+    pub big: Option<u8>,
     /// Set that is being loaded.
     pub preparing: i8,
     /// The street goes on: the arrow appears.
@@ -348,7 +365,7 @@ pub struct Stage {
     /// The one of the end of the round has no energy, and the time does not count.
     pub beaten: bool,
     /// A player has come back, and the one of the end of the round falls when it finds it.
-    /// When there are two, each one has a bit.
+    /// When there are two, each one has a bit. If nobody finds the first, the program looks whether somebody is left.
     pub knocked: u8,
     /// The wind takes papers along the street.
     pub wind: bool,
@@ -363,16 +380,18 @@ pub struct Stage {
     pub named: bool,
     /// The round has ended.
     pub ends: bool,
-    /// A player has come back, and the program looks whether somebody is left.
-    pub checks: bool,
     /// What it asks the sound for.
     pub orders: Orders,
     /// The level, from 0.
     pub level: u8,
     /// Two players have played, even if one of them is not here any more.
     pub two: bool,
+    /// Both players play now. The next segment has the enemies for two.
+    pub both: bool,
     /// What is being loaded.
     pub loader: Loader,
+    /// The next piece of the cells of the twins, which are not in lists, while they are being copied.
+    pub drawing: Option<u8>,
 }
 
 impl Stage {
@@ -406,6 +425,9 @@ impl Stage {
     /// An enemy dies.
     pub(crate) fn lose(&mut self, looks: &Looks, round: u16, kind: u8, color: u8) {
         self.alive = self.alive.wrapping_sub(1);
+        if is_big(kind) {
+            return self.lose_big();
+        }
         if self.flags & flag::WAVES == 0 {
             return;
         }
@@ -428,6 +450,20 @@ impl Stage {
         }
     }
 
+    /// What it does for one that needs more than the others.
+    fn lose_big(&mut self) {
+        self.room = self.room.wrapping_add(1);
+        self.users[LAST_SET] = self.users[LAST_SET].wrapping_sub(1);
+        if self.users[LAST_SET] == 0 {
+            // It took the cells of the others, and now they have to be loaded again.
+            self.sets[1..].fill(0);
+        }
+        self.colored[2] = self.colored[2].wrapping_sub(1);
+        if self.flags & flag::ALL != 0 && self.alive == 0 {
+            self.end_segment();
+        }
+    }
+
     /// Whether a bit of [`Self::knocked`] is there. It is asked once.
     pub(crate) fn knocks(&mut self, bit: u8) -> bool {
         let there = self.knocked & 1 << bit != 0;
@@ -438,6 +474,13 @@ impl Stage {
     /// Nobody else comes, because the round ends.
     pub(crate) fn wait_for_end(&mut self) {
         self.go(Phase::Clear);
+    }
+
+    /// The piece of the cells of the twins that has to be copied in this step.
+    pub(crate) fn draw(&mut self) -> Option<u8> {
+        let piece = self.drawing?;
+        self.drawing = (piece < TWIN_PIECES).then_some(piece + 1);
+        self.drawing.map(|_| piece)
     }
 
     /// The rain has another color every four steps.
@@ -492,9 +535,10 @@ impl Stage {
     ) -> bool {
         match self.phase {
             Phase::Next => {
+                self.two |= self.both;
                 self.room = 0;
                 self.load(rules, self.segment + 1);
-                if self.segment >= SEGMENTS {
+                if self.segment >= segments(rules.round) {
                     self.go(Phase::Last);
                 } else {
                     self.fill(rules, others, ground, camera);
@@ -514,7 +558,8 @@ impl Stage {
             Phase::Load => self.bring(rules, others, ground, camera),
             Phase::Clear => {
                 let left = |other: &Option<Enemy>| other.is_some_and(|enemy| enemy.is_common());
-                if core::mem::take(&mut self.checks)
+                // The program has only one bit for this and for the one that falls when a player comes back.
+                if self.knocks(0)
                     && self.flags & flag::LAST == 0
                     && !others.iter().take(ENEMIES).any(left)
                 {
@@ -712,6 +757,11 @@ impl Stage {
             return;
         }
         let chosen = self.waves.iter().enumerate().find_map(|(index, entry)| {
+            if is_big(entry.kind) {
+                let set = rules.big.get(usize::from(entry.color & 0xF)).copied()?;
+                let fits = self.fits_big(set, entry.color);
+                return fits.then_some((index, [LAST_SET, 2], [set, entry.color]));
+            }
             let (set, colors) = rules.looks.of(entry.kind, entry.color)?;
             let set = (set, self.place_for_cells(rules, set)?);
             let colors = (colors & !THIRD, self.place_for_colors(colors)?);
@@ -719,8 +769,17 @@ impl Stage {
         });
         if let Some(chosen) = chosen {
             self.chosen = chosen;
+            if let (_, [LAST_SET, _], [_, color]) = chosen {
+                (self.colors[0], self.big) = (color, Some(color));
+            }
             self.go(Phase::Load);
         }
+    }
+
+    /// A big one needs the cells of two of the others, and also of their colors.
+    fn fits_big(&self, set: u8, colors: u8) -> bool {
+        (self.sets[LAST_SET] == set || self.users[1..=LAST_SET] == [0; 3])
+            && (self.colors[2] == colors || self.colored[0] == 0 && self.colored[2] == 0)
     }
 
     fn is_last(&self) -> bool {
@@ -757,8 +816,12 @@ impl Stage {
         let (index, [place, colors], [set, color]) = self.chosen;
         if self.flags & flag::ASKED == 0 {
             self.flags |= flag::ASKED;
-            // The program loads them again even if they are there.
-            self.loader.ask(rules, list(set, place));
+            if place != LAST_SET {
+                // The program loads them again even if they are there.
+                self.loader.ask(rules, list(set, place));
+            } else if self.sets[place] != set {
+                self.loader.ask(rules, set);
+            }
         }
         let Some(entry) = self.waves.get(index).copied() else { return };
         if !self.loader.queue.is_empty() || !self.come(&entry, others, ground, camera) {
@@ -792,6 +855,11 @@ impl Stage {
     }
 }
 
+/// Whether a kind needs more than the others to come with them.
+fn is_big(kind: u8) -> bool {
+    !matches!(kind, 0x20..=0x27 | 0x2A)
+}
+
 /// The list of cells of a set in a place.
 fn list(set: u8, place: usize) -> u8 {
     const FIRST: u8 = 0xB;
@@ -820,7 +888,7 @@ fn put(entry: &Entry, x: i16, ground: &Ground, camera: i16) -> Enemy {
         // Of two that end a round, this says which one it is.
         let is_one = entry.kind == strongman::KIND;
         *(if is_one { &mut object.distances } else { &mut object.drop }) = entry.distances;
-        object.color = if entry.kind == thing::kind::LAMP { entry.color } else { 0 };
+        object.color = if is_one || entry.kind == thing::kind::LAMP { entry.color } else { 0 };
     } else {
         (object.distances, object.color) = (entry.distances, entry.color);
     }
@@ -1004,7 +1072,7 @@ mod tests {
             street.stage.flags = flags;
             street.step(0);
             assert_eq!(street.stage.phase, Phase::Clear);
-            street.stage.checks = true;
+            street.stage.knocked = 3;
             street.step(0);
             street.stage.phase
         };
@@ -1017,7 +1085,7 @@ mod tests {
     #[test]
     fn the_last_segment_loads_the_one_of_the_end() {
         let mut street = stopped();
-        (street.stage.segment, street.stage.flags) = (SEGMENTS, 0);
+        (street.stage.segment, street.stage.flags) = (segments(0), 0);
         street.stage.go(Phase::Next);
         street.step(0);
         assert_eq!(street.stage.phase, Phase::Last);
@@ -1046,5 +1114,32 @@ mod tests {
             (others.iter().flatten().count(), stage.alive)
         });
         assert_eq!(there, [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn who_comes_in_later_counts_from_the_next_segment_on() {
+        let (rules, ground) = (rules(), Ground::flat(Floor::Still, 160));
+        let mut others = vec![None; 40];
+        let mut stage = Stage::start(&rules, 0, false, &mut others, &ground, 0x200);
+        stage.both = true;
+        stage.go(Phase::Walk);
+        stage.step(&rules, &mut others, &ground, 0, 100);
+        assert!(!stage.two);
+        stage.go(Phase::Next);
+        stage.step(&rules, &mut others, &ground, 0, 100);
+        assert!(stage.two);
+        // It stays so when one of them goes.
+        stage.both = false;
+        stage.go(Phase::Next);
+        stage.step(&rules, &mut others, &ground, 0, 100);
+        assert!(stage.two);
+    }
+
+    #[test]
+    fn the_cells_of_the_twins_are_copied_in_pieces() {
+        let mut stage = Stage { drawing: Some(0), ..Stage::default() };
+        let pieces: Vec<u8> = core::iter::from_fn(|| stage.draw()).collect();
+        assert_eq!(pieces, (0..TWIN_PIECES).collect::<Vec<_>>());
+        assert_eq!((stage.drawing, stage.draw()), (None, None));
     }
 }

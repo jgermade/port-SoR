@@ -57,7 +57,9 @@ pub mod noise {
     pub const SHOUT: [u8; 3] = [0xDB, 0xD0, 0xD2];
     /// A life is lost, by player.
     pub const DIE: [u8; 3] = [0xD6, 0xD7, 0xD4];
-    /// The enemy of the whip dies, or begs.
+    /// The twins at the end of the fifth round make an effort.
+    pub const TWIN_SHOUT: u8 = 0xD3;
+    /// The enemy of the whip dies, or begs, and the twins die.
     pub const WHIPPER: u8 = 0xD5;
     /// The other enemies die, by the parity of where they are.
     pub const CRY: [u8; 2] = [0xD8, 0xD9];
@@ -125,6 +127,14 @@ impl Orders {
         }
     }
 
+    /// Takes back a sound.
+    pub(crate) fn forget(&mut self, number: u8) {
+        if let Some(at) = self.all.iter().position(|place| *place == number) {
+            self.all.copy_within(at + 1.., at);
+            self.all[MOST - 1] = 0;
+        }
+    }
+
     /// What has been asked for.
     pub fn iter(&self) -> impl Iterator<Item = u8> + '_ {
         self.all.iter().copied().take_while(|number| *number != 0)
@@ -157,5 +167,14 @@ mod tests {
             more.ask(number);
         }
         assert_eq!(more.iter().count(), MOST);
+    }
+
+    #[test]
+    fn an_order_is_taken_back() {
+        let mut orders = Orders::default();
+        [3, 1, 2].into_iter().for_each(|number| orders.ask(number));
+        orders.forget(1);
+        orders.forget(7);
+        assert_eq!(orders.iter().collect::<Vec<_>>(), [3, 2]);
     }
 }

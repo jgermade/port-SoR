@@ -19,6 +19,13 @@ const MIDDLE: [i32; 2] = [0x110 * ONE, 0x130 * ONE];
 /// The most that it advances in a step.
 const FASTEST: i32 = 3 * ONE;
 
+/// The fifth round is on a ship.
+pub(crate) const SHIP: u16 = 4;
+/// How the far plane of that round moves: the first line of each strip, its part of what the picture moves, and what it
+/// moves on its own before that.
+pub(crate) const STRIPS: [(usize, [i32; 2], i32); 4] =
+    [(0, [1, 8], 8), (80, [1, 4], 8), (112, [1, 2], 6), (128, [3, 4], 6)];
+
 /// Where the picture stops in a round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stops([u16; COUNT]);
@@ -40,6 +47,27 @@ impl Stops {
     }
 }
 
+/// What moves on its own in the ship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ship {
+    /// Steps until it is pushed the other way.
+    left: u8,
+    /// How much its speed changes in each step, and its speed, with 16 bits of fraction.
+    push: i32,
+    speed: i32,
+    /// Where the picture was in the step before.
+    before: i16,
+    /// How far each strip of the far plane is.
+    pub(crate) far: [i16; STRIPS.len()],
+}
+
+impl Ship {
+    fn new(from: i16) -> Self {
+        // It begins in the middle of a push.
+        Self { left: 20, push: -0x800, speed: 0, before: from, far: [0; STRIPS.len()] }
+    }
+}
+
 /// The part of the street that is in the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Camera {
@@ -49,9 +77,46 @@ pub struct Camera {
     pub limits: [i32; 2],
     /// Steps that the picture shakes.
     pub shakes: u8,
+    /// Only in the round that has it.
+    pub ship: Option<Ship>,
 }
 
 impl Camera {
+    /// At the start of a round, where the picture can go until some place.
+    pub(crate) fn at_start(round: u16, start: [i16; 2], stop: i16) -> Self {
+        let long = |at: i16| i32::from(at) << 16;
+        Self {
+            place: start.map(long),
+            limits: [start[0], stop].map(long),
+            shakes: 0,
+            ship: (round == SHIP).then(|| Ship::new(start[0])),
+        }
+    }
+
+    /// The ship begins to go up and down again, from its place.
+    pub(crate) fn calm(&mut self) {
+        if let Some(ship) = &mut self.ship {
+            *ship = Ship { before: ship.before, far: ship.far, ..Ship::new(0) };
+        }
+    }
+
+    /// The ship goes up and down, and the sea and the clouds go by.
+    pub(crate) fn sail(&mut self) {
+        const STEPS: u8 = 40;
+        let now = self.pixels()[0];
+        let Some(ship) = &mut self.ship else { return };
+        let moved = i32::from(now.wrapping_sub(core::mem::replace(&mut ship.before, now)));
+        for (far, (_, [part, of], own)) in ship.far.iter_mut().zip(STRIPS) {
+            *far = far.wrapping_add(((moved + own) * part / of) as i16);
+        }
+        ship.speed += ship.push;
+        ship.left -= 1;
+        if ship.left == 0 {
+            (ship.left, ship.push) = (STEPS, -ship.push);
+        }
+        self.place[1] = self.place[1].wrapping_add(ship.speed);
+    }
+
     /// Its left and upper sides, in pixels.
     pub fn pixels(&self) -> [i16; 2] {
         self.place.map(whole)
@@ -127,7 +192,7 @@ mod tests {
     const STOPS: Stops = Stops([100, 900, 0xFFFF, 0, 0, 0, 0]);
 
     fn camera(x: i32) -> Camera {
-        Camera { place: [x * ONE, 0], limits: [0, 100 * ONE], shakes: 0 }
+        Camera { place: [x * ONE, 0], limits: [0, 100 * ONE], shakes: 0, ship: None }
     }
 
     #[test]
@@ -164,6 +229,30 @@ mod tests {
             camera.pixels()[1]
         });
         assert_eq!(ys, [3, 0, 3, 0, 0]);
+    }
+
+    #[test]
+    fn the_ship_goes_up_and_down() {
+        let mut camera = Camera::at_start(SHIP, [0x300, 0], 0x4C0);
+        let mut ys = alloc::vec![];
+        for _ in 0..80 {
+            camera.sail();
+            ys.push(camera.pixels()[1]);
+        }
+        assert_eq!((ys[0], ys.iter().min(), camera.place[1]), (-1, Some(&-13), 0));
+        assert_eq!(camera.ship.unwrap().far, [80, 160, 240, 320]);
+        set_whole(&mut camera.place[0], 0x303);
+        camera.sail();
+        assert_eq!(camera.ship.unwrap().far, [81, 162, 244, 326]);
+        assert_eq!(Camera::at_start(3, [0, 0], 0).ship, None);
+        // The scene of the police begins the movement again, but the sea stays where it was.
+        (0..30).for_each(|_| camera.sail());
+        let far = camera.ship.unwrap().far;
+        camera.calm();
+        camera.place[1] = 0;
+        assert_eq!(camera.ship.unwrap().far, far);
+        camera.sail();
+        assert_eq!(camera.pixels()[1], -1);
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod strongman;
 pub mod thing;
 mod thrower;
 pub mod trio;
+pub mod twins;
 mod whipper;
 
 use crate::{
@@ -400,6 +401,8 @@ pub struct Rules {
     /// By kind.
     of_things: Vec<(u8, Vec<Option<Action>>)>,
     boxes: Vec<Option<Volume>>,
+    /// The twins have those of the players.
+    boxes_of_twins: Vec<Option<Volume>>,
     directions: Vec<[u16; 2]>,
     /// The state, and what it has already done.
     decisions: [(u8, [[u8; 2]; 6]); 5],
@@ -464,14 +467,12 @@ impl Rules {
             }
             Ok(all)
         };
-        let mut boxes = Vec::new();
-        // The table ends before the number 255.
-        while let Ok(volume) = BoxNumber(boxes.len() as u8).read(rom, Owner::Other) {
-            boxes.push(volume);
-            if boxes.len() > usize::from(u8::MAX) {
-                break;
-            }
-        }
+        // A table can end before the number 255.
+        let boxes = |owner| -> Vec<_> {
+            (0..=u8::MAX).map_while(|number| BoxNumber(number).read(rom, owner).ok()).collect()
+        };
+        let boxes_of_twins = boxes(Owner::Player);
+        let boxes = boxes(Owner::Other);
         let array3 = |address| rom.array::<3>(address).ok_or(DataError { address });
         let array = |address| rom.array(address).ok_or(DataError { address });
         // Words: a state, and the bits of what it has done.
@@ -527,6 +528,7 @@ impl Rules {
                 .map(|(kind, table)| Ok((kind, all_actions(table)?)))
                 .collect::<Result<_, _>>()?,
             boxes,
+            boxes_of_twins,
             directions: (0..64)
                 .map(|i| Ok([word(DIRECTIONS + 4 * i)?, word(DIRECTIONS + 4 * i + 2)?]))
                 .collect::<Result<_, _>>()?,
@@ -577,8 +579,10 @@ impl Rules {
         })
     }
 
-    fn volume(&self, number: u8) -> Option<&Volume> {
-        self.boxes.get(usize::from(number))?.as_ref()
+    /// A box of a kind. The program does not look at the kind of what is thrown.
+    fn volume(&self, kind: u8, number: u8) -> Option<&Volume> {
+        let boxes = if kind == twins::KIND { &self.boxes_of_twins } else { &self.boxes };
+        boxes.get(usize::from(number))?.as_ref()
     }
 }
 
@@ -708,6 +712,8 @@ pub(crate) struct Scene<'a> {
     pub stage: &'a mut Stage,
     /// The scene of the police, for those who are in it.
     pub police: &'a mut Option<police::Police>,
+    /// The high byte of a register that the twins do not fill.
+    pub left_over: &'a mut u8,
     pub orders: &'a mut Orders,
 }
 
@@ -771,7 +777,7 @@ const NEAR: u8 = 0x12;
 const REACH: u8 = 0x3E;
 /// Rounds with something special, from 0 on.
 const BRIDGE: u16 = 3;
-const SHIP: u16 = 5;
+const FACTORY: u16 = 5;
 const LIFT: u16 = 6;
 const LAST: u16 = 7;
 /// Under this height there is only a fall.
@@ -1481,7 +1487,7 @@ impl Enemy {
                 _ => 13 * ONE,
             };
             let down = match scene.around.ground.round {
-                SHIP => true,
+                FACTORY => true,
                 LIFT => whole(self.place[X]) < 0x388,
                 BRIDGE => false,
                 _ if self.kind == kind::THROWER => true,
@@ -2036,7 +2042,9 @@ impl Enemy {
 
     /// Whether a box of the enemy touches a place.
     fn overlaps(&self, rules: &Rules, number: u8, place: &Placed) -> bool {
-        let Some(volume) = rules.volume(number).filter(|_| number != 0) else { return false };
+        let Some(volume) = rules.volume(self.kind, number).filter(|_| number != 0) else {
+            return false;
+        };
         let ranges = [volume.x, volume.depth, volume.height];
         (0..3).all(|i| {
             let start = whole(self.place[i]) + ranges[i].start;
@@ -2050,7 +2058,7 @@ impl Enemy {
 
     /// Whether a box of this one touches a box of another one.
     fn meets(&self, rules: &Rules, mine: u8, other: &Self, theirs: u8) -> bool {
-        let Some(volume) = rules.volume(theirs).filter(|_| theirs != 0) else { return false };
+        let Some(volume) = rules.volume(0, theirs).filter(|_| theirs != 0) else { return false };
         let ranges = [volume.x, volume.depth, volume.height];
         let place = core::array::from_fn(|i| {
             whole(other.place[i / 2])
@@ -2571,6 +2579,7 @@ pub(crate) mod tests {
             of_things: thing::tables()
                 .map(|(kind, _)| (kind, (0..36).map(|place| action(2 * place)).collect()))
                 .collect(),
+            boxes_of_twins: boxes.clone(),
             boxes,
             directions: vec![[0x8000, 0x8000]; 64],
             decisions: DECISIONS.map(|(kind, _)| (kind, [[9, 0]; 6])),

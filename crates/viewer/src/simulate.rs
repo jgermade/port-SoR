@@ -5,7 +5,9 @@ use crate::{
     progress::{PIECES, Progress},
 };
 use port_sor_core::{
-    enemy::{self, Doing, Enemy, Who, beach, boss, bridge, fiery, kind, strongman, thing, trio},
+    enemy::{
+        self, Doing, Enemy, Who, beach, boss, bridge, fiery, kind, strongman, thing, trio, twins,
+    },
     ground::Ground,
     orders::Orders,
     player::{Around, Contact, Fighter, Obstacle, Pad, Placed, Rules, Slot, State},
@@ -271,7 +273,8 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         part: object[if thing { 0x56 } else { 0x4A }],
         grip: object[0x4B],
         timer: object[0x50],
-        second_timer: object[0x51],
+        // What a shadow has there is what somebody wrote for the thing that was in its place before.
+        second_timer: if object[0] == thing::kind::SHADOW { 0 } else { object[0x51] },
         // The others have something else there.
         third_timer: if matches!(object[0], kind::LEAPER | kind::WHIPPER | kind::JUGGLER) {
             object[0x52]
@@ -337,7 +340,9 @@ pub fn read_other(ram: &[u8], index: usize) -> Option<Enemy> {
         police::CAR | police::FIRE | police::ROCKETS => {
             all.map(|common| read_police_object(object, common))
         }
-        kind if strongman::is_here(kind) => all.map(|common| read_strongman(object, common)),
+        kind if strongman::is_here(kind) => {
+            all.map(|common| read_strongman(object, common, ram[POLICE_BY_SECOND] != 0))
+        }
         _ if is_boss => all.map(|common| read_boss(object, common)),
         _ => all,
     }
@@ -373,7 +378,7 @@ fn read_police_object(object: &[u8], common: Enemy) -> Enemy {
 }
 
 /// The one of the end of the third round, and its arms.
-fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
+fn read_strongman(object: &[u8], common: Enemy, by_second: bool) -> Enemy {
     let own = object[0] == strongman::KIND;
     let pair = object[0] == strongman::PAIR;
     let kept = |at: usize| if own { long(object, at) } else { 0 };
@@ -419,7 +424,7 @@ fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
             count: object[if pair { 0x58 } else { 0x5A }],
             way: if pair { 0 } else { word(object, 0x58) as i16 },
             pull: [kept(0x5E), kept(0x62)],
-            warned: (own && object[0x67] != 0).then_some(false),
+            warned: (own && object[0x67] != 0).then_some(by_second),
             burnt: (own && object[0x69] & 1 != 0).then_some(object[0x6A] & 1 != 0),
             let_go: object[0x44] != 0,
         },
@@ -431,6 +436,7 @@ fn read_strongman(object: &[u8], common: Enemy) -> Enemy {
 fn read_boss(object: &[u8], common: Enemy) -> Enemy {
     let fiery = object[0] == fiery::KIND;
     let own = boss::is_boss(object[0]);
+    let twin = object[0] == twins::KIND;
     let kept = |has: bool, at: usize| if has { object[at] } else { 0 };
     let who = |at: usize| who(word(object, at));
     Enemy {
@@ -442,7 +448,7 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
             hold: object[0x66],
             plan: object[0x67],
             wait: object[0x78],
-            coming: kept(own, if fiery { 0x79 } else { 0x5C }),
+            coming: kept(own, if fiery || twin { 0x79 } else { 0x5C }),
             near: object[0x6A] & 1 != 0,
             barred: object[0x77] != 0,
             weave: object[0x6B],
@@ -455,11 +461,13 @@ fn read_boss(object: &[u8], common: Enemy) -> Enemy {
             pair: kept(own, 0x5D),
             other: slot(word(object, 0x5E)).filter(|_| own && object[0x5D] != 0),
             told: own && object[0x58] != 0,
-            chosen: ((fiery || object[0] == enemy::clawed::KIND) && word(object, 0x72) == 0xB880)
+            chosen: ((fiery || twin || object[0] == enemy::clawed::KIND)
+                && word(object, 0x72) == 0xB880)
                 .into(),
-            keeps: fiery && object[0x74] != 0,
+            keeps: (fiery || twin) && object[0x74] != 0,
             pause: kept(fiery, 0x68),
-            lay: fiery && object[0x4B] & 1 != 0,
+            lay: (fiery || twin) && object[0x4B] & 1 != 0,
+            waited: twin && object[0x7A] & 1 != 0,
             warned: own && object[0x56] & 1 != 0,
             still: if own && object[0x30] == 0xA {
                 [word(object, 0x54), object[0x76].into()]
@@ -511,6 +519,9 @@ fn breaks(before: &[u8], ram: &[u8]) -> bool {
 fn is_ours(other: &Option<Enemy>) -> bool {
     other.is_some_and(|enemy| enemy.doing != Doing::Foreign)
 }
+
+/// Whether the second player has called the police.
+const POLICE_BY_SECOND: usize = 0xFA1C;
 
 /// What the player will find in the next step.
 fn obstacles(ram: &[u8]) -> Vec<Obstacle> {

@@ -6,6 +6,7 @@ use crate::{
     simulate::{HERE, decimal, read, read_other, score},
 };
 use port_sor_core::{
+    best::{Best, ENTRIES, Entry, Writing},
     enemy::Doing,
     game::{Game, Moment, Setup, Start},
     last::{Left, Question},
@@ -73,8 +74,10 @@ fn begin(rom: &Rom, ram: &[u8]) -> Result<Game, Box<dyn Error>> {
         }),
         gone: [0, 1]
             .map(|seat| (ram[TWO] == 3 && ram[HERE] >> seat & 1 == 0).then(|| score(ram, seat))),
+        joins: Some(ram[LIVES + 3]),
         continues: CONTINUES.map(|at| ram[at]),
         lives_again: 2 * ram[OPTION] + 1,
+        best: Some(read_best(ram)),
     };
     println!("{setup:x?}");
     Ok(Game::new(rom.clone(), setup)?)
@@ -111,13 +114,37 @@ fn fields(ours: &str, theirs: &str) -> String {
     wrong.map(|(ours, theirs)| format!("{ours} |{theirs}")).collect::<Vec<_>>().join("; ")
 }
 
+fn read_best(ram: &[u8]) -> Best {
+    const BEST: usize = 0xFF4A;
+    const SIZE: usize = 12;
+    let mut best = Best([Entry::default(); ENTRIES]);
+    for (entry, bytes) in best.0.iter_mut().zip(ram[BEST..].as_chunks::<SIZE>().0) {
+        *entry = Entry::read(bytes);
+    }
+    best
+}
+
 /// What a player without lives left waits for.
-fn read_left(object: &[u8]) -> Left {
+fn read_left(ram: &[u8], seat: usize) -> Left {
     const WITHOUT_LIVES: u8 = 0xF;
+    let object = &ram[PLAYER + 0x80 * seat..][..0x80];
     if object[0] != WITHOUT_LIVES {
         return Left::Nothing;
     }
     let state = object[0x30];
+    if object[0x4B] & 0x80 != 0 {
+        if state == 0 {
+            return Left::Signs;
+        }
+        let name = [0xFF0D, 0xFF15][seat];
+        return Left::Writes(Writing {
+            at: object[0x61] / 2,
+            letter: object[0x63],
+            letters: [0x6B, 0x6D, 0x6F].map(|at| object[at]),
+            name: [0, 1, 2].map(|i| ram[name + i]),
+            blink: (object[0x67], object[0x69] & 1 != 0),
+        });
+    }
     let question = Question {
         alone: state < 6,
         no: object[0x63] != 0,
@@ -145,6 +172,10 @@ fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<
     tell("the picture".into(), format!("{:?}", game.camera.pixels()), format!("{camera:?}"));
     let time = (ram[TIME[0]], ram[TIME[1]]);
     tell("the time".into(), format!("{:x?}", game.time), format!("{time:x?}"));
+    if game.best != read_best(ram) {
+        let (ours, theirs) = (game.best.0, read_best(ram).0);
+        tell("the best ones".into(), format!("{ours:x?}"), format!("{theirs:x?}"));
+    }
     if game.round() == 2 {
         tell("the waves".into(), game.world.stage.wave.to_string(), ram[WAVE].to_string());
     }
@@ -154,7 +185,7 @@ fn differences(game: &Game, ram: &[u8], missing: &mut BTreeMap<u8, u32>) -> Vec<
             tell(format!("player {seat}"), format!("{ours:x?}"), format!("{player:x?}"));
         } else if ram[PLAYER + 0x80 * seat] != 1 {
             tell(format!("player {seat} is here"), ours.here.to_string(), false.to_string());
-            let theirs = read_left(&ram[PLAYER + 0x80 * seat..][..0x80]);
+            let theirs = read_left(ram, seat);
             tell(format!("player {seat}"), format!("{:?}", game.left[seat]), format!("{theirs:?}"));
             let continues = ram[CONTINUES[seat]].to_string();
             tell(format!("continues {seat}"), game.continues[seat].to_string(), continues);

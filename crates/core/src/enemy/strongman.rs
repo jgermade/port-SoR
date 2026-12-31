@@ -892,9 +892,12 @@ impl Enemy {
             }
             1 => self.do_as_told(rules, scene),
             2 => {
+                // It looks to where it went, not to who holds it.
                 scene.orders.ask(noise::HIT);
                 (self.timer, self.part) = (10, 3);
-                self.stagger(rules, scene);
+                set_whole(&mut self.strong.pull[X], 1);
+                self.pose(rules, scene, LOOKS, HURT | 2);
+                self.hide_arms(scene);
             }
             3 => {
                 if self.ends() {

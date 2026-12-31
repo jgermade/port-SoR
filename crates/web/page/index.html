@@ -31,7 +31,8 @@
   #screen { position: relative; flex: 0 1 auto; min-height: 0; width: min(100%, calc((100dvh - 80px) * 4 / 3)); aspect-ratio: 4 / 3; }
   canvas { width: 100%; height: 100%; display: block; background: #000; image-rendering: pixelated; }
   #notice { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; background: #000a; }
-  #title { white-space: pre-line; text-align: center; }
+  #title { white-space: pre; text-align: center; }
+  #title.table { font: 13px/1.4 ui-monospace, monospace; }
   #keys, #keys-first, #keys-second { font-size: 14px; }
   kbd { font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
   #touch { display: none; width: 100%; max-width: 640px; justify-content: space-between; align-items: center; user-select: none; -webkit-user-select: none; }
@@ -51,7 +52,7 @@
 <body>
 <form id="menu">
   <h1>port-SoR</h1>
-  <p>Rounds 1 to 4 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
+  <p>Rounds 1 to 5 of the first game, rewritten. It needs your own ROM of <em>Streets of Rage</em> (World), alone or in a zip. The file stays in this device.</p>
   <input type="file" id="file" aria-label="ROM">
   <fieldset><legend>Player</legend>
     <label><input type="radio" name="character" value="0" checked><span>Axel</span></label>
@@ -75,6 +76,7 @@
     <label><input type="radio" name="round" value="1"><span>2</span></label>
     <label><input type="radio" name="round" value="2"><span>3</span></label>
     <label><input type="radio" name="round" value="3"><span>4</span></label>
+    <label><input type="radio" name="round" value="4"><span>5</span></label>
   </fieldset>
   <button id="begin" disabled>Play</button>
   <p id="error" role="alert"></p>
@@ -84,10 +86,10 @@
     <canvas id="picture" width="320" height="224"></canvas>
     <div id="notice" hidden><strong id="title"></strong><button id="again"></button></div>
   </div>
-  <p id="keys"><kbd>←↑↓→</kbd> walk · <kbd>X</kbd> hit · <kbd>C</kbd> jump · <kbd>Z</kbd> police · <kbd>Enter</kbd> pause · or a gamepad</p>
+  <p id="keys"><kbd>←↑↓→</kbd> walk · <kbd>X</kbd> hit · <kbd>C</kbd> jump · <kbd>Z</kbd> police · <kbd>Enter</kbd> pause · or a gamepad · <kbd>2</kbd>, or START in a second gamepad: somebody else comes in</p>
   <p id="keys-first" hidden>First: <kbd>←↑↓→</kbd> walk · <kbd>,</kbd> hit · <kbd>.</kbd> jump · <kbd>/</kbd> police · <kbd>Enter</kbd> pause</p>
   <p id="keys-second" hidden>Second: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk · <kbd>F</kbd> hit · <kbd>G</kbd> jump · <kbd>H</kbd> police · or a gamepad. With two gamepads, one each</p>
-  <p>When it asks <em>Continue</em>: up or down to choose, and hit to answer.</p>
+  <p>When it asks <em>Continue</em>: up or down to choose, and hit to answer. To write your name: left or right, jump to take a letter, and hit to go back.</p>
   <div id="touch"><div id="pad"></div><div id="buttons"><div data-bit="64">police</div><div data-bit="16">hit</div><div data-bit="32">jump</div></div></div>
 </main>
 <script type="module">
@@ -109,8 +111,9 @@ const view = (at, size) => new Uint8Array(core.memory.buffer, at, size);
 const message = () => new TextDecoder().decode(view(core.message(), core.message_size()));
 
 // What is down in each place.
-const down = { keys: 0, second: 0, pad: 0, buttons: 0 };
-let two = false;
+const down = { keys: 0, second: 0, joins: false, pad: 0, buttons: 0 };
+// With one player, somebody else can come in.
+let two = false, joins = 0;
 let playing = false, paused = false, begun = 0, made = 0, wait = 0, before = 0;
 let audio = null, speaker = null;
 
@@ -161,7 +164,10 @@ function gamepads() {
   const held = [0, 0];
   const pads = [...navigator.getGamepads?.() ?? []].filter((pad) => pad);
   for (const [i, pad] of pads.entries()) {
-    held[two && (pads.length === 1 || i === 1) ? 1 : 0] |= buttons(pad);
+    const now = buttons(pad);
+    if (!two && i === 1 && now & START) joins = START;
+    // Until then both are for the first one, but not this button.
+    held[two && (pads.length === 1 || i === 1) ? 1 : 0] |= !two && i === 1 ? now & ~START : now;
   }
   return held;
 }
@@ -200,7 +206,9 @@ function pause(now) {
 function tick(time) {
   if (!playing) return;
   requestAnimationFrame(tick);
+  joins = 0;
   const pads = gamepads();
+  if (down.joins) joins = START;
   const first = down.keys | down.pad | down.buttons | pads[0], second = down.second | pads[1];
   const held = first | second;
   if (held & ~before & START) pause(!paused);
@@ -211,7 +219,8 @@ function tick(time) {
   if (due - made > MOST) { begun = time; made = 0; return; }
   for (; made < due; made++) {
     if (wait === 0) {
-      wait = core.step(first & ~START, second & ~START);
+      wait = core.step(first & ~START, second & ~START | joins);
+      if (!two && core.two()) share();
       if (wait === 0) return over();
       show();
     }
@@ -224,13 +233,23 @@ function tick(time) {
 function over() {
   playing = false;
   notice(message() || "Game over", "Again");
+  $("title").classList.toggle("table", $("title").textContent.includes("\n"));
+}
+
+// The second one has some keys of the keyboard now.
+function share() {
+  two = true;
+  Object.assign(down, { keys: 0, second: 0, joins: false });
+  $("keys").hidden = true;
+  $("keys-first").hidden = $("keys-second").hidden = false;
 }
 
 function begin() {
   const { character, second, level, round } = Object.fromEntries(new FormData($("menu")));
   if (!core.start(+round, +character, +second, +level, 3, Date.now() >>> 0)) return $("error").textContent = message();
   two = second !== "255";
-  Object.assign(down, { keys: 0, second: 0, pad: 0, buttons: 0 });
+  Object.assign(down, { keys: 0, second: 0, joins: false, pad: 0, buttons: 0 });
+  $("title").classList.remove("table");
   $("keys").hidden = two;
   $("keys-first").hidden = $("keys-second").hidden = !two;
   $("menu").hidden = true;
@@ -269,6 +288,7 @@ $("again").addEventListener("click", () => {
 
 for (const kind of ["keydown", "keyup"]) {
   addEventListener(kind, (event) => {
+    if (event.code === "Digit2" && playing && !two) down.joins = kind === "keydown";
     const other = two && SECOND[event.code];
     const bit = other || KEYS[event.code] || two && NEAR_ARROWS[event.code];
     if (!bit || !playing || event.target.tagName === "BUTTON") return;
@@ -277,7 +297,7 @@ for (const kind of ["keydown", "keyup"]) {
     if (kind === "keydown") down[whose] |= bit; else down[whose] &= ~bit;
   });
 }
-addEventListener("blur", () => { down.keys = down.second = 0; });
+addEventListener("blur", () => { down.keys = down.second = 0; down.joins = false; });
 document.addEventListener("visibilitychange", () => { if (document.hidden && playing && !paused) pause(true); });
 
 function walk(event) {

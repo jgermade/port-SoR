@@ -21,7 +21,7 @@ game begins. If there are two, they go to each other too now and then. They have
 LIVES=NUMBER,NUMBER if they do not have the same.
 CALLS=NUMBER gives them calls to the police, and they use them. CONTINUES=NUMBER, that they may continue so many times,
 and that nobody writes their name in the list of the best ones. With CONTINUES=NUMBER,YES they say yes more or less
-often: YES is from 0 to 1, and 0.7 if there is none.
+often: YES is from 0 to 1, and 0.7 if there is none. JOIN=STEP has a second player come in from that step of a round on.
 
 ORDERS=FRAME:ORDER,... asks the sound driver for these orders, in hexadecimal, and for nothing else. SOUND=OUT.wav writes
 what is heard.
@@ -190,12 +190,16 @@ def main():
     # How many times NUMBER,YES makes them choose again when they are about to say no.
     continues, yes = ((os.environ.get("CONTINUES") or ",").split(",") + [""])[:2]
     continues, yes = continues or None, float(yes or 0.7)
+    # From this step on the second player can come in.
+    join = int(os.environ["JOIN"]) if "JOIN" in os.environ else None
     # Whether the first round has begun. After it the others follow.
     begun = False
     lives = [int(number) for number in (os.environ.get("LIVES") or "9").split(",")]
     # Each player has other dice, and the buttons that they have down.
     dice = [random.Random(int(os.environ["BOT"]) + seat * 1000) for seat in (0, 1)] if "BOT" in os.environ else None
     alone = [set(), set()]
+    # What each one has down while they write their name.
+    typed = [set(), set()]
     # How long each one has been at the same place, and where.
     still, been = [0, 0], [0, 0]
     sound = [] if "SOUND" in os.environ else None
@@ -243,6 +247,15 @@ def main():
             """Chooses the buttons of a player that go down for the next step."""
             word = lambda at: int.from_bytes(ram[at:at + 2])
             here = PLAYERS[seat]
+            if not ram[here]:
+                # They come in when somebody else plays.
+                return {"start"} if steps > join and dice.random() < 0.02 else set()
+            if ram[here] == 0xF and ram[here + 0x4B] & 0x80:
+                # They write their name, with some doubts.
+                choices = [{"left"}, {"right"}, {"right"}, {"a"}, {"c"}, {"c", "left"}, {"b"}, {"b", "a"}, {"a", "right"},
+                           {"up"}, {"b"}, {"start"}]
+                typed[seat] = dice.choice(choices) if dice.random() < 0.05 else typed[seat] & {"left", "right"}
+                return typed[seat]
             if ram[here] != 1:
                 # They are asked whether they go on, and take a while to say it. Most of the times they do.
                 if ram[here + 0x30] not in ASKED or dice.random() > 0.02:
@@ -288,7 +301,7 @@ def main():
                 ram = work_ram()
             steps = count if ram[DONE] else steps
             if dice and ram[MODE] == PLAYING and ram[DONE] == 1:
-                alone = [{buttons[key] for key in play_alone(ram, seat, dice[seat])} if ram[PLAYERS[seat]] else set()
+                alone = [{buttons[key] for key in play_alone(ram, seat, dice[seat])} if ram[PLAYERS[seat]] or join is not None else set()
                          for seat in (0, 1)]
             elif dice and ram[MODE] != PLAYING:
                 alone = [set(), set()]

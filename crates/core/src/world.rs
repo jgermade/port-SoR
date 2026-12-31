@@ -60,6 +60,8 @@ pub struct World {
     pub(crate) players_behind: [bool; 2],
     /// Who has been the last one to touch the other.
     pub(crate) second_first: bool,
+    /// What an object leaves in a register of the processor for the next one. See [`Enemy::choose_as_twin`].
+    left_over: u8,
     /// What this step has asked the sound for. Who counts the steps takes it.
     pub orders: Orders,
 }
@@ -80,6 +82,7 @@ impl World {
             frames: [None; OBJECTS],
             players_behind: [false; 2],
             second_first: false,
+            left_over: 0,
             orders: Orders::default(),
         }
     }
@@ -175,6 +178,9 @@ impl World {
     /// What an object does in the second part.
     pub fn act(&mut self, index: usize, rules: &enemy::Rules, around: &Around) {
         self.listed[index] = None;
+        if index == 0 {
+            self.left_over = 0;
+        }
         let Some(mut enemy) = self.others[index].take() else { return };
         let mut scene = Scene {
             around,
@@ -187,6 +193,7 @@ impl World {
             random: &mut self.random,
             stage: &mut self.stage,
             police: &mut self.police,
+            left_over: &mut self.left_over,
             orders: &mut self.orders,
         };
         if enemy.act(rules, &mut scene) {
@@ -218,7 +225,6 @@ impl World {
     /// A player comes back, and all the enemies that are standing fall.
     pub(crate) fn knock_all(&mut self) {
         const ENEMIES: usize = 32;
-        self.stage.checks = true;
         self.stage.knocked = 3;
         let held = [&self.player, &self.mate].map(|player| player.held);
         let enemies = self.others.iter_mut().enumerate().take(ENEMIES);

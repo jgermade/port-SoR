@@ -34,7 +34,7 @@ impl Enemy {
         const LAST: u8 = 5;
         let below = self.behavior & COMES_FROM_BELOW != 0;
         if self.first(0) {
-            self.visible = true;
+            (self.visible, self.in_front) = (true, false);
             set_whole(&mut self.place[DEPTH], 0);
             set_whole(&mut self.speed[HEIGHT], -19);
             self.begin_to_player(rules, LEAPING, scene.player);
@@ -59,7 +59,7 @@ impl Enemy {
         }
         let begins = !below && whole(self.speed[HEIGHT]) >= 0 && self.first(JUMPED);
         if begins {
-            self.animated = true;
+            (self.animated, self.in_front) = (true, true);
         }
         if (below || begins) && self.animated {
             self.done |= 1 << 2;

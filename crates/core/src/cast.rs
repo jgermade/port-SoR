@@ -74,6 +74,17 @@ pub fn common_colors(rom: &Rom) -> Result<[u16; palette::COLORS], DataError> {
     Ok(colors)
 }
 
+/// Where the cells of a part of a frame of a player are, by the table that has it.
+pub(crate) fn source(rom: &Rom, half: usize, part: u8) -> Result<u32, DataError> {
+    let entry = PARTS[half] + 6 * u32::from(part);
+    // The orders are `$95`, `$96` and `$97`, each with a byte of the address in words.
+    let byte = |at| rom.u8(entry + at).map(u32::from).ok_or(DataError { address: entry + at });
+    if [byte(0)?, byte(2)?, byte(4)?] != [0x95, 0x96, 0x97] {
+        return Err(DataError { address: entry });
+    }
+    Ok((byte(5)? << 16 | byte(3)? << 8 | byte(1)?) * 2)
+}
+
 /// A cell of a frame of a player, by the number that its pieces have. There is none if the frame does not bring it.
 pub fn cell(rom: &Rom, frame: &Frame, number: u16) -> Result<Option<Cell>, DataError> {
     // The program copies the second half after the first one, so it wins where both have the cell.
@@ -85,14 +96,7 @@ pub fn cell(rom: &Rom, frame: &Frame, number: u16) -> Result<Option<Cell>, DataE
         if part == 0 {
             continue;
         }
-        let entry = PARTS[half] + 6 * u32::from(part);
-        // The orders are `$95`, `$96` and `$97`, each with a byte of the address in words.
-        let byte = |at| rom.u8(entry + at).map(u32::from).ok_or(DataError { address: entry + at });
-        if [byte(0)?, byte(2)?, byte(4)?] != [0x95, 0x96, 0x97] {
-            return Err(DataError { address: entry });
-        }
-        let source = (byte(5)? << 16 | byte(3)? << 8 | byte(1)?) * 2;
-        let address = source + u32::from(offset) * CELL_BYTES as u32;
+        let address = source(rom, half, part)? + u32::from(offset) * CELL_BYTES as u32;
         return rom.array(address).map(|cell| Some(Cell(cell))).ok_or(DataError { address });
     }
     Ok(None)

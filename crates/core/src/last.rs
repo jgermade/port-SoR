@@ -2,7 +2,10 @@
 //!
 //! In the original the player's object becomes another one, of kind `$0F`, whose code is at `$005218`.
 
-use crate::player::{Pad, button};
+use crate::{
+    best::Writing,
+    player::{Pad, button},
+};
 
 /// Steps that the end of the game takes since nobody goes on.
 const END: u8 = 250;
@@ -15,6 +18,10 @@ pub enum Left {
     /// They play, or have nothing to do with the game any more.
     #[default]
     Nothing,
+    /// They have lost the last life with enough points for the table of the best ones.
+    Signs,
+    /// They write their name.
+    Writes(Writing),
     /// They have just lost the last life, or have just said that they do not go on and nobody else plays.
     Begins,
     /// They are asked.
@@ -62,6 +69,15 @@ impl Left {
     /// The end of the game, from its start.
     pub fn end() -> Self {
         Self::Ends(END)
+    }
+
+    /// Whether the player plays again after this step, or has written their name.
+    pub fn counts_again(&self, pad: Pad) -> bool {
+        match *self {
+            Self::Writes(mut writing) => writing.step(pad, |_, _| {}),
+            Self::Answered(question) => !question.no,
+            _ => false,
+        }
     }
 
     /// A step of those that only wait. `all_gone` says that nobody goes on.
@@ -116,6 +132,18 @@ mod tests {
         // The choice changes in the same step as the answer.
         assert_eq!(left.step(press(button::UP | button::START), false), Said::Changes);
         assert_eq!(left, Left::Answered(Question { alone: true, no: false, mark: (7, true) }));
+    }
+
+    #[test]
+    fn it_is_known_before_the_step_who_plays_again() {
+        let yes = Question::new(true);
+        let none = Pad::default();
+        assert!(Left::Answered(yes).counts_again(none));
+        assert!(!Left::Answered(Question { no: true, ..yes }).counts_again(none));
+        assert!(!Left::Asked(yes).counts_again(press(button::START)));
+        let writes = Left::Writes(Writing::default());
+        assert!(writes.counts_again(press(button::START)));
+        assert!(!writes.counts_again(press(button::A)));
     }
 
     #[test]

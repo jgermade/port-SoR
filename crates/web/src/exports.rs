@@ -43,10 +43,12 @@ exports! {
         let start = |character| Start { player: character, lives, score: 0, calls: 1, extra: 0 };
         let players = [Some(first), (usize::from(second) < PLAYERS.len()).then_some(second)].map(|it| it.map(start));
         let (gone, continues, lives_again) = ([None; 2], [CONTINUES; 2], lives);
-        player.start(Setup { round, level, random, steps: 0, players, gone, continues, lives_again })
+        player.start(Setup { round, level, random, steps: 0, players, gone, joins: Some(lives), continues, lives_again, best: player.best })
     } }
     /// A step: see [`Player::step`].
     fn step(first: u8, second: u8) -> u8 { |player| player.step([first, second]) }
+    /// Whether there are two players: the second one can come in with START.
+    fn two() -> bool { |player| player.has_two() }
     /// The picture, with four bytes for each pixel.
     fn picture() -> *const u8 { |player| player.picture.as_ptr() }
     /// Makes the sound of the next picture. Says how many numbers there are, for left and right.

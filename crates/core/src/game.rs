@@ -4,6 +4,7 @@
 
 use crate::{
     DataError,
+    best::{Best, Entry, Writing, in_decimal},
     camera::{Camera, Stops},
     count::Count,
     enemy::{
@@ -55,10 +56,14 @@ pub struct Setup {
     pub players: [Option<Start>; 2],
     /// The points of those who played before and have no lives left. There are as many enemies as with them.
     pub gone: [Option<u32>; 2],
+    /// If the second player is not here nor was before, they can come in whenever they want with these lives.
+    pub joins: Option<u8>,
     /// Times that each player may go on when they have no lives left, and the lives that they have then.
     pub continues: [u8; 2],
     /// See [`Setup::continues`].
     pub lives_again: u8,
+    /// The table of the best ones. Without it, that of the ROM.
+    pub best: Option<Best>,
 }
 
 /// How a player begins.
@@ -99,7 +104,7 @@ pub enum Moment {
 #[derive(Debug, Clone)]
 pub struct Game {
     rom: Rom,
-    /// Of those who began the round.
+    /// Of those who play, or have played, in this round.
     players: [Option<Rules>; 2],
     enemies: enemy::Rules,
     ground: Ground,
@@ -110,6 +115,8 @@ pub struct Game {
     pub world: World,
     /// Which part of the street is in the picture.
     pub camera: Camera,
+    /// How high the picture was at first.
+    first_up: i32,
     /// What it is waiting for.
     pub moment: Moment,
     /// The time that is left, in decimal, and the steps of this unit.
@@ -127,6 +134,10 @@ pub struct Game {
     /// See [`Setup::continues`].
     pub continues: [u8; 2],
     lives_again: u8,
+    /// See [`Setup::joins`].
+    joins: Option<u8>,
+    /// The table of the best ones.
+    pub best: Best,
     /// The time that is seen. It is not written again when it is over.
     seen_time: u8,
     /// The points that are seen: those that there were after the part of the players.
@@ -249,14 +260,18 @@ struct Last<'a> {
     continues: &'a mut [u8; 2],
     screen: &'a mut Screen,
     ending: &'a mut bool,
+    best: &'a mut Best,
+    round: u16,
+    level: u8,
 }
 
 impl Last<'_> {
     /// Says whether they come back.
     fn step(&mut self, rom: &Rom, seat: usize, pad: Pad) -> Result<bool, DataError> {
         let player = self.world.fighter_mut(seat);
+        let score = in_decimal(player.score);
         let counted = core::mem::take(&mut player.counted);
-        if matches!(self.left[seat], Left::Begins | Left::Nothing) {
+        if matches!(self.left[seat], Left::Signs | Left::Begins | Left::Nothing) {
             player.place = [0; 3];
         }
         let all_gone = [&self.world.player, &self.world.mate].into_iter().all(|it| it.gone);
@@ -283,6 +298,24 @@ impl Last<'_> {
                     }
                 };
                 self.world.fighter_mut(seat).no_shadow = self.left[seat] != Left::Nothing;
+            }
+            Left::Signs => {
+                self.screen.forget(seat);
+                self.screen.ask_name(rom, seat, score)?;
+                self.world.fighter_mut(seat).no_shadow = true;
+                self.left[seat] = Left::Writes(Writing::default());
+            }
+            Left::Writes(mut writing) => {
+                let ends =
+                    writing.step(pad, |at, letter| self.screen.write_letter(seat, at, letter));
+                self.left[seat] = Left::Writes(writing);
+                if ends {
+                    let (name, level) = (writing.name, u16::from(self.level));
+                    let entry = Entry { score, marks: 0, round: self.round + 1, name, level };
+                    self.best.add(seat, entry);
+                    self.world.fighter_mut(seat).counted = true;
+                    self.left[seat] = Left::Begins;
+                }
             }
             Left::Answered(Question { no: false, .. }) => {
                 self.continues[seat] -= 1;
@@ -329,11 +362,7 @@ impl Game {
         let map = Round::read(&rom, number)?;
         let start = map.planes[0].start.map(|at| at as i16);
         let stop = stops.of(0);
-        let camera = Camera {
-            place: start.map(|at| i32::from(at) << 16),
-            limits: [start[0], stop as i16].map(|at| i32::from(at) << 16),
-            shakes: 0,
-        };
+        let camera = Camera::at_start(number, start, stop as i16);
         let stage = Stage::start(&round, level, two, &mut others, &ground, start[0]);
         let mut fighters = [Fighter::absent(); 2];
         for (seat, fighter) in fighters.iter_mut().enumerate() {
@@ -357,6 +386,7 @@ impl Game {
             stops,
             level,
             world,
+            first_up: camera.place[1],
             camera,
             moment: Moment::Coming(FADE),
             time: (time_for(number, 0), TIME_STEPS),
@@ -367,7 +397,9 @@ impl Game {
             ending: false,
             continues: setup.continues,
             lives_again: setup.lives_again,
+            joins: setup.joins,
             scores: fighters.map(|player| player.score),
+            best: setup.best.map_or_else(|| Best::first(&rom), Ok)?,
             seen_time: time_for(number, 0),
             bosses: [None; 2],
             screen,
@@ -424,6 +456,7 @@ impl Game {
             }
             Moment::Coming(left) => {
                 self.steps = self.steps.wrapping_add(1);
+                self.camera.sail();
                 self.program(true)?;
                 self.screen.brighten(left);
                 self.unpack()?;
@@ -457,14 +490,12 @@ impl Game {
                     self.pass_time();
                 }
                 self.watch_bosses();
-                if alone && !self.world.stage.two {
-                    self.screen.call_second(self.left[0] != Left::Nothing);
-                }
+                let joins = alone && self.call_second(pads[1].held)?;
                 let players = [&self.world.player, &self.world.mate];
                 self.screen.call_gone(&self.rom, players, self.scores)?;
                 self.screen.cycle();
                 let obstacles = obstacles(&self.world.others);
-                self.players_part(pads, &obstacles)?;
+                self.players_part(pads, joins, &obstacles)?;
                 self.unpack()?;
                 self.objects(false, &obstacles)?;
                 if let Some(shade) = self.world.stage.shade.take() {
@@ -480,9 +511,18 @@ impl Game {
                 }
                 self.world.stage.loader.take_wanted(&self.round);
                 self.world.stage.loader.begin();
+                if let Some(piece) = self.world.stage.draw() {
+                    self.screen.draw_twins(&self.rom, piece)?;
+                }
                 if self.world.police.is_some() {
+                    // The last one can die while the police comes.
+                    if self.world.stage.ends {
+                        self.moment = Moment::Leaving(FADE);
+                    }
                     return Ok(());
                 }
+                let plays = |player: &Fighter| player.here || player.counted;
+                self.world.stage.both = plays(&self.world.player) && plays(&self.world.mate);
                 self.program(false)?;
                 if self.world.stage.ends {
                     self.moment = Moment::Leaving(FADE);
@@ -572,8 +612,32 @@ impl Game {
             }),
             continues: self.continues,
             lives_again: self.lives_again,
+            joins: self.joins,
+            best: Some(self.best),
         };
         Self::new(self.rom, setup).map(Some)
+    }
+
+    /// Tells a second player that they can come in, and says whether they do.
+    fn call_second(&mut self, held: u8) -> Result<bool, DataError> {
+        /// Who comes in, by who the first one is.
+        const OTHERS: [u8; 3] = [1, 2, 0];
+        const LAST: u16 = 7;
+        let mate = &self.world.mate;
+        let was = mate.here || mate.gone || mate.counted || self.left[1] != Left::Nothing;
+        let Some(lives) = self.joins.filter(|_| !was && self.ground.round != LAST) else {
+            return Ok(false);
+        };
+        let asked = self.left[0] != Left::Nothing;
+        let looks = self.screen.call_second(asked, held & button::START != 0);
+        if !looks || held & button::START == 0 {
+            return Ok(false);
+        }
+        let number = OTHERS[usize::from(self.world.player.number) % OTHERS.len()];
+        self.players[1] = Some(Rules::read(&self.rom, number)?);
+        self.world.mate = Fighter { here: true, counted: true, number, ..Fighter::new(lives) };
+        self.extra[1] = 0;
+        Ok(true)
     }
 
     fn pass_time(&mut self) {
@@ -623,7 +687,12 @@ impl Game {
     }
 
     /// The first part of the objects: the picture and the players.
-    fn players_part(&mut self, pads: [Pad; 2], obstacles: &[Obstacle]) -> Result<(), DataError> {
+    fn players_part(
+        &mut self,
+        pads: [Pad; 2],
+        joins: bool,
+        obstacles: &[Obstacle],
+    ) -> Result<(), DataError> {
         self.unpack()?;
         let from = self.camera.place[0];
         let mut around = Around {
@@ -647,7 +716,9 @@ impl Game {
         if caller.is_some() {
             // The picture does not shake any more.
             (self.camera.shakes, self.camera.place[1]) = (0, 0);
+            self.camera.calm();
         }
+        let mut advances = false;
         match &mut self.world.police {
             Some(police) if police.way != Way::Here => {
                 police.move_picture(
@@ -660,28 +731,45 @@ impl Game {
             _ => {
                 // The program moves the picture after the players act, and those who have just lost a life are at no place yet.
                 let players = [&self.world.player, &self.world.mate];
-                let seen = [0, 1]
-                    .map(|i| self.seen[i].map(|x| if players[i].loses_life() { 0 } else { x }));
+                // Nor are those who are counted again in this step.
+                let seen = [0, 1].map(|seat| match self.seen[seat] {
+                    Some(_) if players[seat].loses_life() => Some(0),
+                    None if self.left[seat].counts_again(pads[seat]) || joins && seat == 1 => {
+                        Some(0)
+                    }
+                    seen => seen,
+                });
                 if self.camera.look(&self.stops, stage, seen, caller.is_some()) {
-                    show_sign(&mut self.world.others, Enemy::new(ARROW, Doing::Appear));
+                    advances = true;
                     self.seen_time = time_for(self.ground.round, self.world.stage.segment);
                     self.time = (self.seen_time, TIME_STEPS);
                 }
             }
         }
+        self.camera.sail();
         around.camera = self.camera.pixels();
         let (mut stays, mut renews) = ([false; 2], false);
+        let mut crashed = false;
         for seat in 0..2 {
             stays[seat] = {
                 let Some(rules) = &self.players[seat] else { continue };
+                if joins && seat == 1 {
+                    come_back(&mut self.world, seat, rules, &around);
+                    renews = true;
+                    stays[seat] = true;
+                    continue;
+                }
                 if !self.world.fighter(seat).here && self.world.police.is_none() {
-                    let Self { rom, screen, ending, .. } = self;
+                    let Self { rom, screen, ending, best, level, .. } = self;
                     let mut last = Last {
                         left: &mut self.left,
                         world: &mut self.world,
                         continues: &mut self.continues,
                         screen,
                         ending,
+                        best,
+                        round: self.ground.round,
+                        level: *level,
                     };
                     if !last.step(rom, seat, pads[seat])? {
                         stays[seat] = self.left[seat] != Left::Nothing;
@@ -698,8 +786,19 @@ impl Game {
                 }
                 let extra = &mut self.extra[seat];
                 let turn = player_part(&mut self.world, seat, rules, extra, pads[seat], &around);
+                let shakes = core::mem::take(&mut self.world.fighter_mut(seat).shakes);
+                if self.camera.start_shaking(shakes) {
+                    crashed = true;
+                } else if shakes && !crashed {
+                    // It is already shaking, and that is not heard again.
+                    self.world.orders.forget(noise::CRASH);
+                }
                 match turn {
-                    Turn::Lost => self.left[seat] = Left::Begins,
+                    Turn::Lost => {
+                        let score = in_decimal(self.world.fighter(seat).score);
+                        let admitted = self.best.admits(seat, score);
+                        self.left[seat] = if admitted { Left::Signs } else { Left::Begins };
+                    }
                     Turn::Back => renews = true,
                     _ => {}
                 }
@@ -711,6 +810,9 @@ impl Game {
                 self.screen.keep_colors();
             }
         }
+        if advances {
+            show_sign(&mut self.world.others, Enemy::new(ARROW, Doing::Appear));
+        }
         if renews {
             // All the time of this part of the round again.
             self.seen_time = time_for(self.ground.round, self.world.stage.segment);
@@ -720,10 +822,7 @@ impl Game {
             self.world.touch_each_other([first, second]);
         }
         // What the players do shakes the picture in the same step. What the others do, in the next one.
-        let shaken = [&mut self.world.player, &mut self.world.mate]
-            .map(|player| core::mem::take(&mut player.shakes));
-        if shaken.contains(&true) && self.camera.start_shaking(true) {
-            self.orders.ask(noise::CRASH);
+        if crashed {
             self.camera.shake();
             around.camera = self.camera.pixels();
         }
@@ -795,7 +894,12 @@ impl Game {
             _ => Vec::new(),
         };
         let Self { rom, enemies, world, camera, .. } = self;
-        self.screen.put_sprites(rom, enemies, &letters, world, camera)
+        // Until the players act they stay where they were first put, even if the picture goes up and down.
+        let mut camera = *camera;
+        if matches!(moment, Moment::Coming(_)) {
+            camera.place[1] = self.first_up;
+        }
+        self.screen.put_sprites(rom, enemies, &letters, world, &camera)
     }
 
     /// Whether a player has come from above and is still in the air.

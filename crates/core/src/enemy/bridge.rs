@@ -1,4 +1,4 @@
-//! What stands in the street of the fourth round, which is a bridge, until somebody hits it.
+//! What stands in the street of the fourth round, which is a bridge, and in the ship of the fifth, until somebody hits it.
 
 use super::{
     Doing, Enemy, HEIGHT, Rules, Scene, Touch, Who, X, set_whole,
@@ -13,16 +13,18 @@ pub const CONE: u8 = 0x1B;
 pub const POST: u8 = 0x1C;
 /// A barrier, which breaks in two. What flies away from above is of this kind too.
 pub const BARRIER: u8 = 0x1D;
+/// A vent of the ship.
+pub const VENT: u8 = 0x1F;
 
 /// The table of animations of each kind.
-pub(super) const ANIMATIONS: [(u8, u32); 3] =
-    [(CONE, 0x6_DB60), (POST, 0x6_DB94), (BARRIER, 0x6_DBC8)];
+pub(super) const ANIMATIONS: [(u8, u32); 4] =
+    [(CONE, 0x6_DB60), (POST, 0x6_DB94), (BARRIER, 0x6_DBC8), (VENT, 0x6_DEBE)];
 /// Where all of them are on the floor.
 const FLOOR: i16 = 160;
 
 /// Whether a kind is one of these.
 pub fn is_here(kind: u8) -> bool {
-    matches!(kind, CONE | POST | BARRIER)
+    matches!(kind, CONE | POST | BARRIER | VENT)
 }
 
 /// What the values of the program are for each kind.
@@ -40,7 +42,8 @@ impl Enemy {
                 if self.part != 0 {
                     (self.animation, self.doing) = (self.part, Doing::Drop);
                 } else {
-                    self.solid = self.kind == BARRIER;
+                    self.solid = matches!(self.kind, BARRIER | VENT);
+                    self.in_front |= self.kind == VENT;
                     set_whole(&mut self.place[HEIGHT], FLOOR);
                 }
             }
@@ -51,6 +54,7 @@ impl Enemy {
                     let (sound, along, up) = match self.kind {
                         CONE => (noise::CONE_OF_BRIDGE, 5, -6),
                         POST => (noise::POST, 5, -6),
+                        VENT => (noise::CONE, 6, -7),
                         _ => (noise::CONE, 4, -4),
                     };
                     scene.orders.ask(sound);
@@ -60,7 +64,13 @@ impl Enemy {
                     set_whole(&mut self.speed[X], side(along));
                     set_whole(&mut self.speed[HEIGHT], up);
                     self.doing = Doing::Drop;
-                    self.show(rules, if left || self.kind == BARRIER { 2 } else { 4 });
+                    self.show(
+                        rules,
+                        if left || matches!(self.kind, BARRIER | VENT) { 2 } else { 4 },
+                    );
+                    if self.kind == VENT {
+                        (self.animated, self.blinks.1) = (true, 24);
+                    }
                     if self.kind != BARRIER {
                         return !self.is_left_behind(scene);
                     }

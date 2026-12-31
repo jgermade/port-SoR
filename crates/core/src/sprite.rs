@@ -7,6 +7,8 @@
 use crate::{DataError, boxes::BoxNumber, rom::Rom};
 use alloc::vec::Vec;
 
+/// The animation of a player who is thrown over a shoulder.
+const OVER_SHOULDER: u16 = 0x92;
 /// The size of a cell of the video chip, in pixels.
 pub const CELL: i16 = 8;
 /// Bit of the attributes of a sprite that mirrors it from left to right.
@@ -71,7 +73,9 @@ impl Animation {
         let start = table + u32::from(rom.u16(entry).ok_or_else(missing(entry))?);
         let count = rom.u8(start).ok_or_else(missing(start))?;
         let duration = rom.u8(start + 1).ok_or_else(missing(start))?;
-        let frames = (0..u32::from(count))
+        // Axel has a frame more than what is written when he is thrown over a shoulder, and it is seen.
+        let least = if player && place == OVER_SHOULDER { 2 } else { 0 };
+        let frames = (0..u32::from(count.max(least)))
             .map(|n| {
                 let entry = start + 2 + 2 * n;
                 let word = rom.u16(entry).ok_or_else(missing(entry))?;
