@@ -3,7 +3,7 @@
 A moddable reimplementation of the engines of the *Streets of Rage* series, in Rust. You need
 your own ROMs: the repository has nothing from SEGA. It is not affiliated with SEGA.
 
-Rounds 1 to 5 of the first game can be played in a browser by one or two players, one after the other, with their bosses, their
+Rounds 1 to 7 of the first game can be played in a browser by one or two players, one after the other, with their bosses, their
 sounds, the police and the count of the points. Who loses all the lives may go on three times, and writes a name in the table of the best ones if the points are enough, as in the original. `make web` makes the page, `dist/index.html`. Open it and choose your ROM: the page has nothing
 from it, and the file stays in your device. Arrows to walk, `X` to hit, `C` to jump, `Z` to call the police, `Enter` to pause;
 up, down and `X` answer when it asks whether you go on. To write a name, left and right choose a letter, `C` takes it and `X` goes back.

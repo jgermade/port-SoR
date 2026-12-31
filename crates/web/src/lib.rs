@@ -14,7 +14,7 @@ use port_sor_core::{
 pub mod exports;
 
 /// The rounds that can be played.
-pub const ROUNDS: u16 = 5;
+pub const ROUNDS: u16 = 7;
 
 /// Everything that the page sees.
 #[derive(Default)]

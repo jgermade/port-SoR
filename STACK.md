@@ -11,7 +11,7 @@ The user supplies their own ROMs. It follows the method of
 
 The supported ROMs, by SHA-1, are in `crates/core/src/rom.rs`: 1 (World), 2 (USA) and 3 (USA).
 
-## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, nine kinds of enemies, the bosses of rounds 1 to 5 and the weapons act, the program of rounds 1 to 6, the sound, rounds 1 to 5 in a web page, for one player or two, who may go on when they lose, come in later and write their names, and the emulator tooling)
+## Stack (so far: a ROM loader, the graphics of the players and of the rounds with two viewers, how the players, nine kinds of enemies, the bosses of rounds 1 to 6 and the weapons act, the program of rounds 1 to 7, the sound, rounds 1 to 7 in a web page, for one player or two, who may go on when they lose, come in later and write their names, and the emulator tooling)
 
 | Piece | Choice |
 |---|---|
@@ -73,9 +73,9 @@ The enemies `$25` and `$26` seldom do some things. `BEHAVIOR=0x10` with `ENEMY=0
 `BEHAVIOR=1` does it for `$20` and `$23`. Weapons and other things appear in some of the games; `THINGS=45` puts one every
 45 steps in all of them.
 
-In six of the games a player goes alone against the enemies of the round, and there the camera and the program of the round are compared too.
-`BOT=SEED tools/refemu/play.py` records one of these games. In fifteen more our game has nothing but
-the buttons: in each of rounds 1 to 5, two players go together, one player with a single life is asked again and again whether they go on, and
+In seven of the games a player goes alone against the enemies of the round, and there the camera and the program of the round are compared too.
+`BOT=SEED tools/refemu/play.py` records one of these games. In 21 more our game has nothing but
+the buttons: in each of rounds 1 to 7, two players go together, one player with a single life is asked again and again whether they go on, and
 a second player comes in later (`JOIN=STEP`) and whoever has enough points writes their name.
 `CONTINUES=NUMBER,YES` says how many times they may, and how often they say yes.
 

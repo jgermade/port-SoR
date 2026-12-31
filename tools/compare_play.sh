@@ -4,9 +4,9 @@
 # chooses that one, and ENEMY= leaves them alone. With ENEMY=0x25 or 0x26, BEHAVIOR=0x10 has them do what
 # they seldom do, with 0x27 BEHAVIOR=2 or 3, and with 0x20 or 0x23, BEHAVIOR=1. Weapons, barrels and the like appear near the player in some of the
 # games; THINGS=STEPS says how often in all of them.
-# In six more games, one in each of the first rounds, a player goes alone against the enemies of the round, twice as long;
+# In seven more games, one in each of the first rounds, a player goes alone against the enemies of the round, twice as long;
 # there the camera and the program of the round are compared too.
-# In the last fifteen, three in each round that can be played, ours has only the buttons and the start: in one of them two
+# In the last 21, three in each round that can be played, ours has only the buttons and the start: in one of them two
 # players go together, in another one a player with a single life is asked again and again whether they go on, and in the
 # last one, longer, a second player comes in later, and whoever has enough points writes their name at the end.
 # Usage: tools/compare_play.sh [SEED [FRAMES]]
@@ -63,7 +63,7 @@ run() {
     [ "$result" = ok ]
 }
 export -f one run
-if printf '%s\n' alone" "{0..5} two" "{0..4} asked" "{0..4} joined" "{0..4} {axel,adam,blaze}" "{0..7} | xargs -P "$(nproc)" -L 1 bash -c 'run "$@" || exit 1' run; then
+if printf '%s\n' alone" "{0..6} two" "{0..6} asked" "{0..6} joined" "{0..6} {axel,adam,blaze}" "{0..7} | xargs -P "$(nproc)" -L 1 bash -c 'run "$@" || exit 1' run; then
     echo "All the same."
 else
     echo "There are differences: see $out/*.log" >&2

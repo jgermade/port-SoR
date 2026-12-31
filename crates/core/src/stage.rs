@@ -894,6 +894,16 @@ impl Stage {
         self.go(Phase::Choose);
     }
 
+    /// The colors that the video chip has. Those of who comes next are there before the enemy, as its cells are asked for.
+    pub(crate) fn colors_in_chip(&self) -> [u8; 3] {
+        let mut colors = self.colors;
+        if self.phase == Phase::Load && self.flags & flag::ASKED != 0 {
+            let (_, [_, place], [_, color]) = self.chosen;
+            colors[place] = color;
+        }
+        colors
+    }
+
     /// How many are still to come when others die.
     pub fn waiting(&self) -> usize {
         self.waves.len()
@@ -1221,5 +1231,17 @@ mod tests {
         street.step(0);
         assert_eq!((street.stage.phase, street.stage.leaves), (Phase::Clear, Some(0)));
         assert!(street.stage.beaten && street.stage.flags & flag::LAST == 0);
+    }
+
+    #[test]
+    fn the_colors_of_who_comes_are_loaded_before() {
+        let mut stage = Stage { colors: [1, 2, 0], ..Stage::default() };
+        (stage.phase, stage.chosen) = (Phase::Load, (0, [0, 1], [1, 7]));
+        assert_eq!(stage.colors_in_chip(), [1, 2, 0]);
+        stage.flags |= flag::ASKED;
+        assert_eq!((stage.colors_in_chip(), stage.colors), ([1, 7, 0], [1, 2, 0]));
+        // Between one and the next the sign may stay.
+        stage.phase = Phase::Clear;
+        assert_eq!(stage.colors_in_chip(), [1, 2, 0]);
     }
 }

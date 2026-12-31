@@ -124,7 +124,9 @@ Sending it to a device goes with the playable round.)*
 - [x] Round 3: its scenery, the three that come together (kind `$2A`) and its boss (kind `$30`).
 - [x] Round 4: its holes, water and what stands in the street, and its boss (kind `$57`).
 - [x] Round 5: the ship, which swings, its big enemies, and its bosses (kind `$58`, two that come together).
-- [ ] Rounds 6 to 8, with their bosses.
+- [x] Round 6: the factory, with its presses, floors that move, and its bosses (kind `$55` again, two of them).
+- [x] Round 7: the lift, which stops at each floor, and which the players leave on their own; it has no boss.
+- [ ] Round 8, with its bosses.
 - [x] Two players, in the rounds that there are: what they do to each other, the enemies and bosses that come only for two, and
       one going on when the other has no lives left.
 - [x] Continues: the question, coming back, and the end of the game, for one player and for two.

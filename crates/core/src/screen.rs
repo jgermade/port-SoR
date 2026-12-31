@@ -195,7 +195,7 @@ fn long_at(rom: &Rom, address: u32) -> Result<u32, DataError> {
 /// The columns of the near plane that the program has in the chip for a place of the picture.
 fn columns(x: i16) -> Range<usize> {
     /// Those that are to the left of the picture, by pairs.
-    const BEFORE: usize = 5;
+    const BEFORE: usize = 11;
     let first = 2 * (x.max(0) as usize / 16).saturating_sub(BEFORE);
     first..first + 64
 }
@@ -513,9 +513,9 @@ impl Screen {
         Ok(())
     }
 
-    /// Loads the colors of the enemies that have just come.
+    /// Loads the colors of the enemies that come.
     pub fn enemy_colors(&mut self, rom: &Rom, stage: &Stage, start: bool) -> Result<(), DataError> {
-        for (place, number) in stage.colors.into_iter().enumerate() {
+        for (place, number) in stage.colors_in_chip().into_iter().enumerate() {
             if self.enemies[place] != number && place != 1 && stage.big == Some(number) {
                 self.enemies[place] = number;
                 let list = long_at(rom, stage::BIG + 6 * u32::from(number & 0xF) + 2)?;
