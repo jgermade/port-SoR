@@ -452,7 +452,7 @@ mod tests {
         assert!(camera.is_busy(&stage));
         assert!(camera.follow(&STOPS, &mut stage, 0x180));
         let mut ys = alloc::vec![];
-        while !stage.lift.moves {
+        while !stage.lift.moves && ys.len() < 100 {
             assert!(!camera.follow(&STOPS, &mut stage, 0x180));
             assert!(camera.is_busy(&stage));
             ys.push(camera.pixels()[1]);
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(ys, [0, -3, -3, 0, 0, 0]);
         assert_eq!((stage.segment, core::mem::take(&mut stage.lift.shook)), (1, true));
         let mut steps = 0;
-        while stage.lift.moves {
+        while stage.lift.moves && steps < 1000 {
             camera.follow(&STOPS, &mut stage, 0x180);
             steps += 1;
         }
@@ -484,19 +484,21 @@ mod tests {
     #[test]
     fn what_is_near_goes_behind_what_is_far_when_the_police_come_to_the_lift() {
         let (mut camera, mut stage) = lift();
-        while stage.segment == 0 || camera.is_busy(&stage) {
+        let stops = (0..1000).any(|_| {
             camera.follow(&STOPS, &mut stage, 0x180);
-        }
+            stage.segment > 0 && !camera.is_busy(&stage)
+        });
+        assert!(stops);
         assert_eq!(camera.rise_of_scene(), 0x100);
         assert!(!camera.climb(true));
         assert_eq!((far(&camera), camera.pixels()), ([0x300, 0x410], [0x300, 0]));
         assert!(!camera.climb(true));
         assert_eq!((far(&camera), camera.pixels()), ([0x300, 0x420], [0x300, 0x10]));
         assert_eq!((3..100).find(|_| camera.climb(true)), Some(16));
-        while camera.slide(-16) > 0 {}
+        assert!((0..100).any(|_| camera.slide(-16) <= 0));
         camera.slide(0);
         assert_eq!((far(&camera), camera.pixels()), ([0, 0x500], [0, 0x100]));
-        while camera.slide(16) < 0x300 {}
+        assert!((0..100).any(|_| camera.slide(16) >= 0x300));
         camera.come_down(0x300);
         assert_eq!((1..100).find(|_| camera.climb(false)), Some(16));
         // Only the last step of what is near is left.

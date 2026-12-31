@@ -328,10 +328,12 @@ mod tests {
         // Its lamp blinks before it falls.
         street.world.player.place[X] = 390 * ONE;
         let mut lamps = Vec::new();
-        while press(&street).doing != Doing::Drop {
+        let falls = (0..200).any(|_| {
             street.step(NOTHING);
             lamps.extend(press(&street).lamp_of_press());
-        }
+            press(&street).doing == Doing::Drop
+        });
+        assert!(falls);
         assert_eq!(lamps.len(), 10);
         assert!(lamps.iter().zip(0..).all(|((_, lit), i)| *lit == (i % 2 == 0)));
 
