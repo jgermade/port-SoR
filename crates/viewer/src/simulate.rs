@@ -75,6 +75,8 @@ const NEXT: usize = 3;
 pub const HERE: usize = 0xFF18;
 /// A player has come back, and the one of the end of the round falls.
 const KNOCKED: usize = 0xFA53;
+/// The lift of the seventh round goes up.
+const RISES: usize = 0xFA15;
 const SCORES: [usize; 2] = [0xFF09, 0xFF11];
 
 fn long(data: &[u8], at: usize) -> i32 {
@@ -808,6 +810,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
             ours.stage.wind = before[WIND] != 0;
             ours.stage.wave = before[WAVE];
             ours.stage.rain = (before[RAIN], before[RAIN + 1]);
+            ours.stage.lift.moves = before[RISES] != 0;
             ours.stage.named = word(&before, NAMED) != 0;
             if ours.police.is_some() {
                 // The car waits for its cells, whichever they are.

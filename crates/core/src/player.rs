@@ -997,7 +997,9 @@ impl Fighter {
     }
 
     pub(crate) fn lose_life(&mut self) {
-        self.lives = one_less(self.lives);
+        if self.lives != 0 {
+            self.lives = one_less(self.lives);
+        }
     }
 
     pub(crate) fn gain_life(&mut self) {
@@ -2852,6 +2854,10 @@ pub(crate) mod tests {
         assert_eq!(lost.lives, 0x10);
         lost.lose_life();
         assert_eq!(lost.lives, 9);
+        // Who falls out of the street in the last one has none, and not 99.
+        lost.lives = 0;
+        lost.lose_life();
+        assert_eq!(lost.lives, 0);
     }
 
     /// The spark that a first hit leaves on somebody at this place.

@@ -11,7 +11,7 @@
 # last one, longer, a second player comes in later, and whoever has enough points writes their name at the end.
 # Usage: tools/compare_play.sh [SEED [FRAMES]]
 #
-# It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about three minutes with four processors.
+# It needs tools/refemu/setup.sh and roms/sor1.zip. It writes in dumps/play, and takes about four minutes with four processors.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export seed=${1:-1} frames=${2:-4000}

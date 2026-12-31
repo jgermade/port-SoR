@@ -166,7 +166,7 @@ fn two_play() {
         0x5951_5F9C_A94A_14A2,
         0x2ABE_6C70_4E82_8611,
         0x7B18_12D5_EB78_007E,
-        0xFD5C_488C_7362_D2A4,
+        0x1F23_E13C_4A3C_E312,
     ];
     assert_eq!(sums, right, "{sums:#x?}");
 }
