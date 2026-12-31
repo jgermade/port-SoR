@@ -2159,7 +2159,8 @@ impl Enemy {
                     }
                     _ => None,
                 };
-                if hit && weapon.is_some_and(|weapon| weapon.kind == thing::kind::PEPPER) {
+                // Pepper from the floor too, not only from a hand.
+                if hit && self.toucher_kind(scene) == Some(thing::kind::PEPPER) {
                     self.go(Doing::Stop);
                     return None;
                 }

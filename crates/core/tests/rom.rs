@@ -2,6 +2,7 @@
 //! They hold no data taken from the ROMs, only checksums and addresses.
 
 use port_sor_core::{
+    best::Best,
     game,
     last::Left,
     player::{Pad, button},
@@ -163,6 +164,22 @@ fn two_play() {
         0x2ABE_6C70_4E82_8611,
     ];
     assert_eq!(sums, right, "{sums:#x?}");
+}
+
+/// The table of the best ones before anybody plays, the same as in the RAM of the original.
+#[test]
+#[cfg_attr(not(has_sor1), ignore = "needs the user's ROM in roms/sor1.zip")]
+fn the_first_best_ones_are_read() {
+    let file = std::fs::read(env!("PORT_SOR_ROM_1_PATH")).unwrap();
+    let best = Best::first(&Rom::load(&file).unwrap()).unwrap();
+    let mut sum = 0xCBF2_9CE4_8422_2325_u64;
+    for entry in best.0 {
+        mix(&mut sum, entry.score);
+        entry.name.into_iter().for_each(|letter| mix(&mut sum, letter.into()));
+        mix(&mut sum, entry.round.into());
+    }
+    assert!(best.0.is_sorted_by(|one, next| one.score > next.score));
+    assert_eq!(sum, 0x5259_D6EC_6D1F_F6FD, "{sum:#x}");
 }
 
 /// Nobody plays: they lose their lives one after another, and it goes on until both have none left.

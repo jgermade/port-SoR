@@ -762,7 +762,7 @@ pub fn play(rom: &Rom, path: &str) -> Result<(), Box<dyn Error>> {
                     let mut told = *other;
                     if let (Some(told), Some(now)) = (&mut told, now) {
                         told.struck = now.struck;
-                        if called && told.kind == thing::kind::WIND {
+                        if called && matches!(told.kind, thing::kind::WIND | beach::RAIN) {
                             // The picture is already where the scene begins.
                             told.pace = now.pace;
                         }

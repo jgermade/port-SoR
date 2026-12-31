@@ -36,7 +36,6 @@ pub(super) fn close(enemy: &Enemy, scene: &mut Scene) {
         }
         set_whole(&mut shutter.place[super::DEPTH], whole(enemy.place[super::DEPTH]) + 1);
         shutter.toucher = Some(Who::Other(scene.index));
-        shutter.target = enemy.target;
         scene.others[place] = Some(shutter);
     }
 }
@@ -55,6 +54,8 @@ impl Enemy {
         match self.doing {
             Doing::Appear => {
                 (self.visible, self.stays, self.no_shadow) = (false, true, true);
+                // It opens for the one who is near it, whoever the enemy goes to.
+                self.choose_target(scene);
                 self.put_pieces(scene);
             }
             Doing::Shut => {

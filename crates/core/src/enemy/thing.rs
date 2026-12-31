@@ -1552,6 +1552,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pepper_that_was_not_in_a_hand_does_not_hurt_either() {
+        let mut street = Street::armed(PEPPER);
+        street.world.others[0] = Some(enemy(290));
+        street.step(HIT);
+        let touched = (0..200).find_map(|_| {
+            let before = street.world.clone();
+            street.step(NOTHING);
+            match street.world.others[0].unwrap().toucher {
+                Some(Who::Other(place)) => Some((before, place)),
+                _ => None,
+            }
+        });
+        let (before, place) = touched.unwrap();
+        // The same step again, with the pepper in one of the places of the others.
+        street.world = before;
+        street.world.others[31] = street.world.others[usize::from(place)].take();
+        let thrown = street.world.thrown.iter_mut().find(|thrown| **thrown == Some(place));
+        *thrown.unwrap() = Some(31);
+        let energy = street.world.others[0].unwrap().energy;
+        street.step(NOTHING);
+        let there = street.world.others[0].unwrap();
+        assert_eq!((there.doing, there.toucher), (Doing::Stop, Some(Who::Other(31))));
+        assert_eq!(there.energy, energy);
+    }
+
+    #[test]
     fn a_barrel_breaks_and_leaves_what_was_inside() {
         let mut street = Street::new();
         street.put(46, BARREL, 230);
